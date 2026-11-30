@@ -22,7 +22,8 @@
     metadata_delete/2,
     metadata_fold/3,
     metadata_subscribe/1,
-    metadata_subscribe/2
+    metadata_subscribe/2,
+    metadata_is_ready/0
 ]).
 
 -export([
@@ -118,3 +119,6 @@ metadata_subscribe(FullPrefix) ->
 
 metadata_subscribe(FullPrefix, _Opts) ->
     metadata_subscribe(FullPrefix).
+
+metadata_is_ready() ->
+    true.

@@ -109,18 +109,18 @@ check_readiness_concerns() ->
                 {error, Reason} -> {true, list_to_binary(Reason)}
             end
         end,
-        [cluster_status(), listeners_status(), swc_status()]
+        [cluster_status(), listeners_status(), metadata_status()]
     ).
 
--spec swc_status() -> ok | {error, Reason :: string()}.
-swc_status() ->
-    try vmq_swc_group_coordinator:is_ready() of
+-spec metadata_status() -> ok | {error, Reason :: string()}.
+metadata_status() ->
+    try vmq_metadata:is_ready() of
         true -> ok;
-        false -> {error, "SWC metadata is not synchronized"}
+        false -> {error, "Metadata is not synchronized"}
     catch
         Exception:Reason ->
-            ?LOG_DEBUG("SWC readiness check failed ~p:~p", [Exception, Reason]),
-            {error, "Unknown SWC synchronization status"}
+            ?LOG_DEBUG("Metadata readiness check failed ~p:~p", [Exception, Reason]),
+            {error, "Unknown metadata synchronization status"}
     end.
 
 -spec cluster_status() -> ok | {error, Reason :: string()}.
