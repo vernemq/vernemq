@@ -104,6 +104,9 @@ start_node(Name, Config, Case) ->
             BatchSize = proplists:get_value(exchange_batch_size, Config, 100),
             ok = rpc:call(Node, application, set_env, [vmq_swc, exchange_batch_size, BatchSize]),
 
+            MaxClockGap = proplists:get_value(max_clock_gap, Config, 1_000_000),
+            ok = rpc:call(Node, application, set_env, [vmq_swc, max_clock_gap, MaxClockGap]),
+
             InitSyncProcedure = proplists:get_value(init_sync_procedure, Config, false),
             ok = rpc:call(Node, application, set_env, [vmq_swc, init_sync_procedure,
                                                        InitSyncProcedure]),

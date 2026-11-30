@@ -50,6 +50,8 @@
     watermark/1,
     remote_watermark/2,
     rpc_watermark/1,
+    remote_init_sync/2,
+    rpc_init_sync/1,
 
     update_watermark/3,
     jump_old_clocks/2,
@@ -72,6 +74,7 @@
     set_init_sync_by_groupname/2,
     prepare_snapshot_bootstrap/1,
     prepare_snapshot_bootstrap/2,
+    prepare_snapshot_repair/2,
     get_bootstrap_peer/1,
     set_broadcast_by_groupname/2,
     get_init_sync/1,
@@ -111,6 +114,7 @@
     bootstrap_clock = undefined :: undefined | nodeclock(),
     bootstrap_peer = undefined :: undefined | peer(),
     iterator = undefined,
+    restart_snapshot_on_unlock = false,
     pending_db_write = undefined,
     deferred_calls = [],
     db_write_seq = 0
@@ -292,6 +296,16 @@ remote_sync_missing_init(
         sync_call_timeout()
     ).
 
+remote_init_sync(
+    #swc_config{group = SwcGroup, transport = TMod}, RemotePeer
+) ->
+    TMod:rpc(
+        SwcGroup, RemotePeer, ?MODULE, rpc_init_sync, [], fast_call_timeout()
+    ).
+
+rpc_init_sync(#swc_config{} = Config) ->
+    get_init_sync(Config).
+
 -spec rpc_sync_missing_init(peer(), integer(), db_key() | 'first', config()) ->
     {'first', list()}
     | {'last', integer(), [object()]}
@@ -417,6 +431,9 @@ prepare_snapshot_bootstrap(Config) ->
 
 prepare_snapshot_bootstrap(#swc_config{store = StoreName}, Peer) ->
     gen_server:call(StoreName, {prepare_snapshot_bootstrap, Peer}, fast_call_timeout()).
+
+prepare_snapshot_repair(#swc_config{store = StoreName}, Peer) ->
+    gen_server:call(StoreName, {prepare_snapshot_repair, Peer}, fast_call_timeout()).
 
 get_bootstrap_peer(#swc_config{store = StoreName}) ->
     gen_server:call(StoreName, get_bootstrap_peer, fast_call_timeout()).
@@ -632,6 +649,17 @@ handle_call(
             {reply, {error, non_empty_store}, State}
     end;
 handle_call(
+    {prepare_snapshot_repair, Peer},
+    _From,
+    #state{peers = Peers} = State0
+) ->
+    case proplists:is_defined(Peer, Peers) of
+        true ->
+            {reply, ok, activate_snapshot_repair(Peer, State0)};
+        false ->
+            {reply, {error, not_member}, State0}
+    end;
+handle_call(
     {batch, Batch},
     _From,
     #state{
@@ -827,17 +855,29 @@ handle_cast(
                 false ->
                     {noreply, State0};
                 true ->
-                    {DbOps, #state{nodeclock = NodeClock} = State1} =
-                        lists:foldl(
-                            fun(Object, Acc) ->
-                                process_replicate_op(Object, Acc)
-                            end,
-                            {[], State0},
-                            Objects
-                        ),
-                    UpdateNodeClock_DBOp = update_nodeclock_db_op(NodeClock),
-                    db_write(Config, [UpdateNodeClock_DBOp | DbOps]),
-                    {noreply, cache_node_clock(State1)}
+                    case objects_exceed_clock_gap(Objects, State0#state.nodeclock) of
+                        true ->
+                            ?LOG_WARNING(
+                                "Replica ~p: broadcast from ~p exceeds the safe clock gap; "
+                                "starting stale snapshot repair",
+                                [State0#state.group, FromPeer]
+                            ),
+                            State1 = activate_snapshot_repair(FromPeer, State0),
+                            State2 = restart_exchange_for_snapshot(State1),
+                            {noreply, State2};
+                        false ->
+                            {DbOps, #state{nodeclock = NodeClock} = State1} =
+                                lists:foldl(
+                                    fun(Object, Acc) ->
+                                        process_replicate_op(Object, Acc)
+                                    end,
+                                    {[], State0},
+                                    Objects
+                                ),
+                            UpdateNodeClock_DBOp = update_nodeclock_db_op(NodeClock),
+                            db_write(Config, [UpdateNodeClock_DBOp | DbOps]),
+                            {noreply, cache_node_clock(State1)}
+                    end
             end;
         false ->
             % drop broadcast
@@ -924,8 +964,16 @@ handle_info(
         State#state.group, Reason
     ]),
     {stop, Reason, State#state{pending_db_write = undefined}};
-handle_info({'DOWN', MRef, process, Pid, _Info}, #state{sync_lock = {Pid, MRef}} = State) ->
-    {noreply, State#state{sync_lock = undefined}};
+handle_info(
+    {'DOWN', MRef, process, Pid, _Info},
+    #state{sync_lock = {Pid, MRef}, restart_snapshot_on_unlock = Restart} = State
+) ->
+    State1 = State#state{sync_lock = undefined, restart_snapshot_on_unlock = false},
+    case Restart of
+        true -> self() ! resume_snapshot_bootstrap;
+        false -> ok
+    end,
+    {noreply, State1};
 handle_info(Info, #state{pending_db_write = Pending, deferred_calls = Deferred} = State) when
     Pending =/= undefined
 ->
@@ -1153,6 +1201,65 @@ bootstrap_completion_db_ops(init_repair) ->
         {?DB_DEFAULT, ?BOOTSTRAP_KEY, ?DELETED},
         {?DB_DEFAULT, ?BOOTSTRAP_PEER_KEY, ?DELETED}
     ].
+
+activate_snapshot_repair(
+    Peer,
+    #state{group = Group, config = Config} = State0
+) ->
+    %% Persist the source before starting the exchange. If the node or store
+    %% restarts, the same partition resumes from the same current member.
+    ok = db_write(Config, [
+        bootstrap_in_progress_db_op(),
+        {?DB_DEFAULT, ?BOOTSTRAP_PEER_KEY, term_to_binary(Peer)},
+        {?DB_DEFAULT, ?INIT_SYNC_KEY, term_to_binary(false)}
+    ]),
+    persistent_term:put(init_sync_key(Group), false),
+    vmq_swc_group_coordinator:group_initialized(Group, false),
+    State0#state{
+        init_sync = false,
+        broadcast_enabled = false,
+        bootstrap_clock = undefined,
+        bootstrap_peer = Peer,
+        iterator = undefined
+    }.
+
+restart_exchange_for_snapshot(#state{sync_lock = undefined} = State) ->
+    self() ! resume_snapshot_bootstrap,
+    State;
+restart_exchange_for_snapshot(#state{sync_lock = {ExchangePid, _MRef}} = State) ->
+    %% The running exchange captured the pre-repair initialization state and
+    %% must not persist an ordinary repair batch after this transition.
+    exit(ExchangePid, stale_snapshot_repair),
+    State#state{restart_snapshot_on_unlock = true}.
+
+objects_exceed_clock_gap(Objects, NodeClock) ->
+    MaxGap = application:get_env(vmq_swc, max_clock_gap, 1_000_000),
+    lists:any(
+        fun({_SKey, {Values, _Context}}) ->
+            maps:fold(
+                fun({Id, Counter}, _Value, Exceeds) ->
+                    Exceeds orelse dot_exceeds_clock_gap(Id, Counter, NodeClock, MaxGap)
+                end,
+                false,
+                Values
+            )
+        end,
+        Objects
+    ).
+
+dot_exceeds_clock_gap(Id, Counter, NodeClock, MaxGap) ->
+    {Base, Bitmap} = swc_node:get(Id, NodeClock),
+    (not dot_is_known(Counter, Base, Bitmap)) andalso Counter - Base > MaxGap.
+
+dot_is_known(Counter, Base, _Bitmap) when Counter =< Base ->
+    true;
+dot_is_known(Counter, Base, Bitmap) ->
+    Offset = Counter - Base - 1,
+    BitmapWidth = byte_size(binary:encode_unsigned(Bitmap)) * 8,
+    case Offset >= BitmapWidth of
+        true -> false;
+        false -> ((Bitmap bsr Offset) band 1) =:= 1
+    end.
 
 repair_db_batches(repair, RepairDbOps, GcDbOps) ->
     [RepairDbOps, GcDbOps];

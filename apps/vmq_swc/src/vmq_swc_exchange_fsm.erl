@@ -295,12 +295,51 @@ update_local(
     internal,
     start,
     #state{
-        group = Group, config = Config, local_clock = NodeClock, remote_clock = RemoteClock
+        group = Group,
+        config = Config,
+        peer = Peer,
+        local_clock = NodeClock,
+        remote_clock = RemoteClock
     } = State
 ) ->
     % calculate the dots missing on this node but existing on remote node
     Init = vmq_swc_store:get_init_sync(Config),
     GlobalInit = persistent_term:get({vmq_swc_group_coordinator, init_sync}, 0),
+    case Init andalso clock_gap_exceeds(NodeClock, RemoteClock) of
+        true ->
+            case vmq_swc_store:remote_init_sync(Config, Peer) of
+                true ->
+                    case vmq_swc_store:prepare_snapshot_repair(Config, Peer) of
+                        ok ->
+                            ?LOG_WARNING(
+                                "Replica ~p: exchange with ~p exceeds the safe clock gap; "
+                                "starting stale snapshot repair",
+                                [Group, Peer]
+                            ),
+                            {next_state, initial_sync_new,
+                                State#state{start_ts = erlang:monotonic_time(millisecond)},
+                                [{next_event, internal, init_sync}]};
+                        {error, Reason} ->
+                            ?LOG_WARNING(
+                                "Replica ~p: cannot start stale snapshot repair from ~p: ~p",
+                                [Group, Peer, Reason]
+                            ),
+                            teardown(State)
+                    end;
+                _ ->
+                    %% Never take a full snapshot from a peer which is itself
+                    %% incomplete. A later exchange can select another member.
+                    ?LOG_WARNING(
+                        "Replica ~p: refusing stale snapshot repair from unready peer ~p",
+                        [Group, Peer]
+                    ),
+                    teardown(State)
+            end;
+        false ->
+            continue_update_local(Init, GlobalInit, Group, NodeClock, RemoteClock, State)
+    end.
+
+continue_update_local(Init, GlobalInit, Group, NodeClock, RemoteClock, State) ->
     case Init of
         false when GlobalInit == 0 ->
             {next_state, initial_sync_new,
@@ -511,6 +550,48 @@ sync_repair_batch([{_Id, []} | RestMissingDots], Batch, N, BatchSize) ->
     sync_repair_batch(RestMissingDots, Batch, N, BatchSize);
 sync_repair_batch([{Id, [Dot | Dots]} | RestMissingDots], Batch, N, BatchSize) ->
     sync_repair_batch([{Id, Dots} | RestMissingDots], [{Id, Dot} | Batch], N + 1, BatchSize).
+
+clock_gap_exceeds(LocalClock, RemoteClock) ->
+    MaxGap = application:get_env(vmq_swc, max_clock_gap, 1_000_000),
+    maps:fold(
+        fun(Id, {RemoteBase, RemoteBitmap}, Exceeds) ->
+            {LocalBase, LocalBitmap} = swc_node:get(Id, LocalClock),
+            RemoteMax = RemoteBase + bitmap_width(RemoteBitmap),
+            Exceeds orelse
+                (RemoteMax - LocalBase > MaxGap andalso
+                    entry_adds_knowledge(
+                        {LocalBase, LocalBitmap}, {RemoteBase, RemoteBitmap}
+                    ))
+        end,
+        false,
+        RemoteClock
+    ).
+
+entry_adds_knowledge({LocalBase, _LocalBitmap}, {RemoteBase, _RemoteBitmap}) when
+    RemoteBase > LocalBase
+->
+    %% Normalized bitmaps never contain the dot immediately above their base,
+    %% while the higher remote base does contain that dot.
+    true;
+entry_adds_knowledge({LocalBase, LocalBitmap}, {RemoteBase, RemoteBitmap}) ->
+    RemoteAboveLocal = RemoteBitmap bsr (LocalBase - RemoteBase),
+    (RemoteAboveLocal bor LocalBitmap) =/= LocalBitmap.
+
+bitmap_width(0) ->
+    0;
+bitmap_width(Bitmap) ->
+    Encoded = binary:encode_unsigned(Bitmap),
+    <<MostSignificantByte, _/binary>> = Encoded,
+    byte_size(Encoded) * 8 - leading_zero_bits(MostSignificantByte).
+
+leading_zero_bits(Byte) when Byte >= 16#80 -> 0;
+leading_zero_bits(Byte) when Byte >= 16#40 -> 1;
+leading_zero_bits(Byte) when Byte >= 16#20 -> 2;
+leading_zero_bits(Byte) when Byte >= 16#10 -> 3;
+leading_zero_bits(Byte) when Byte >= 16#08 -> 4;
+leading_zero_bits(Byte) when Byte >= 16#04 -> 5;
+leading_zero_bits(Byte) when Byte >= 16#02 -> 6;
+leading_zero_bits(_Byte) -> 7.
 
 remote_clock_request(Config, Peer) ->
     as_event(fun() ->

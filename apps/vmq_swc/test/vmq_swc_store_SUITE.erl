@@ -73,6 +73,15 @@ init_per_testcase(normal_sync_restart_test = Case, Config0) ->
 init_per_testcase(normal_sync_sparse_clock_test = Case, Config0) ->
     Config1 = [{sync_interval, 0}, {exchange_batch_size, 1} | Config0],
     init_per_testcase_(Case, Config1, [electra, flail]);
+init_per_testcase(stale_snapshot_broadcast_test = Case, Config0) ->
+    Config1 = [{sync_interval, 0}, {exchange_batch_size, 1} | Config0],
+    init_per_testcase_(Case, Config1, [electra, flail]);
+init_per_testcase(stale_snapshot_exchange_test = Case, Config0) ->
+    Config1 = [{sync_interval, 0}, {exchange_batch_size, 1}, {max_clock_gap, 10} | Config0],
+    init_per_testcase_(Case, Config1, [electra, flail]);
+init_per_testcase(stale_snapshot_restart_test = Case, Config0) ->
+    Config1 = [{sync_interval, 0}, {exchange_batch_size, 1}, {max_clock_gap, 10} | Config0],
+    init_per_testcase_(Case, Config1, [electra, flail]);
 init_per_testcase(full_sync_test = Case, Config0) ->
     Config1 = [{exchange_batch_size, 1}|Config0],
     init_per_testcase_(Case, Config1, [electra, katana, flail, gargoyle]);
@@ -152,6 +161,9 @@ groups() ->
                 normal_sync_tombstone_gc_test,
                 normal_sync_restart_test,
                 normal_sync_sparse_clock_test,
+                stale_snapshot_broadcast_test,
+                stale_snapshot_exchange_test,
+                stale_snapshot_restart_test,
                 siblings_test,
                 cluster_leave_test,
                 cluster_join_test,
@@ -492,6 +504,112 @@ normal_sync_sparse_clock_test(Config) ->
     %% a complete bootstrap snapshot it must not claim the unrelated base dot
     %% for which no object was returned.
     ?assertEqual(ExpectedReceivingEntry, swc_node:get(SparseId, ReceivingClock)).
+
+stale_snapshot_broadcast_test(Config) ->
+    [SourceNode, ReceivingNode] = Nodes = proplists:get_value(nodes, Config),
+    ?assertEqual(ok, rpc:call(ReceivingNode, vmq_swc_peer_service, join, [SourceNode])),
+    ok = vmq_swc_test_utils:wait_until_joined(Nodes, lists:sort(Nodes)),
+    Prefix = stale_broadcast,
+    ok = put_metadata(SourceNode, Prefix, shared, initial, []),
+    ok = wait_until_converged(Nodes, Prefix, shared, initial),
+    disable_broadcast(Nodes),
+    ok = put_metadata(ReceivingNode, Prefix, local_only, local_value, []),
+    StorePid = rpc:call(ReceivingNode, erlang, whereis, [?STORE_NAME]),
+
+    SourceId = set_local_counter(SourceNode, 4_600_000),
+    ok = rpc:call(SourceNode, vmq_swc_store, set_broadcast,
+                  [config(SourceNode), true]),
+    ok = put_metadata(SourceNode, Prefix, high_dot, source_value, []),
+
+    ok = wait_until_converged(Nodes, Prefix, high_dot, source_value),
+    ?assertEqual(local_value,
+                 get_metadata(ReceivingNode, Prefix, local_only, [{allow_put, false}])),
+    ?assertEqual(StorePid, rpc:call(ReceivingNode, erlang, whereis, [?STORE_NAME])),
+    ReceivingClock = rpc:call(ReceivingNode, vmq_swc_store, node_clock,
+                              [config(ReceivingNode)]),
+    {SourceCounter, 0} = swc_node:get(SourceId, ReceivingClock),
+    ?assert(SourceCounter >= 4_600_001),
+    ?assertEqual(true, rpc:call(ReceivingNode, vmq_swc_store, get_init_sync,
+                                [config(ReceivingNode)])),
+    ?assertEqual(not_found, bootstrap_marker(ReceivingNode)),
+    ?assertEqual(not_found, bootstrap_peer_marker(ReceivingNode)),
+
+    rpc:call(SourceNode, erlang, send, [?STORE_NAME, {sync_with, ReceivingNode}]),
+    ok = wait_until_converged(Nodes, Prefix, local_only, local_value).
+
+stale_snapshot_exchange_test(Config) ->
+    [SourceNode, ReceivingNode] = Nodes = proplists:get_value(nodes, Config),
+    ?assertEqual(ok, rpc:call(ReceivingNode, vmq_swc_peer_service, join, [SourceNode])),
+    ok = vmq_swc_test_utils:wait_until_joined(Nodes, lists:sort(Nodes)),
+    Prefix = stale_exchange,
+    ok = put_metadata(SourceNode, Prefix, shared, initial, []),
+    ok = wait_until_converged(Nodes, Prefix, shared, initial),
+    disable_broadcast(Nodes),
+    ok = put_metadata(ReceivingNode, Prefix, local_only, local_value, []),
+    StorePid = rpc:call(ReceivingNode, erlang, whereis, [?STORE_NAME]),
+
+    _SourceId = set_local_counter(SourceNode, 1_000),
+    ok = put_metadata(SourceNode, Prefix, high_dot, source_value, []),
+    rpc:call(ReceivingNode, erlang, send, [?STORE_NAME, {sync_with, SourceNode}]),
+
+    ok = wait_until_converged(Nodes, Prefix, high_dot, source_value),
+    ?assertEqual(local_value,
+                 get_metadata(ReceivingNode, Prefix, local_only, [{allow_put, false}])),
+    ?assertEqual(StorePid, rpc:call(ReceivingNode, erlang, whereis, [?STORE_NAME])),
+    ?assertEqual(true, rpc:call(ReceivingNode, vmq_swc_store, get_init_sync,
+                                [config(ReceivingNode)])),
+    ?assertEqual(not_found, bootstrap_marker(ReceivingNode)),
+    ?assertEqual(not_found, bootstrap_peer_marker(ReceivingNode)),
+
+    rpc:call(SourceNode, erlang, send, [?STORE_NAME, {sync_with, ReceivingNode}]),
+    ok = wait_until_converged(Nodes, Prefix, local_only, local_value).
+
+stale_snapshot_restart_test(Config) ->
+    [SourceNode, ReceivingNode] = Nodes = proplists:get_value(nodes, Config),
+    ?assertEqual(ok, rpc:call(ReceivingNode, vmq_swc_peer_service, join, [SourceNode])),
+    ok = vmq_swc_test_utils:wait_until_joined(Nodes, lists:sort(Nodes)),
+    Prefix = stale_restart,
+    ok = put_metadata(SourceNode, Prefix, shared, initial, []),
+    ok = wait_until_converged(Nodes, Prefix, shared, initial),
+    disable_broadcast(Nodes),
+    ok = put_metadata(ReceivingNode, Prefix, local_only, local_value, []),
+
+    _SourceId = set_local_counter(SourceNode, 1_000),
+    lists:foreach(fun(I) ->
+                          ok = put_metadata(SourceNode, Prefix, I, I, [])
+                  end, lists:seq(1, 500)),
+    ok = rpc:call(SourceNode, vmq_swc_store, set_broadcast,
+                  [config(SourceNode), true]),
+    ok = put_metadata(SourceNode, Prefix, trigger, source_value, []),
+    ok = vmq_swc_test_utils:wait_until(
+           fun() ->
+                   bootstrap_marker(ReceivingNode) =/= not_found andalso
+                   get_metadata(ReceivingNode, Prefix, 100,
+                                [{allow_put, false}]) =:= 100 andalso
+                   rpc:call(ReceivingNode, vmq_swc_store, get_init_sync,
+                            [config(ReceivingNode)]) =:= false
+           end, 60*3, 10),
+    ?assertEqual(false,
+                 rpc:call(ReceivingNode, vmq_swc_group_coordinator, is_ready, [])),
+    ?assertEqual(0, swc_initialized_metric(ReceivingNode)),
+
+    restart_remote_store(ReceivingNode),
+    ?assertEqual(false, rpc:call(ReceivingNode, vmq_swc_store, get_init_sync,
+                                 [config(ReceivingNode)])),
+    rpc:call(ReceivingNode, erlang, send, [?STORE_NAME, {sync_with, SourceNode}]),
+    ok = wait_until_converged(Nodes, Prefix, trigger, source_value),
+    ok = wait_until_converged(Nodes, Prefix, 1, 1),
+    ok = wait_until_converged(Nodes, Prefix, 250, 250),
+    ok = wait_until_converged(Nodes, Prefix, 500, 500),
+    ?assertEqual(local_value,
+                 get_metadata(ReceivingNode, Prefix, local_only, [{allow_put, false}])),
+    ?assertEqual(not_found, bootstrap_marker(ReceivingNode)),
+    ?assertEqual(not_found, bootstrap_peer_marker(ReceivingNode)),
+    ?assertEqual(true,
+                 rpc:call(ReceivingNode, vmq_swc_group_coordinator, is_ready, [])),
+    ?assertEqual(1, swc_initialized_metric(ReceivingNode)),
+    rpc:call(SourceNode, erlang, send, [?STORE_NAME, {sync_with, ReceivingNode}]),
+    ok = wait_until_converged(Nodes, Prefix, local_only, local_value).
 
 siblings_test(Config) ->
     [Node1|OtherNodes] = Nodes = proplists:get_value(nodes, Config),

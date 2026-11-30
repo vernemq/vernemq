@@ -1,4 +1,5 @@
 - Make empty nodes automatically run a resumable SWC snapshot bootstrap when joining a cluster. A join now completes only after bootstrap and bidirectional cluster transport are ready. `vmq_swc.init_sync_procedure` remains available as a deprecated eager-start override and defaults to `off`. Bootstrap readiness is exposed through `/health/ready` and the `swc_initialized` metric.
+- Repair existing cluster members which restart far behind by detecting unsafe SWC clock gaps before broadcast or anti-entropy can construct an oversized sparse bitmap. Only the affected SWC partition runs a resumable snapshot repair from the ready member which exposed the gap, while concurrent local writes are preserved.
 - Spec compliance: reject a CONNECT whose Will QoS is 3 (MQTT-3.1.2-14 in MQTT 3.1.1, MQTT-3.1.2-12 in MQTT 5)
   instead of accepting it.
 - Dependency: Update Hackney to 4.10.1. Webhook endpoints on a unix socket (`http+unix://`)
