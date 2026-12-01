@@ -39,6 +39,7 @@ init_per_testcase(Case, Config) ->
     vmq_server_cmd:set_config(max_client_id_size, 100),
     vmq_server_cmd:set_config(topic_alias_max_client, 0),
     vmq_server_cmd:set_config(topic_alias_max_broker, 0),
+    vmq_server_cmd:set_config(upgrade_outgoing_qos, false),
     case lists:member(Case, [shared_subscription_offline,
                              shared_subscription_online_first]) of
         true ->
@@ -71,9 +72,12 @@ groups() ->
          publish_c2b_qos2_duplicate_test,
          publish_b2c_disconnect_qos1_test,
          publish_b2c_disconnect_qos2_test,
+         queued_publish_uses_effective_qos_test,
          publish_c2b_disconnect_qos2_test,
          publish_b2c_ensure_valid_msg_ids_test,
          pattern_matching_test,
+         prefix_filter_removal_keeps_longer_filter_routable_test,
+         prefix_filter_removal_keeps_longer_filter_routable_ordered_trie_test,
          drop_dollar_topic_publish,
          message_size_exceeded_close,
          shared_subscription_offline,
@@ -356,6 +360,56 @@ publish_b2c_disconnect_qos2_test(Config) ->
     ok = expect_alive(Socket2),
     ok = gen_tcp:close(Socket2).
 
+queued_publish_uses_effective_qos_test(Config) ->
+    ClientId = vmq_cth:ustr(Config) ++ "queued-effective-qos-test",
+    Topic = "queued/effective/qos/" ++ ClientId,
+    Connect = mqtt5_v4compat:gen_connect(
+                ClientId, [{keepalive, 60}, {clean_session, false}], Config),
+    Connack1 = mqtt5_v4compat:gen_connack(success, Config),
+    Connack2 = mqtt5_v4compat:gen_connack(true, success, Config),
+    Subscribe = mqtt5_v4compat:gen_subscribe(3265, Topic, 1, Config),
+    Suback = mqtt5_v4compat:gen_suback(3265, 1, Config),
+    Published = mqtt5_v4compat:gen_publish(
+                  Topic, 2, <<"queued-effective-qos">>, [{mid, 7}], Config),
+    Expected = mqtt5_v4compat:gen_publish(
+                 Topic, 1, <<"queued-effective-qos">>, [{mid, 1}], Config),
+    Puback = mqtt5_v4compat:gen_puback(1, Config),
+
+    enable_on_publish(),
+    enable_on_subscribe(),
+    {ok, Socket} = mqtt5_v4compat:do_client_connect(Connect, Connack1, [], Config),
+    ok = gen_tcp:send(Socket, Subscribe),
+    ok = mqtt5_v4compat:expect_packet(Socket, "suback", Suback, Config),
+    ok = gen_tcp:close(Socket),
+    SubscriberId = {"", list_to_binary(ClientId)},
+    ok = wait_for_queue_offline(SubscriberId, 50),
+
+    helper_pub_qos2("queued-effective-qos-publisher", 7, Published, Config),
+
+    {ok, Socket1} = mqtt5_v4compat:do_client_connect(Connect, Connack2, [], Config),
+    ok = mqtt5_v4compat:expect_packet(Socket1, "queued publish", Expected, Config),
+    ok = gen_tcp:send(Socket1, Puback),
+    disable_on_publish(),
+    disable_on_subscribe(),
+    ok = gen_tcp:close(Socket1).
+
+wait_for_queue_offline(_SubscriberId, 0) ->
+    {error, queue_not_offline};
+wait_for_queue_offline(SubscriberId, Retries) ->
+    case vmq_reg:get_queue_pid(SubscriberId) of
+        QPid when is_pid(QPid) ->
+            case vmq_queue:status(QPid) of
+                {offline, _, _, _, _} ->
+                    ok;
+                _ ->
+                    timer:sleep(20),
+                    wait_for_queue_offline(SubscriberId, Retries - 1)
+            end;
+        _ ->
+            timer:sleep(20),
+            wait_for_queue_offline(SubscriberId, Retries - 1)
+    end.
+
 publish_b2c_retry_qos1_test(Config) ->
     Connect = packet:gen_connect("pub-qos1-timeout-test", [{keepalive, 60}]),
     Connack = packet:gen_connack(0),
@@ -609,6 +663,81 @@ pattern_test(SubTopic, PubTopic, Config) ->
     disable_on_publish(),
     disable_on_subscribe(),
     ok = gen_tcp:close(Socket).
+
+%% Removing a wildcard filter that is a strict prefix of another live
+%% filter (here "prefix/+" vs "prefix/+/+") must not break routing for the
+%% longer filter, regardless of the order in which they were added.
+prefix_filter_removal_keeps_longer_filter_routable_test(Config) ->
+    prefix_filter_removal(Config).
+
+%% Same scenario, routed through the vmq_reg_ordered_trie reg view.
+prefix_filter_removal_keeps_longer_filter_routable_ordered_trie_test(Config) ->
+    case vmq_reg_sup:start_reg_view(vmq_reg_ordered_trie) of
+        {ok, _} -> ok;
+        {error, {already_started, _}} -> ok
+    end,
+    ok = wait_until_reg_view_ready(vmq_reg_ordered_trie, 50),
+    vmq_config:set_env(default_reg_view, vmq_reg_ordered_trie, false),
+    try
+        prefix_filter_removal(Config)
+    after
+        vmq_config:set_env(default_reg_view, vmq_reg_trie, false),
+        vmq_reg_sup:stop_reg_view(vmq_reg_ordered_trie),
+        %% Reset the readiness flag as vmq_server_sup does at boot, so a
+        %% later test does not see a stopped ordered trie as ready.
+        persistent_term:put({subscribe_trie_ready, vmq_reg_ordered_trie}, 0)
+    end.
+
+wait_until_reg_view_ready(RegView, 0) ->
+    {error, {not_ready, RegView}};
+wait_until_reg_view_ready(RegView, N) ->
+    case persistent_term:get({subscribe_trie_ready, RegView}, 0) of
+        1 ->
+            ok;
+        _ ->
+            timer:sleep(100),
+            wait_until_reg_view_ready(RegView, N - 1)
+    end.
+
+prefix_filter_removal(Config) ->
+    enable_on_publish(),
+    enable_on_subscribe(),
+    vmq_test_utils:reset_tables(),
+    LongFilter = "prefix/+/+",
+    ShortFilter = "prefix/+",
+    PubTopic = "prefix/a/b",
+    Connack = mqtt5_v4compat:gen_connack(success, Config),
+    ConnectLong = mqtt5_v4compat:gen_connect("prefix-long", [{keepalive, 60}], Config),
+    {ok, LongSocket} = mqtt5_v4compat:do_client_connect(ConnectLong, Connack, [], Config),
+    ok = gen_tcp:send(LongSocket, mqtt5_v4compat:gen_subscribe(1, LongFilter, 0, Config)),
+    ok = mqtt5_v4compat:expect_packet(LongSocket, "suback", mqtt5_v4compat:gen_suback(1, 0, Config), Config),
+    %% A second client adds the shorter filter, then removes it, once by
+    %% unsubscribing and once by disconnecting.
+    ConnectShort = mqtt5_v4compat:gen_connect("prefix-short", [{keepalive, 60}], Config),
+    {ok, ShortSocket} = mqtt5_v4compat:do_client_connect(ConnectShort, Connack, [], Config),
+    ok = gen_tcp:send(ShortSocket, mqtt5_v4compat:gen_subscribe(2, ShortFilter, 0, Config)),
+    ok = mqtt5_v4compat:expect_packet(ShortSocket, "suback", mqtt5_v4compat:gen_suback(2, 0, Config), Config),
+    ok = gen_tcp:send(ShortSocket, mqtt5_v4compat:gen_unsubscribe(3, ShortFilter, Config)),
+    ok = mqtt5_v4compat:expect_packet(ShortSocket, "unsuback", mqtt5_v4compat:gen_unsuback(3, Config), Config),
+    ok = publish_and_expect(LongSocket, PubTopic, Config),
+    ok = gen_tcp:send(ShortSocket, mqtt5_v4compat:gen_subscribe(4, ShortFilter, 0, Config)),
+    ok = mqtt5_v4compat:expect_packet(ShortSocket, "suback", mqtt5_v4compat:gen_suback(4, 0, Config), Config),
+    ok = gen_tcp:send(ShortSocket, mqtt5_v4compat:gen_disconnect(Config)),
+    ok = gen_tcp:close(ShortSocket),
+    ok = publish_and_expect(LongSocket, PubTopic, Config),
+    disable_on_publish(),
+    disable_on_subscribe(),
+    ok = gen_tcp:close(LongSocket).
+
+publish_and_expect(SubSocket, PubTopic, Config) ->
+    Publish = mqtt5_v4compat:gen_publish(PubTopic, 0, <<"message">>, [], Config),
+    Connect = mqtt5_v4compat:gen_connect("prefix-pub", [{keepalive, 60}], Config),
+    Connack = mqtt5_v4compat:gen_connack(success, Config),
+    {ok, PubSocket} = mqtt5_v4compat:do_client_connect(Connect, Connack, [], Config),
+    ok = gen_tcp:send(PubSocket, Publish),
+    ok = gen_tcp:send(PubSocket, mqtt5_v4compat:gen_disconnect(Config)),
+    ok = gen_tcp:close(PubSocket),
+    mqtt5_v4compat:expect_packet(SubSocket, "publish", Publish, Config).
 
 not_allowed_publish_close_qos0_mqtt_3_1(_) ->
     Connect = packet:gen_connect("pattern-sub-test", [{keepalive, 60}]),

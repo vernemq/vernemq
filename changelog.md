@@ -1,4 +1,15 @@
 - Bugfix: Publish client Will messages during graceful shutdown, with cleanup bounded by the configurable `listener.shutdown_timeout`.
+- New feature: TLS listeners can trust an intermediate CA from the `cafile` as trust anchor (new `partial_chain` setting for `ssl`, `wss`, `vmqs` and `https` listeners).
+- Bugfix: Load subscriber records with subscriptions on multiple nodes without crashing subscription trie initialization.
+- Spec compliance: persist the effective outgoing QoS for offline messages so that later delivery from offline queue uses the correct resulting QoS.
+- Spec compliance: reject a CONNECT whose Will QoS is 3 (MQTT-3.1.2-14 in MQTT 3.1.1, MQTT-3.1.2-12 in MQTT 5)
+  instead of accepting it.
+- Dependency: Update Hackney to 4.10.1. Webhook endpoints on a unix socket (`http+unix://`)
+  now work; pooled requests to them always failed with `nxdomain`. Socket paths with capital
+  letters also work now.
+- Bugfix: Removing a wildcard subscription that is a prefix of another wildcard subscription (e.g. `a/+` while `a/+/+` is subscribed) no longer stops messages from being routed to the longer subscription (`vmq_reg_trie` and `vmq_reg_ordered_trie`).
+- Bugfix: TLS listeners with a `crlfile` now reject revoked client certificates with a `certificate_revoked` alert instead of a generic `handshake_failure`.
+- Bugfix: Don't drop the first CONNECT of a client with a persistent session that reconnects to another node after the node holding its session went down.
 - Spec compliance: preserve the retain-as-published flag for persisted offline messages delivered after MQTT 5 session reconnects.
 - Spec compliance: deliver MQTT 5 last will messages when clients send DISCONNECT packets with invalid reason codes.
 - Enhancement: Fix vmq_webhooks caching to honor Cache-Control: no-store/no-cache and avoid storing responses with non-positive max-age, preventing stale cache entries from accumulating.
@@ -10,6 +21,12 @@
   enabled but without `require_certificate`.
 - Feature: Add `vmq-admin webhooks pool show` command to display in-use, idle, and maximum connection counts for registered webhook connection pools.
 - Bugfix: Fix MQTT session termination caused by late internal cluster enqueue replies.
+- Dependency: Update Hackney to 4.9.1. New pooled connections are opened by the requesting
+  process instead of the pool, so one slow connect no longer stalls every request to the same
+  webhook endpoint. A configured `vmq_webhooks.cafile` now limits trust to that CA.
+- Bugfix: `vmq_webhooks.pool_max_connections` caps concurrent webhook requests again. Since
+  the update to Hackney 4, concurrency was capped at Hackney's default of 50 per host:port
+  regardless of this setting, and requests beyond it failed with `checkout_timeout`.
 
 ## VerneMQ 2.2.1
 
