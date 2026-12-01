@@ -317,8 +317,9 @@ update_local(
                                 [Group, Peer]
                             ),
                             {next_state, initial_sync_new,
-                                State#state{start_ts = erlang:monotonic_time(millisecond)},
-                                [{next_event, internal, init_sync}]};
+                                State#state{start_ts = erlang:monotonic_time(millisecond)}, [
+                                    {next_event, internal, init_sync}
+                                ]};
                         {error, Reason} ->
                             ?LOG_WARNING(
                                 "Replica ~p: cannot start stale snapshot repair from ~p: ~p",
