@@ -37,6 +37,7 @@ groups() ->
      empty_client_id,
      invalid_id,
      session_take_over,
+     session_migration,
      uname_no_password_success,
      password_no_uname_success,
      uname_password_denied,
@@ -123,6 +124,34 @@ session_take_over(_Config) ->
     ok = packetv5:expect_frame(Socket, Disconnect),
     ok = gen_tcp:close(Socket),
     ok = gen_tcp:close(NewSocket).
+
+session_migration(_Config) ->
+    %% Migrating an online queue disconnects its session with the internal
+    %% disconnect_migration reason. That isn't an MQTT reason code, so the
+    %% session must send Session taken over and close without crashing.
+    vmq_server_cmd:set_config(allow_anonymous, true),
+    vmq_config:configure_node(),
+    Connack = packetv5:gen_connack(),
+    {ok, Socket} = packetv5:do_client_connect(
+        packetv5:gen_connect("migrate-session-from", [{keepalive, 10}]), Connack, []
+    ),
+    {ok, OtherSocket} = packetv5:do_client_connect(
+        packetv5:gen_connect("migrate-session-to", [{keepalive, 10}]), Connack, []
+    ),
+    QPid = vmq_queue_sup_sup:get_queue_pid({"", <<"migrate-session-from">>}),
+    OtherQPid = vmq_queue_sup_sup:get_queue_pid({"", <<"migrate-session-to">>}),
+    [SessionPid] = vmq_queue:get_sessions(QPid),
+    MRef = monitor(process, SessionPid),
+    ok = vmq_queue:migrate(QPid, OtherQPid),
+    ok = packetv5:expect_frame(Socket, packetv5:gen_disconnect(?M5_SESSION_TAKEN_OVER, #{})),
+    receive
+        {'DOWN', MRef, process, SessionPid, Reason} ->
+            normal = Reason
+    after 5000 ->
+        ct:fail(session_not_stopped)
+    end,
+    {error, closed} = gen_tcp:recv(Socket, 0, 5000),
+    ok = gen_tcp:close(OtherSocket).
 
 uname_no_password_success(_Config) ->
     %% Connect = packet:gen_connect("connect-uname-test-", [{keepalive,10}, {username, "user"}]),

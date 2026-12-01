@@ -995,6 +995,11 @@ terminate(
                 %% MQTT errors and as such we don't tell the client
                 %% about them, we just drop the connection.
                 [];
+            ?DISCONNECT_MIGRATION ->
+                %% Internal reason code: an online queue is only migrated when
+                %% the client connected to another node, so tell it its session
+                %% was taken over.
+                [gen_disconnect(?SESSION_TAKEN_OVER, Props)];
             _ ->
                 [gen_disconnect(Reason, Props)]
         end,
