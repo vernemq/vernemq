@@ -76,8 +76,10 @@
     prepare_snapshot_bootstrap/2,
     prepare_snapshot_repair/2,
     get_bootstrap_peer/1,
+    get_snapshot_kind/1,
     set_broadcast_by_groupname/2,
     get_init_sync/1,
+    get_init_sync_state/1,
     reset_iterator_by_groupname/1
 ]).
 
@@ -113,6 +115,7 @@
     init_sync :: boolean(),
     bootstrap_clock = undefined :: undefined | nodeclock(),
     bootstrap_peer = undefined :: undefined | peer(),
+    snapshot_kind = undefined :: undefined | initial_sync | stale_repair,
     iterator = undefined,
     restart_snapshot_on_unlock = false,
     pending_db_write = undefined,
@@ -127,6 +130,7 @@
 -define(INIT_SYNC_KEY, <<"ISY">>).
 -define(BOOTSTRAP_KEY, <<"IBS">>).
 -define(BOOTSTRAP_PEER_KEY, <<"IBP">>).
+-define(SNAPSHOT_KIND_KEY, <<"IBK">>).
 
 start_link(#swc_config{store = StoreName} = Config) ->
     gen_server:start_link({local, StoreName}, ?MODULE, [Config], []).
@@ -420,6 +424,12 @@ init_and_reset_dkm(#swc_config{store = StoreName} = _Config) ->
 get_init_sync(#swc_config{group = Group} = _Config) ->
     persistent_term:get(init_sync_key(Group), true).
 
+get_init_sync_state(#swc_config{group = Group} = _Config) ->
+    {
+        persistent_term:get(init_sync_key(Group), true),
+        persistent_term:get(snapshot_kind_key(Group), undefined)
+    }.
+
 set_init_sync_by_groupname(Group, InitSync) when is_boolean(InitSync) ->
     StoreName = list_to_atom("vmq_swc_store_" ++ atom_to_list(Group)),
     Res = gen_server:call(StoreName, {set_init_sync, InitSync}, fast_call_timeout()),
@@ -437,6 +447,9 @@ prepare_snapshot_repair(#swc_config{store = StoreName}, Peer) ->
 
 get_bootstrap_peer(#swc_config{store = StoreName}) ->
     gen_server:call(StoreName, get_bootstrap_peer, fast_call_timeout()).
+
+get_snapshot_kind(#swc_config{group = Group}) ->
+    persistent_term:get(snapshot_kind_key(Group), undefined).
 
 set_broadcast_by_groupname(Group, IsBroadcastEnabled) when
     is_boolean(IsBroadcastEnabled)
@@ -494,6 +507,12 @@ init([
             not_found -> false;
             {ok, BootstrapRes} -> binary_to_term(BootstrapRes)
         end,
+    SnapshotKind =
+        case {BootstrapInProgress, vmq_swc_db:get(Config, default, ?SNAPSHOT_KIND_KEY, [])} of
+            {true, not_found} -> initial_sync;
+            {true, {ok, SnapshotKindRes}} -> snapshot_kind(binary_to_term(SnapshotKindRes));
+            _ -> undefined
+        end,
     BootstrapPeer =
         case vmq_swc_db:get(Config, default, ?BOOTSTRAP_PEER_KEY, []) of
             not_found -> undefined;
@@ -519,6 +538,7 @@ init([
         end,
     vmq_swc_group_coordinator:group_initialized(Group, Init1),
     persistent_term:put(init_sync_key(Group), Init1),
+    persistent_term:put(snapshot_kind_key(Group), SnapshotKind),
     IsBroadcastEnabled =
         case Init1 of
             false -> false;
@@ -585,7 +605,8 @@ init([
         periodic_gc = IsPeriodicGc,
         broadcast_enabled = IsBroadcastEnabled,
         init_sync = Init1,
-        bootstrap_peer = BootstrapPeer
+        bootstrap_peer = BootstrapPeer,
+        snapshot_kind = SnapshotKind
     }),
     State1 = restore_subscriptions(StoreName, State0),
     case {Init1, BootstrapPeer} of
@@ -631,18 +652,19 @@ handle_call(
         true ->
             %% This is persisted before cluster membership changes, ensuring
             %% that broadcasts cannot expose an empty joining store as ready.
-            ok = db_write(Config, [
-                bootstrap_in_progress_db_op(),
+            ok = db_write(Config, snapshot_in_progress_db_ops(initial_sync) ++ [
                 {?DB_DEFAULT, ?BOOTSTRAP_PEER_KEY, term_to_binary(Peer)},
                 {?DB_DEFAULT, ?INIT_SYNC_KEY, term_to_binary(false)}
             ]),
             persistent_term:put(init_sync_key(Group), false),
+            persistent_term:put(snapshot_kind_key(Group), initial_sync),
             vmq_swc_group_coordinator:group_initialized(Group, false),
             {reply, ok, State#state{
                 init_sync = false,
                 broadcast_enabled = false,
                 bootstrap_clock = undefined,
                 bootstrap_peer = Peer,
+                snapshot_kind = initial_sync,
                 iterator = undefined
             }};
         false ->
@@ -1089,6 +1111,9 @@ fast_call_timeout() ->
 init_sync_key(Group) ->
     {?MODULE, init_sync, Group}.
 
+snapshot_kind_key(Group) ->
+    {?MODULE, snapshot_kind, Group}.
+
 start_async_db_write(Config, DbOps, From, Reply, #state{db_write_seq = Seq0} = State) ->
     Seq = Seq0 + 1,
     StorePid = self(),
@@ -1148,8 +1173,10 @@ sync_repair_db_ops(RepairType, RemotePeer, RemoteNodeClock, MissingObjects, Last
                     %% imported clock must not become durable until the complete
                     %% snapshot has been applied. Otherwise a restart could
                     %% claim knowledge of objects which were never imported.
-                    BootstrapDbOp = bootstrap_in_progress_db_op(),
-                    {[[BootstrapDbOp], DbOps], State1}
+                    SnapshotDbOps = snapshot_in_progress_db_ops(
+                        snapshot_kind(State1#state.snapshot_kind)
+                    ),
+                    {[SnapshotDbOps, DbOps], State1}
             end;
         {true, RemoteWatermark} ->
             RepairNodeClock = repair_nodeclock(RepairType, State1),
@@ -1166,18 +1193,25 @@ sync_repair_db_ops(RepairType, RemotePeer, RemoteNodeClock, MissingObjects, Last
             ),
             UpdateNodeClock_DBop = update_nodeclock_db_op(NodeClock0),
             UpdateWatermark_DBop = update_watermark_db_op(Watermark),
+            persistent_term:put(snapshot_kind_key(State1#state.group), undefined),
             State2 = State1#state{
                 watermark = Watermark,
                 nodeclock = NodeClock0,
                 bootstrap_clock = undefined,
-                bootstrap_peer = undefined
+                bootstrap_peer = undefined,
+                snapshot_kind = undefined
             },
             CompletionDbOps = bootstrap_completion_db_ops(RepairType),
             RepairDbOps = sync_repair_db_ops(RepairType, [
                 UpdateNodeClock_DBop, UpdateWatermark_DBop | CompletionDbOps ++ DbOps
             ]),
             {GcDbOps, State3} = incremental_gc_db_ops(State2),
-            {repair_db_batches(RepairType, RepairDbOps, GcDbOps), State3}
+            {repair_db_batches(
+                RepairType,
+                snapshot_kind(State1#state.snapshot_kind),
+                RepairDbOps,
+                GcDbOps
+            ), State3}
     end.
 
 sync_repair_db_ops(repair, DbOps) ->
@@ -1190,8 +1224,11 @@ repair_nodeclock(repair, #state{nodeclock = NodeClock}) ->
 repair_nodeclock(init_repair, #state{bootstrap_clock = BootstrapClock}) ->
     BootstrapClock.
 
-bootstrap_in_progress_db_op() ->
-    {?DB_DEFAULT, ?BOOTSTRAP_KEY, term_to_binary(true)}.
+snapshot_in_progress_db_ops(Kind) ->
+    [
+        {?DB_DEFAULT, ?BOOTSTRAP_KEY, term_to_binary(true)},
+        {?DB_DEFAULT, ?SNAPSHOT_KIND_KEY, term_to_binary(Kind)}
+    ].
 
 bootstrap_completion_db_ops(repair) ->
     [];
@@ -1199,7 +1236,8 @@ bootstrap_completion_db_ops(init_repair) ->
     [
         {?DB_DEFAULT, ?INIT_SYNC_KEY, term_to_binary(true)},
         {?DB_DEFAULT, ?BOOTSTRAP_KEY, ?DELETED},
-        {?DB_DEFAULT, ?BOOTSTRAP_PEER_KEY, ?DELETED}
+        {?DB_DEFAULT, ?BOOTSTRAP_PEER_KEY, ?DELETED},
+        {?DB_DEFAULT, ?SNAPSHOT_KIND_KEY, ?DELETED}
     ].
 
 activate_snapshot_repair(
@@ -1208,18 +1246,19 @@ activate_snapshot_repair(
 ) ->
     %% Persist the source before starting the exchange. If the node or store
     %% restarts, the same partition resumes from the same current member.
-    ok = db_write(Config, [
-        bootstrap_in_progress_db_op(),
+    ok = db_write(Config, snapshot_in_progress_db_ops(stale_repair) ++ [
         {?DB_DEFAULT, ?BOOTSTRAP_PEER_KEY, term_to_binary(Peer)},
         {?DB_DEFAULT, ?INIT_SYNC_KEY, term_to_binary(false)}
     ]),
     persistent_term:put(init_sync_key(Group), false),
+    persistent_term:put(snapshot_kind_key(Group), stale_repair),
     vmq_swc_group_coordinator:group_initialized(Group, false),
     State0#state{
         init_sync = false,
         broadcast_enabled = false,
         bootstrap_clock = undefined,
         bootstrap_peer = Peer,
+        snapshot_kind = stale_repair,
         iterator = undefined
     }.
 
@@ -1261,12 +1300,17 @@ dot_is_known(Counter, Base, Bitmap) ->
         false -> ((Bitmap bsr Offset) band 1) =:= 1
     end.
 
-repair_db_batches(repair, RepairDbOps, GcDbOps) ->
+snapshot_kind(undefined) ->
+    initial_sync;
+snapshot_kind(Kind) when Kind =:= initial_sync; Kind =:= stale_repair ->
+    Kind.
+
+repair_db_batches(repair, _SnapshotKind, RepairDbOps, GcDbOps) ->
     [RepairDbOps, GcDbOps];
-repair_db_batches(init_repair, RepairDbOps, GcDbOps) ->
+repair_db_batches(init_repair, SnapshotKind, RepairDbOps, GcDbOps) ->
     %% DKM and object data can use different backends, so write the durable
     %% marker first rather than relying on one cross-backend atomic batch.
-    [[bootstrap_in_progress_db_op()], RepairDbOps, GcDbOps].
+    [snapshot_in_progress_db_ops(SnapshotKind), RepairDbOps, GcDbOps].
 
 db_write_batches(_Config, []) ->
     ok;

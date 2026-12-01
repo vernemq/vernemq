@@ -82,6 +82,18 @@ init_per_testcase(stale_snapshot_exchange_test = Case, Config0) ->
 init_per_testcase(stale_snapshot_restart_test = Case, Config0) ->
     Config1 = [{sync_interval, 0}, {exchange_batch_size, 1}, {max_clock_gap, 10} | Config0],
     init_per_testcase_(Case, Config1, [electra, flail]);
+init_per_testcase(stale_snapshot_same_key_merge_test = Case, Config0) ->
+    Config1 = [{sync_interval, 0}, {exchange_batch_size, 1}, {max_clock_gap, 10} | Config0],
+    init_per_testcase_(Case, Config1, [electra, flail]);
+init_per_testcase(metadata_lww_normal_sync_test = Case, Config0) ->
+    Config1 = [{sync_interval, 0}, {exchange_batch_size, 1} | Config0],
+    init_per_testcase_(Case, Config1, [electra, flail]);
+init_per_testcase(metadata_lww_stale_snapshot_test = Case, Config0) ->
+    Config1 = [{sync_interval, 0}, {exchange_batch_size, 1}, {max_clock_gap, 10} | Config0],
+    init_per_testcase_(Case, Config1, [electra, flail]);
+init_per_testcase(metadata_delete_semantics_test = Case, Config0) ->
+    Config1 = [{sync_interval, 0}, {exchange_batch_size, 1}, {max_clock_gap, 10} | Config0],
+    init_per_testcase_(Case, Config1, [electra, flail]);
 init_per_testcase(full_sync_test = Case, Config0) ->
     Config1 = [{exchange_batch_size, 1}|Config0],
     init_per_testcase_(Case, Config1, [electra, katana, flail, gargoyle]);
@@ -164,6 +176,10 @@ groups() ->
                 stale_snapshot_broadcast_test,
                 stale_snapshot_exchange_test,
                 stale_snapshot_restart_test,
+                stale_snapshot_same_key_merge_test,
+                metadata_lww_normal_sync_test,
+                metadata_lww_stale_snapshot_test,
+                metadata_delete_semantics_test,
                 siblings_test,
                 cluster_leave_test,
                 cluster_join_test,
@@ -533,6 +549,9 @@ stale_snapshot_broadcast_test(Config) ->
                                 [config(ReceivingNode)])),
     ?assertEqual(not_found, bootstrap_marker(ReceivingNode)),
     ?assertEqual(not_found, bootstrap_peer_marker(ReceivingNode)),
+    ?assertEqual(undefined,
+                 rpc:call(ReceivingNode, vmq_swc_store, get_snapshot_kind,
+                          [config(ReceivingNode)])),
 
     rpc:call(SourceNode, erlang, send, [?STORE_NAME, {sync_with, ReceivingNode}]),
     ok = wait_until_converged(Nodes, Prefix, local_only, local_value).
@@ -589,11 +608,19 @@ stale_snapshot_restart_test(Config) ->
                    rpc:call(ReceivingNode, vmq_swc_store, get_init_sync,
                             [config(ReceivingNode)]) =:= false
            end, 60*3, 10),
+    {ok, StaleRepairMarker} = bootstrap_marker(ReceivingNode),
+    ?assertEqual(true, binary_to_term(StaleRepairMarker)),
+    ?assertEqual(stale_repair,
+                 rpc:call(ReceivingNode, vmq_swc_store, get_snapshot_kind,
+                          [config(ReceivingNode)])),
     ?assertEqual(false,
                  rpc:call(ReceivingNode, vmq_swc_group_coordinator, is_ready, [])),
     ?assertEqual(0, swc_initialized_metric(ReceivingNode)),
 
     restart_remote_store(ReceivingNode),
+    ?assertEqual(stale_repair,
+                 rpc:call(ReceivingNode, vmq_swc_store, get_snapshot_kind,
+                          [config(ReceivingNode)])),
     ?assertEqual(false, rpc:call(ReceivingNode, vmq_swc_store, get_init_sync,
                                  [config(ReceivingNode)])),
     rpc:call(ReceivingNode, erlang, send, [?STORE_NAME, {sync_with, SourceNode}]),
@@ -605,11 +632,159 @@ stale_snapshot_restart_test(Config) ->
                  get_metadata(ReceivingNode, Prefix, local_only, [{allow_put, false}])),
     ?assertEqual(not_found, bootstrap_marker(ReceivingNode)),
     ?assertEqual(not_found, bootstrap_peer_marker(ReceivingNode)),
+    ?assertEqual(undefined,
+                 rpc:call(ReceivingNode, vmq_swc_store, get_snapshot_kind,
+                          [config(ReceivingNode)])),
     ?assertEqual(true,
                  rpc:call(ReceivingNode, vmq_swc_group_coordinator, is_ready, [])),
     ?assertEqual(1, swc_initialized_metric(ReceivingNode)),
     rpc:call(SourceNode, erlang, send, [?STORE_NAME, {sync_with, ReceivingNode}]),
     ok = wait_until_converged(Nodes, Prefix, local_only, local_value).
+
+stale_snapshot_same_key_merge_test(Config) ->
+    [SourceNode, ReceivingNode] = Nodes = proplists:get_value(nodes, Config),
+    ?assertEqual(ok, rpc:call(ReceivingNode, vmq_swc_peer_service, join, [SourceNode])),
+    ok = vmq_swc_test_utils:wait_until_joined(Nodes, lists:sort(Nodes)),
+    Prefix = stale_same_key,
+    SourceUpdatedKey = source_updated,
+    SourceDeletedKey = source_deleted,
+    ReceiverDeletedKey = receiver_deleted,
+    ConcurrentKey = concurrent,
+
+    %% Every key exists on the receiver before it becomes stale.
+    lists:foreach(
+        fun(Key) -> ok = put_metadata(SourceNode, Prefix, Key, initial, []) end,
+        [SourceUpdatedKey, SourceDeletedKey, ReceiverDeletedKey, ConcurrentKey]
+    ),
+    lists:foreach(
+        fun(Key) -> ok = wait_until_converged(Nodes, Prefix, Key, initial) end,
+        [SourceUpdatedKey, SourceDeletedKey, ReceiverDeletedKey, ConcurrentKey]
+    ),
+    disable_broadcast(Nodes),
+
+    %% These receiver-side changes must survive importing the source snapshot.
+    ok = delete_metadata(ReceivingNode, Prefix, ReceiverDeletedKey),
+    ok = put_metadata(ReceivingNode, Prefix, ConcurrentKey, receiver_value, []),
+
+    %% Give the source a clock gap large enough to select stale snapshot repair,
+    %% then update, delete, and concurrently write keys already on the receiver.
+    _SourceId = set_local_counter(SourceNode, 1_000),
+    ok = put_metadata(SourceNode, Prefix, SourceUpdatedKey, source_update, []),
+    ok = delete_metadata(SourceNode, Prefix, SourceDeletedKey),
+    ok = put_metadata(SourceNode, Prefix, ConcurrentKey, source_value, []),
+    rpc:call(ReceivingNode, erlang, send, [?STORE_NAME, {sync_with, SourceNode}]),
+
+    %% The source update and delete causally dominate the old receiver values.
+    %% The receiver delete dominates the unchanged source value, while the two
+    %% concurrent writes must both remain as siblings.
+    ok = wait_until_raw_values([ReceivingNode], Prefix, SourceUpdatedKey, [source_update]),
+    ok = wait_until_raw_values([ReceivingNode], Prefix, SourceDeletedKey, []),
+    ok = wait_until_raw_values([ReceivingNode], Prefix, ReceiverDeletedKey, []),
+    ok = wait_until_raw_values(
+        [ReceivingNode], Prefix, ConcurrentKey, [receiver_value, source_value]
+    ),
+
+    %% Pull the receiver's preserved dots back to the source. Deletes must not
+    %% resurrect and both concurrent branches must converge in both directions.
+    rpc:call(SourceNode, erlang, send, [?STORE_NAME, {sync_with, ReceivingNode}]),
+    ok = wait_until_raw_values(Nodes, Prefix, SourceUpdatedKey, [source_update]),
+    ok = wait_until_raw_values(Nodes, Prefix, SourceDeletedKey, []),
+    ok = wait_until_raw_values(Nodes, Prefix, ReceiverDeletedKey, []),
+    ok = wait_until_raw_values(Nodes, Prefix, ConcurrentKey, [receiver_value, source_value]).
+
+metadata_lww_normal_sync_test(Config) ->
+    metadata_lww_conflict_test(Config, {metadata_test, lww_normal}, false).
+
+metadata_lww_stale_snapshot_test(Config) ->
+    metadata_lww_conflict_test(Config, {metadata_test, lww_stale}, true).
+
+metadata_lww_conflict_test(Config, Prefix, TriggerStaleRepair) ->
+    [SourceNode, ReceivingNode] = Nodes = proplists:get_value(nodes, Config),
+    ?assertEqual(ok, rpc:call(ReceivingNode, vmq_swc_peer_service, join, [SourceNode])),
+    ok = vmq_swc_test_utils:wait_until_joined(Nodes, lists:sort(Nodes)),
+    Key = subscriber_like_value,
+    Initial = [{topic_a, 0}],
+    ReceiverValue = [{topic_a, 0}, {topic_b, 1}],
+    SourceValue = [{topic_a, 0}, {topic_c, 2}],
+
+    ok = metadata_put(SourceNode, Prefix, Key, Initial),
+    ok = wait_until_metadata_value(Nodes, Prefix, Key, Initial),
+    disable_broadcast(Nodes),
+
+    ok = metadata_put(ReceivingNode, Prefix, Key, ReceiverValue),
+    %% Keep the expected winner independent of scheduling while still checking
+    %% the plugin's actual timestamp ordering rather than assuming node order.
+    ct:sleep(2),
+    case TriggerStaleRepair of
+        true -> _ = set_local_counter(SourceNode, 1_000);
+        false -> ok
+    end,
+    ok = metadata_put(SourceNode, Prefix, Key, SourceValue),
+    [ReceiverTimestamped] = raw_values(ReceivingNode, Prefix, Key),
+    [SourceTimestamped] = raw_values(SourceNode, Prefix, Key),
+    ExpectedTimestamped = metadata_lww([ReceiverTimestamped, SourceTimestamped]),
+    {_Timestamp, ExpectedValue} = ExpectedTimestamped,
+
+    rpc:call(ReceivingNode, erlang, send, [?STORE_NAME, {sync_with, SourceNode}]),
+    ok = wait_until_raw_values(
+        [ReceivingNode], Prefix, Key, [ReceiverTimestamped, SourceTimestamped]
+    ),
+
+    %% metadata_get resolves the two complete values using the timestamp wrapper
+    %% and writes the winner back with context covering both siblings.
+    ?assertEqual(ExpectedValue, metadata_get(ReceivingNode, Prefix, Key)),
+    rpc:call(SourceNode, erlang, send, [?STORE_NAME, {sync_with, ReceivingNode}]),
+    ok = wait_until_raw_values(Nodes, Prefix, Key, [ExpectedTimestamped]),
+    lists:foreach(
+        fun(Node) -> ?assertEqual(ExpectedValue, metadata_get(Node, Prefix, Key)) end,
+        Nodes
+    ),
+
+    %% Resolution remains stable across a store restart.
+    restart_remote_store(ReceivingNode),
+    ?assertEqual(ExpectedValue, metadata_get(ReceivingNode, Prefix, Key)).
+
+metadata_delete_semantics_test(Config) ->
+    [SourceNode, ReceivingNode] = Nodes = proplists:get_value(nodes, Config),
+    ?assertEqual(ok, rpc:call(ReceivingNode, vmq_swc_peer_service, join, [SourceNode])),
+    ok = vmq_swc_test_utils:wait_until_joined(Nodes, lists:sort(Nodes)),
+    Prefix = {metadata_test, delete_semantics},
+    CausalDeleteKey = causal_delete,
+    SourcePutKey = source_concurrent_put,
+    ReceiverPutKey = receiver_concurrent_put,
+
+    lists:foreach(
+        fun(Key) -> ok = metadata_put(SourceNode, Prefix, Key, initial) end,
+        [CausalDeleteKey, SourcePutKey, ReceiverPutKey]
+    ),
+    lists:foreach(
+        fun(Key) -> ok = wait_until_metadata_value(Nodes, Prefix, Key, initial) end,
+        [CausalDeleteKey, SourcePutKey, ReceiverPutKey]
+    ),
+
+    %% A delete which has observed the value causally dominates it.
+    ok = metadata_delete(SourceNode, Prefix, CausalDeleteKey),
+    ok = wait_until_metadata_value(Nodes, Prefix, CausalDeleteKey, undefined),
+    ok = wait_until_raw_values(Nodes, Prefix, CausalDeleteKey, []),
+    disable_broadcast(Nodes),
+
+    %% Exercise both directions of a concurrent put/delete. SWC tombstones are
+    %% causal context rather than timestamped values, so the concurrent put is
+    %% intentionally add-wins at the metadata boundary.
+    ok = metadata_delete(ReceivingNode, Prefix, SourcePutKey),
+    ok = metadata_put(ReceivingNode, Prefix, ReceiverPutKey, receiver_value),
+    _ = set_local_counter(SourceNode, 1_000),
+    ok = metadata_put(SourceNode, Prefix, SourcePutKey, source_value),
+    ok = metadata_delete(SourceNode, Prefix, ReceiverPutKey),
+
+    rpc:call(ReceivingNode, erlang, send, [?STORE_NAME, {sync_with, SourceNode}]),
+    ok = wait_until_metadata_value([ReceivingNode], Prefix, SourcePutKey, source_value),
+    ok = wait_until_metadata_value([ReceivingNode], Prefix, ReceiverPutKey, receiver_value),
+    rpc:call(SourceNode, erlang, send, [?STORE_NAME, {sync_with, ReceivingNode}]),
+    ok = wait_until_metadata_value(Nodes, Prefix, SourcePutKey, source_value),
+    ok = wait_until_metadata_value(Nodes, Prefix, ReceiverPutKey, receiver_value),
+    ok = wait_until_raw_metadata_values(Nodes, Prefix, SourcePutKey, [source_value]),
+    ok = wait_until_raw_metadata_values(Nodes, Prefix, ReceiverPutKey, [receiver_value]).
 
 siblings_test(Config) ->
     [Node1|OtherNodes] = Nodes = proplists:get_value(nodes, Config),
@@ -826,6 +1001,11 @@ snapshot_bootstrap_restart_test(Config) ->
                    rpc:call(JoiningNode, vmq_swc_store, get_init_sync,
                             [config(JoiningNode)]) =:= false
            end, 60*3, 10),
+    {ok, InitialSyncMarker} = bootstrap_marker(JoiningNode),
+    ?assertEqual(true, binary_to_term(InitialSyncMarker)),
+    ?assertEqual(initial_sync,
+                 rpc:call(JoiningNode, vmq_swc_store, get_snapshot_kind,
+                          [config(JoiningNode)])),
 
     StoreSupId = {vmq_swc_store_sup, ?SWC_GROUP},
     ok = rpc:call(JoiningNode, supervisor, terminate_child, [vmq_swc_sup, StoreSupId]),
@@ -840,6 +1020,9 @@ snapshot_bootstrap_restart_test(Config) ->
            60, 100),
 
     %% The durable marker takes precedence over the now-disabled setting.
+    ?assertEqual(initial_sync,
+                 rpc:call(JoiningNode, vmq_swc_store, get_snapshot_kind,
+                          [config(JoiningNode)])),
     ?assertEqual(false, rpc:call(JoiningNode, vmq_swc_store, get_init_sync,
                                  [config(JoiningNode)])),
     rpc:call(JoiningNode, erlang, send, [?STORE_NAME, {sync_with, SourceNode}]),
@@ -854,6 +1037,9 @@ snapshot_bootstrap_restart_test(Config) ->
     ok = wait_until_converged(Nodes, bootstrap_restart, 250, 250),
     ok = wait_until_converged(Nodes, bootstrap_restart, 500, 500),
     ?assertEqual(not_found, bootstrap_marker(JoiningNode)),
+    ?assertEqual(undefined,
+                 rpc:call(JoiningNode, vmq_swc_store, get_snapshot_kind,
+                          [config(JoiningNode)])),
     ?assertEqual(true, rpc:call(JoiningNode, vmq_swc_store, get_init_sync,
                                 [config(JoiningNode)])).
 
@@ -1197,6 +1383,53 @@ put_metadata(Node, Prefix, Key, ValueOrFun, Opts) ->
 delete_metadata(Node, Prefix, Key) ->
     rpc:call(Node, vmq_swc, delete, [?SWC_GROUP, Prefix, Key]).
 
+metadata_put(Node, Prefix, Key, Value) ->
+    rpc:call(Node, vmq_swc_plugin, metadata_put, [Prefix, Key, Value]).
+
+metadata_get(Node, Prefix, Key) ->
+    rpc:call(Node, vmq_swc_plugin, metadata_get, [Prefix, Key]).
+
+metadata_delete(Node, Prefix, Key) ->
+    rpc:call(Node, vmq_swc_plugin, metadata_delete, [Prefix, Key]).
+
+raw_values(Node, Prefix, Key) ->
+    case read(Node, Prefix, Key) of
+        {Values, _Context} -> Values;
+        undefined -> []
+    end.
+
+metadata_lww(TimestampedValues) ->
+    [Newest | _] = lists:reverse(lists:keysort(1, TimestampedValues)),
+    Newest.
+
+wait_until_metadata_value(Nodes, Prefix, Key, ExpectedValue) ->
+    vmq_swc_test_utils:wait_until(
+        fun() ->
+            lists:all(
+                fun(Node) -> metadata_get(Node, Prefix, Key) =:= ExpectedValue end,
+                Nodes
+            )
+        end,
+        60 * 3,
+        100
+    ).
+
+wait_until_raw_metadata_values(Nodes, Prefix, Key, ExpectedValues) ->
+    SortedExpected = lists:sort(ExpectedValues),
+    vmq_swc_test_utils:wait_until(
+        fun() ->
+            lists:all(
+                fun(Node) ->
+                    Values = [Value || {_Timestamp, Value} <- raw_values(Node, Prefix, Key)],
+                    lists:sort(Values) =:= SortedExpected
+                end,
+                Nodes
+            )
+        end,
+        60 * 3,
+        100
+    ).
+
 wait_until_converged(Nodes, Prefix, Key, ExpectedValue) ->
     vmq_swc_test_utils:wait_until(
       fun() ->
@@ -1238,6 +1471,24 @@ wait_until_sibling(Nodes, Prefix, Key) ->
                                 end
                         end, Nodes))
 end, 60*2, 500).
+
+wait_until_raw_values(Nodes, Prefix, Key, ExpectedValues) ->
+    SortedExpected = lists:sort(ExpectedValues),
+    vmq_swc_test_utils:wait_until(
+        fun() ->
+            lists:all(
+                fun(Node) ->
+                    case read(Node, Prefix, Key) of
+                        {Values, _Context} -> lists:sort(Values) =:= SortedExpected;
+                        undefined -> SortedExpected =:= []
+                    end
+                end,
+                Nodes
+            )
+        end,
+        60 * 3,
+        100
+    ).
 
 wait_until_log_gc(Nodes) ->
     vmq_swc_test_utils:wait_until(

@@ -41,7 +41,8 @@
     obj_cnt = 0,
     batch_size,
     missing_dots,
-    start_ts
+    start_ts,
+    snapshot_kind
 }).
 
 start_link(#swc_config{} = Config, Peer, Timeout) ->
@@ -261,35 +262,39 @@ initial_sync_new(
 initial_sync_new(
     cast, {error, remote_sync_missing_init_timeout}, #state{group = Group, peer = Peer} = State
 ) ->
+    Operation = snapshot_operation(State),
     ?LOG_WARNING(
-        "Replica ~p: AE exchange with ~p couldn't fetch init sync objects due to timeout",
-        [Group, Peer]
+        "Replica ~p: ~s with ~p couldn't fetch snapshot objects due to timeout after ~p milliseconds",
+        [Group, Operation, Peer, snapshot_elapsed(State)]
     ),
-    teardown(State);
+    {stop, normal, State};
 initial_sync_new(
     cast, {error, sync_repair_init_timeout}, #state{group = Group, peer = Peer} = State
 ) ->
+    Operation = snapshot_operation(State),
     ?LOG_WARNING(
-        "Replica ~p: AE exchange with ~p couldn't sync repair (init) local store due to timeout",
-        [Group, Peer]
+        "Replica ~p: ~s with ~p couldn't repair the local store due to timeout after ~p milliseconds",
+        [Group, Operation, Peer, snapshot_elapsed(State)]
     ),
-    teardown(State);
+    {stop, normal, State};
 initial_sync_new(cast, Msg, #state{group = Group, peer = Peer} = State) ->
+    Operation = snapshot_operation(State),
     ?LOG_ERROR(
-        "Replica ~p: AE exchange with ~p received unknown message during local init sync repair: ~p",
+        "Replica ~p: ~s with ~p failed after ~p milliseconds due to unknown message: ~p",
         [
-            Group, Peer, Msg
+            Group, Operation, Peer, snapshot_elapsed(State), Msg
         ]
     ),
-    teardown(State);
+    {stop, normal, State};
 initial_sync_new(state_timeout, init_sync, #state{group = Group, peer = Peer} = State) ->
+    Operation = snapshot_operation(State),
     ?LOG_WARNING(
-        "Replica ~p: AE exchange with ~p couldn't sync repair (init) local store due to timeout", [
-            Group, Peer
+        "Replica ~p: ~s with ~p timed out after ~p milliseconds", [
+            Group, Operation, Peer, snapshot_elapsed(State)
         ]
     ),
     % The next exchange FSM will try init sync again.
-    teardown(State).
+    {stop, normal, State}.
 
 update_local(
     internal,
@@ -303,7 +308,7 @@ update_local(
     } = State
 ) ->
     % calculate the dots missing on this node but existing on remote node
-    Init = vmq_swc_store:get_init_sync(Config),
+    {Init, SnapshotKind} = vmq_swc_store:get_init_sync_state(Config),
     GlobalInit = persistent_term:get({vmq_swc_group_coordinator, init_sync}, 0),
     case Init andalso clock_gap_exceeds(NodeClock, RemoteClock) of
         true ->
@@ -317,7 +322,10 @@ update_local(
                                 [Group, Peer]
                             ),
                             {next_state, initial_sync_new,
-                                State#state{start_ts = erlang:monotonic_time(millisecond)}, [
+                                State#state{
+                                    start_ts = erlang:monotonic_time(millisecond),
+                                    snapshot_kind = stale_repair
+                                }, [
                                     {next_event, internal, init_sync}
                                 ]};
                         {error, Reason} ->
@@ -337,15 +345,23 @@ update_local(
                     teardown(State)
             end;
         false ->
-            continue_update_local(Init, GlobalInit, Group, NodeClock, RemoteClock, State)
+            continue_update_local(
+                Init, SnapshotKind, GlobalInit, Group, NodeClock, RemoteClock, State
+            )
     end.
 
-continue_update_local(Init, GlobalInit, Group, NodeClock, RemoteClock, State) ->
+continue_update_local(Init, SnapshotKind0, GlobalInit, Group, NodeClock, RemoteClock, State) ->
     case Init of
         false when GlobalInit == 0 ->
+            SnapshotKind =
+                case SnapshotKind0 of
+                    stale_repair -> stale_repair;
+                    _ -> initial_sync
+                end,
             {next_state, initial_sync_new,
                 State#state{
-                    start_ts = erlang:monotonic_time(millisecond)
+                    start_ts = erlang:monotonic_time(millisecond),
+                    snapshot_kind = SnapshotKind
                 },
                 [
                     {next_event, internal, init_sync}
@@ -499,16 +515,17 @@ teardown_initial(
 ) ->
     case State#state.obj_cnt > 0 of
         true ->
-            End = erlang:monotonic_time(millisecond),
-            SyncTime = End - Start,
+            SyncTime = erlang:monotonic_time(millisecond) - Start,
             ?LOG_INFO(
-                "Replica ~p: finished initial sync with ~p synced ~p objects in ~p milliseconds", [
-                    Group, Peer, ObjCnt, SyncTime
+                "Replica ~p: finished ~s with ~p, synced ~p objects in ~p milliseconds", [
+                    Group, snapshot_operation(State), Peer, ObjCnt, SyncTime
                 ]
             ),
             ok;
         false ->
-            ?LOG_DEBUG("Replica ~p: initial sync with ~p, nothing to synchronize", [Group, Peer])
+            ?LOG_DEBUG("Replica ~p: ~s with ~p, nothing to synchronize", [
+                Group, snapshot_operation(State), Peer
+            ])
     end,
     set_init_sync(Config, true),
     ok = vmq_swc_store:reset_iterator_by_groupname(Group),
@@ -618,6 +635,14 @@ set_init_sync(#swc_config{group = Group} = Config, Bool) ->
     ok = vmq_swc_store:set_init_sync_by_groupname(Group, Bool),
     ok = vmq_swc_db:put(Config, default, <<"ISY">>, term_to_binary(Bool)),
     vmq_swc_group_coordinator:group_initialized(Group, Bool).
+
+snapshot_operation(#state{snapshot_kind = stale_repair}) ->
+    "stale snapshot repair";
+snapshot_operation(_State) ->
+    "initial sync".
+
+snapshot_elapsed(#state{start_ts = Start}) ->
+    erlang:monotonic_time(millisecond) - Start.
 
 store_result(Fun) ->
     try
