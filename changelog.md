@@ -1,3 +1,4 @@
+- Bugfix: Publish client Will messages during graceful shutdown, with cleanup bounded by the configurable `listener.shutdown_timeout`.
 - New feature: TLS listeners can trust an intermediate CA from the `cafile` as trust anchor (new `partial_chain` setting for `ssl`, `wss`, `vmqs` and `https` listeners).
 - Bugfix: Load subscriber records with subscriptions on multiple nodes without crashing subscription trie initialization.
 - Spec compliance: persist the effective outgoing QoS for offline messages so that later delivery from offline queue uses the correct resulting QoS.

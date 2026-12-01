@@ -66,6 +66,7 @@
         % default listener / clustering /system opts
         {max_connections, infinity},
         {nr_of_acceptors, 10},
+        {mqtt_listener_shutdown_timeout, 30000},
         {tls_handshake_timeout, 5000},
         {listeners, [
             {mqtt, [

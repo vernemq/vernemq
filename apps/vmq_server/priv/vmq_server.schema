@@ -773,6 +773,22 @@
                                                                   {datatype, integer}
                                                                  ]}.
 
+%% @doc Maximum time in milliseconds that MQTT connection processes are given
+%% to terminate when their listener is stopped. During a graceful broker stop,
+%% this allows sessions to persist in-flight messages and publish or schedule
+%% Will messages before Ranch forcefully terminates them. This applies to TCP,
+%% TLS, WebSocket and secure WebSocket MQTT listeners.
+{mapping, "listener.shutdown_timeout", "vmq_server.mqtt_listener_shutdown_timeout", [
+                                                                                       {default, 30000},
+                                                                                       {datatype, integer},
+                                                                                       {validators, ["positive-integer"]}
+                                                                                      ]}.
+
+{validator, "positive-integer", "must be a positive integer",
+ fun(Integer) ->
+         Integer > 0
+ end}.
+
 {mapping, "listener.tcp.nr_of_acceptors", "vmq_server.listeners", [
                                                                       {default, -1},
                                                                       {datatype, integer},
