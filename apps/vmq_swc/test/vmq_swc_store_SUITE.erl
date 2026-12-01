@@ -57,6 +57,8 @@ init_per_testcase(standalone_dkm_gc_test, Config) ->
     init_per_testcase(basic_store_test, Config);
 init_per_testcase(bad_convertfun_test, Config) ->
     init_per_testcase(basic_store_test, Config);
+init_per_testcase(crashing_fold_fun_test, Config) ->
+    init_per_testcase(basic_store_test, Config);
 init_per_testcase(init_sync_procedure_off_test, Config) ->
     init_per_testcase(basic_store_test, Config);
 init_per_testcase(init_sync_persistent_update_test, Config) ->
@@ -87,6 +89,8 @@ end_per_testcase(standalone_dkm_gc_test, _Config) ->
     application:stop(vmq_swc);
 end_per_testcase(bad_convertfun_test, _Config) ->
     application:stop(vmq_swc);
+end_per_testcase(crashing_fold_fun_test, _Config) ->
+    application:stop(vmq_swc);
 end_per_testcase(init_sync_procedure_off_test, _Config) ->
     application:stop(vmq_swc),
     application:unset_env(vmq_swc, init_sync_procedure);
@@ -116,6 +120,7 @@ groups() ->
                 init_sync_persistent_update_test,
                 store_restart_test,
                 bad_convertfun_test,
+                crashing_fold_fun_test,
                 read_write_delete_test,
                 partitioned_cluster_test,
                 partitioned_delete_test,
@@ -234,6 +239,33 @@ bad_convertfun_test(_Config) ->
         demonitor(MRef, [flush]),
         ok
     end.
+
+crashing_fold_fun_test(_Config) ->
+    Group = basic,
+    Prefix = {test, fold_crash},
+    ok = vmq_swc:put(Group, Prefix, key1, val1, []),
+    CollectFun = fun(K, V, Acc) -> [{K, V} | Acc] end,
+    %% put replies before the store has written to the db, so wait until a fold sees it
+    ok = vmq_swc_test_utils:wait_until(
+        fun() -> vmq_swc:fold(Group, CollectFun, [], Prefix, []) == [{key1, val1}] end, 50, 100
+    ),
+    CrashingFun = fun(_K, _V, _Acc) -> erlang:error(fold_crash) end,
+    Self = self(),
+    {Pid, MRef} = spawn_monitor(
+        fun() ->
+            Self ! {fold_result, self(), catch vmq_swc:fold(Group, CrashingFun, [], Prefix, [])}
+        end
+    ),
+    receive
+        {fold_result, Pid, Result} ->
+            ?assertMatch({'EXIT', {fold_crash, _}}, Result),
+            demonitor(MRef, [flush])
+    after 5000 ->
+        exit(Pid, kill),
+        ct:fail(fold_caller_blocked)
+    end,
+    %% the store keeps serving folds afterwards
+    ?assertEqual([{key1, val1}], vmq_swc:fold(Group, CollectFun, [], Prefix, [])).
 
 wait_until_pid(Name, OldPid, 0) ->
     Pid = whereis(Name),

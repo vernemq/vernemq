@@ -70,14 +70,18 @@ read(#swc_config{db = DBName}, Type, Key, _Opts) ->
 
 -spec fold(config(), type(), foldfun(), any(), first | db_key()) -> any().
 fold(#swc_config{db = DBName}, Type, FoldFun, Acc, FirstKey) ->
-    gen_server:call(DBName, {fold, Type, FoldFun, Acc, FirstKey}, infinity).
+    fold_reply(gen_server:call(DBName, {fold, Type, FoldFun, Acc, FirstKey}, infinity)).
 
 -spec fold(config(), type(), foldfun(), any(), first | db_key(), integer()) -> any().
 fold(#swc_config{db = DBName}, Type, FoldFun, Acc, FirstKey, N) ->
-    gen_server:call(DBName, {fold, Type, FoldFun, Acc, FirstKey, N}, infinity).
+    fold_reply(gen_server:call(DBName, {fold, Type, FoldFun, Acc, FirstKey, N}, infinity)).
 
 fold_with_iterator(#swc_config{db = DBName}, Type, FoldFun, Acc, FirstKey, N, Itr) ->
-    gen_server:call(DBName, {fold_with_iterator, Type, FoldFun, Acc, FirstKey, N, Itr}, infinity).
+    fold_reply(
+        gen_server:call(
+            DBName, {fold_with_iterator, Type, FoldFun, Acc, FirstKey, N, Itr}, infinity
+        )
+    ).
 
 get_ref(#swc_config{db = DBName}) ->
     gen_server:call(DBName, get_ref).
@@ -125,7 +129,8 @@ handle_call({read, Type, Key}, _From, State) ->
 handle_call(get_ref, _From, State) ->
     {reply, State#state.ref, State};
 handle_call({fold, Type, FoldFun, Acc, FirstKey0}, From, State) ->
-    spawn_link(
+    spawn_fold(
+        From,
         fun() ->
             {ok, Itr} = eleveldb:iterator(State#state.ref, State#state.fold_opts),
             FirstKey1 =
@@ -137,20 +142,20 @@ handle_call({fold, Type, FoldFun, Acc, FirstKey0}, From, State) ->
                 end,
             KeyPrefix = key_prefix(Type),
             KeyPrefixSize = byte_size(KeyPrefix),
-            Result = iterate(
+            iterate(
                 FoldFun,
                 Acc,
                 Itr,
                 key_prefix(Type),
                 KeyPrefixSize,
                 eleveldb:iterator_move(Itr, FirstKey1)
-            ),
-            gen_server:reply(From, Result)
+            )
         end
     ),
     {noreply, State};
 handle_call({fold, Type, FoldFun, Acc, FirstKey0, _N}, From, State) ->
-    spawn_link(
+    spawn_fold(
+        From,
         fun() ->
             {ok, Itr} = eleveldb:iterator(State#state.ref, State#state.fold_opts),
             FirstKey1 =
@@ -162,20 +167,20 @@ handle_call({fold, Type, FoldFun, Acc, FirstKey0, _N}, From, State) ->
                 end,
             KeyPrefix = key_prefix(Type),
             KeyPrefixSize = byte_size(KeyPrefix),
-            Result = iterate(
+            iterate(
                 FoldFun,
                 Acc,
                 Itr,
                 key_prefix(Type),
                 KeyPrefixSize,
                 eleveldb:iterator_move(Itr, FirstKey1)
-            ),
-            gen_server:reply(From, Result)
+            )
         end
     ),
     {noreply, State};
 handle_call({fold_with_iterator, Type, FoldFun, Acc, FirstKey0, _N, Itr}, From, State) ->
-    spawn_link(
+    spawn_fold(
+        From,
         fun() ->
             FirstKey1 =
                 case FirstKey0 of
@@ -186,15 +191,14 @@ handle_call({fold_with_iterator, Type, FoldFun, Acc, FirstKey0, _N, Itr}, From, 
                 end,
             KeyPrefix = key_prefix(Type),
             KeyPrefixSize = byte_size(KeyPrefix),
-            Result = iterate(
+            iterate(
                 FoldFun,
                 Acc,
                 Itr,
                 key_prefix(Type),
                 KeyPrefixSize,
                 eleveldb:iterator_move(Itr, FirstKey1)
-            ),
-            gen_server:reply(From, Result)
+            )
         end
     ),
     {noreply, State}.
@@ -249,6 +253,28 @@ iterate(FoldFun, Acc0, Itr, KeyPrefix, PrefixSize, {ok, PrefixedKey, Value}) ->
 iterate(_, Acc, _Itr, _, _, {error, _}) ->
     %% no need to close the iterator
     Acc.
+
+%% Runs a fold in a separate process. An exception raised by the fold fun is
+%% handed back to the caller, which re-raises it, instead of killing the worker
+%% before it replies and leaving the caller waiting forever.
+spawn_fold(From, Fold) ->
+    spawn_link(
+        fun() ->
+            Reply =
+                try
+                    Fold()
+                catch
+                    Class:Reason:Stacktrace ->
+                        {'$vmq_swc_fold_exception', Class, Reason, Stacktrace}
+                end,
+            gen_server:reply(From, Reply)
+        end
+    ).
+
+fold_reply({'$vmq_swc_fold_exception', Class, Reason, Stacktrace}) ->
+    erlang:raise(Class, Reason, Stacktrace);
+fold_reply(Result) ->
+    Result.
 
 init_state(DataRoot, Config) ->
     %% Get the data root directory
