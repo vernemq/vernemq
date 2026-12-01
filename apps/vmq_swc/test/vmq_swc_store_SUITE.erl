@@ -43,6 +43,8 @@ init_per_testcase(basic_store_test, Config) ->
     application:set_env(vmq_swc, dkm_dir, proplists:get_value(dkm_dir, Config)),
     ok = vmq_swc_plugin:plugin_start([basic]),
     Config;
+init_per_testcase(fold_crash_test, Config) ->
+    init_per_testcase(basic_store_test, Config);
 init_per_testcase(init_sync_procedure_on_test, Config) ->
     application:load(vmq_swc),
     application:set_env(vmq_swc, init_sync_procedure, true),
@@ -81,6 +83,8 @@ init_per_testcase_(Case, Config, Nodenames) ->
 
 end_per_testcase(basic_store_test, _Config) ->
     application:stop(vmq_swc);
+end_per_testcase(fold_crash_test, Config) ->
+    end_per_testcase(basic_store_test, Config);
 end_per_testcase(store_restart_test, _Config) ->
     application:stop(vmq_swc);
 end_per_testcase(standalone_dkm_gc_test, _Config) ->
@@ -110,6 +114,7 @@ all() ->
 
 groups() ->
     AllTests = [basic_store_test,
+                fold_crash_test,
                 standalone_dkm_gc_test,
                 init_sync_procedure_off_test,
                 init_sync_procedure_on_test,
@@ -149,6 +154,52 @@ basic_store_test(_Config) ->
               KVsForPrefix = vmq_swc:fold(basic, fun(K,V, Acc) -> [{K, V}|Acc] end, [], P, []),
               ?assertEqual(KVsForPrefix, maps:get(P, KVPairsByPrefix))
         end, Prefixes).
+
+fold_crash_test(_Config) ->
+    Config = vmq_swc:config(basic),
+    ok = vmq_swc:put(basic, {fold, crash}, 1, value, []),
+    assert_fold_crash(vmq_swc_db_leveldb, Config, obj),
+    assert_fold_crash(vmq_swc_dkm_leveldb, Config, dkm).
+
+assert_fold_crash(Module, Config, Type) ->
+    Caller = self(),
+    {Pid, MonitorRef} = spawn_monitor(
+        fun() ->
+            FoldResult =
+                try
+                    Module:fold(
+                        Config,
+                        Type,
+                        fun(_Key, _Value, _Acc) -> erlang:error(fold_crash) end,
+                        [],
+                        first
+                    )
+                catch
+                    Class:Reason:_Stacktrace ->
+                        {Class, Reason}
+                end,
+            Caller ! {self(), FoldResult}
+        end
+    ),
+    receive
+        {Pid, {error, fold_crash}} ->
+            ok;
+        {Pid, UnexpectedResult} ->
+            ct:fail({unexpected_fold_result, UnexpectedResult});
+        {'DOWN', MonitorRef, process, Pid, Reason} ->
+            ct:fail({fold_caller_crashed, Reason})
+    after 5000 ->
+        ct:fail(fold_call_timed_out)
+    end,
+    receive
+        {'DOWN', MonitorRef, process, Pid, normal} ->
+            ok
+    after 5000 ->
+        ct:fail(fold_caller_did_not_exit)
+    end,
+    ?assert(
+        Module:fold(Config, Type, fun(_Key, _Value, Acc) -> Acc + 1 end, 0, first) > 0
+    ).
 
 standalone_dkm_gc_test(_Config) ->
     Group = basic,

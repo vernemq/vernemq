@@ -30,8 +30,7 @@
     fold_fanout_shard/5,
     update_subscriber/3,
     update_subscriber_changes/3,
-    stats/0,
-    init_subscriptions/0
+    stats/0
 ]).
 
 %% gen_server callbacks
@@ -67,9 +66,6 @@
 %%--------------------------------------------------------------------
 start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
-
-init_subscriptions() ->
-    gen_server:call(?MODULE, init_subs, 60000).
 
 -spec fold(subscriber_id(), topic(), fun(), any()) -> any().
 fold({MP, _} = SubscriberId, Topic, FoldFun, Acc) when is_list(Topic) ->
@@ -269,14 +265,6 @@ handle_call({update_subscriber, SubscriberId, OldSubs, NewSubs}, _From, State) -
     {reply, ok, State};
 handle_call({update_subscriber_changes, SubscriberId, ToRemove, ToAdd}, _From, State) ->
     update_subscriber_changes_(SubscriberId, ToRemove, ToAdd),
-    {reply, ok, State};
-handle_call(init_subs, _From, State) ->
-    spawn_link(
-        fun() ->
-            ok = vmq_reg:fold_subscriptions(fun initialize_trie/2, ok),
-            self() ! subscribers_loaded
-        end
-    ),
     {reply, ok, State};
 handle_call(_Request, _From, State) ->
     Reply = ok,
