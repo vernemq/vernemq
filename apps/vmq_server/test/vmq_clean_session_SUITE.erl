@@ -49,6 +49,7 @@ groups() ->
      {mqttv4, [], Tests},
      {mqttv5, [shuffle],
       [session_expiration_connect_test,
+       clean_start_with_expiry_is_persistent_test,
        session_expiration_disconnect_test,
        session_expiration_reset_at_disconnect,
        session_exp_only_at_disconnect_is_illegal]}
@@ -146,6 +147,26 @@ session_expiration_connect_test(Cfg) ->
     timer:sleep(1100),
     {ok, Socket2} = packetv5:do_client_connect(Connect, Connack, []),
     ok = gen_tcp:close(Socket2).
+
+clean_start_with_expiry_is_persistent_test(Cfg) ->
+    %% A Clean Start session with a Session Expiry Interval outlives the
+    %% connection, so it has to be stored like clean_session=false. Otherwise
+    %% its queue and subscriptions aren't set up again after a node restart.
+    ClientId = vmq_cth:ustr(Cfg),
+    Connack = packetv5:gen_connack(0, ?M5_CONNACK_ACCEPT, #{}),
+    WithExpiry = packetv5:gen_connect(ClientId ++ "-expiry", [{keepalive, 60},
+                                                             {clean_start, true},
+                                                             {properties,
+                                                              #{p_session_expiry_interval => 600}}]),
+    {ok, Socket} = packetv5:do_client_connect(WithExpiry, Connack, []),
+    [{_, false, _}] = vmq_subscriber_db:read({"", list_to_binary(ClientId ++ "-expiry")}),
+    ok = gen_tcp:close(Socket),
+
+    NoExpiry = packetv5:gen_connect(ClientId ++ "-noexpiry", [{keepalive, 60},
+                                                             {clean_start, true}]),
+    {ok, Socket1} = packetv5:do_client_connect(NoExpiry, Connack, []),
+    [{_, true, _}] = vmq_subscriber_db:read({"", list_to_binary(ClientId ++ "-noexpiry")}),
+    ok = gen_tcp:close(Socket1).
 
 session_expiration_disconnect_test(Cfg) ->
     %% connect with clean_start false 0 sec expiration
