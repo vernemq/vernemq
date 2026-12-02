@@ -1,3 +1,4 @@
+- Bugfix: An MQTT 5 session that is taken over or whose queue is migrated to another node now gets a DISCONNECT with reason code Session taken over (0x8E).
 - New feature: Add optional mountpoint/username/Client-ID binding with strict validation,
   unique Client-ID ownership, and atomic file reloads for file-based authentication in
   `vmq_passwd`.
