@@ -118,12 +118,17 @@ connect_node(Node) ->
 attempt_join(Node, Local) ->
     {ok, Remote} = gen_server:call({vmq_swc_peer_service_gossip, Node}, send_state),
     Merged = riak_dt_orswot:merge(Remote, Local),
-    %_ = vmq_swc_peer_service_manager:update_state(Merged),
+    %% Merge at the discovery node synchronously so concurrent joiners cannot
+    %% each broadcast a different two-node view and then depend on random
+    %% periodic gossip to discover one another.
+    {ok, ClusterState} = gen_server:call(
+        {vmq_swc_peer_service_gossip, Node}, {receive_state, Merged}
+    ),
     %% broadcast to all nodes
     %% get peer list
-    Members = riak_dt_orswot:value(Merged),
+    Members = riak_dt_orswot:value(ClusterState),
     _ = [
-        gen_server:cast({vmq_swc_peer_service_gossip, P}, {receive_state, Merged})
+        gen_server:cast({vmq_swc_peer_service_gossip, P}, {receive_state, ClusterState})
      || P <- Members
     ],
     ok.
