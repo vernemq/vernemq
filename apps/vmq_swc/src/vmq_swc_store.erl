@@ -652,10 +652,14 @@ handle_call(
         true ->
             %% This is persisted before cluster membership changes, ensuring
             %% that broadcasts cannot expose an empty joining store as ready.
-            ok = db_write(Config, snapshot_in_progress_db_ops(initial_sync) ++ [
-                {?DB_DEFAULT, ?BOOTSTRAP_PEER_KEY, term_to_binary(Peer)},
-                {?DB_DEFAULT, ?INIT_SYNC_KEY, term_to_binary(false)}
-            ]),
+            ok = db_write(
+                Config,
+                snapshot_in_progress_db_ops(initial_sync) ++
+                    [
+                        {?DB_DEFAULT, ?BOOTSTRAP_PEER_KEY, term_to_binary(Peer)},
+                        {?DB_DEFAULT, ?INIT_SYNC_KEY, term_to_binary(false)}
+                    ]
+            ),
             persistent_term:put(init_sync_key(Group), false),
             persistent_term:put(snapshot_kind_key(Group), initial_sync),
             vmq_swc_group_coordinator:group_initialized(Group, false),
@@ -1206,12 +1210,15 @@ sync_repair_db_ops(RepairType, RemotePeer, RemoteNodeClock, MissingObjects, Last
                 UpdateNodeClock_DBop, UpdateWatermark_DBop | CompletionDbOps ++ DbOps
             ]),
             {GcDbOps, State3} = incremental_gc_db_ops(State2),
-            {repair_db_batches(
-                RepairType,
-                snapshot_kind(State1#state.snapshot_kind),
-                RepairDbOps,
-                GcDbOps
-            ), State3}
+            {
+                repair_db_batches(
+                    RepairType,
+                    snapshot_kind(State1#state.snapshot_kind),
+                    RepairDbOps,
+                    GcDbOps
+                ),
+                State3
+            }
     end.
 
 sync_repair_db_ops(repair, DbOps) ->
@@ -1246,10 +1253,14 @@ activate_snapshot_repair(
 ) ->
     %% Persist the source before starting the exchange. If the node or store
     %% restarts, the same partition resumes from the same current member.
-    ok = db_write(Config, snapshot_in_progress_db_ops(stale_repair) ++ [
-        {?DB_DEFAULT, ?BOOTSTRAP_PEER_KEY, term_to_binary(Peer)},
-        {?DB_DEFAULT, ?INIT_SYNC_KEY, term_to_binary(false)}
-    ]),
+    ok = db_write(
+        Config,
+        snapshot_in_progress_db_ops(stale_repair) ++
+            [
+                {?DB_DEFAULT, ?BOOTSTRAP_PEER_KEY, term_to_binary(Peer)},
+                {?DB_DEFAULT, ?INIT_SYNC_KEY, term_to_binary(false)}
+            ]
+    ),
     persistent_term:put(init_sync_key(Group), false),
     persistent_term:put(snapshot_kind_key(Group), stale_repair),
     vmq_swc_group_coordinator:group_initialized(Group, false),

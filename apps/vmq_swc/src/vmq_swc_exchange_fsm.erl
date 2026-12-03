@@ -325,7 +325,8 @@ update_local(
                                 State#state{
                                     start_ts = erlang:monotonic_time(millisecond),
                                     snapshot_kind = stale_repair
-                                }, [
+                                },
+                                [
                                     {next_event, internal, init_sync}
                                 ]};
                         {error, Reason} ->
