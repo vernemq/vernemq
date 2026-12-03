@@ -76,8 +76,10 @@ bootstrap_join(Node, Groups) ->
                     case prepare_snapshot_bootstrap(Groups, Node) of
                         ok ->
                             {ok, Local} = vmq_swc_peer_service_manager:get_local_state(),
-                            ok = attempt_join(Node, Local),
-                            wait_for_snapshot_bootstrap_and_transport(Groups);
+                            %% Preserve the asynchronous join contract. The durable
+                            %% bootstrap marker lets the stores finish or resume the
+                            %% snapshot after membership has been announced.
+                            attempt_join(Node, Local);
                         {error, _} = Error ->
                             Error
                     end;
@@ -100,69 +102,6 @@ prepare_snapshot_bootstrap([Group | Rest], Peer) ->
     case vmq_swc_store:prepare_snapshot_bootstrap(vmq_swc:config(Group), Peer) of
         ok -> prepare_snapshot_bootstrap(Rest, Peer);
         {error, _} = Error -> Error
-    end.
-
-wait_for_snapshot_bootstrap_and_transport(Groups) ->
-    Timeout = 5 * application:get_env(vmq_swc, sync_timeout, 60000),
-    Deadline = erlang:monotonic_time(millisecond) + Timeout,
-    case wait_for_snapshot_bootstrap(Groups, Deadline) of
-        ok -> wait_for_cluster_transport(Deadline);
-        Error -> Error
-    end.
-
-wait_for_snapshot_bootstrap(Groups, Deadline) ->
-    case
-        lists:all(
-            fun(Group) -> vmq_swc_store:get_init_sync(vmq_swc:config(Group)) end, Groups
-        )
-    of
-        true ->
-            ok;
-        false ->
-            case erlang:monotonic_time(millisecond) >= Deadline of
-                true ->
-                    {error, snapshot_bootstrap_timeout};
-                false ->
-                    timer:sleep(100),
-                    wait_for_snapshot_bootstrap(Groups, Deadline)
-            end
-    end.
-
-wait_for_cluster_transport(Deadline) ->
-    case lists:keymember(vmq_server, 1, application:which_applications()) of
-        false ->
-            %% vmq_swc can run as a standalone application (including its CT
-            %% suite), in which case no vmq_cluster transport stack exists.
-            ok;
-        true ->
-            {ok, Membership} = vmq_swc_peer_service_manager:get_local_state(),
-            Peers = riak_dt_orswot:value(Membership) -- [node()],
-            case lists:all(fun cluster_transport_ready/1, Peers) of
-                true ->
-                    ok;
-                false ->
-                    case erlang:monotonic_time(millisecond) >= Deadline of
-                        true ->
-                            {error, cluster_transport_timeout};
-                        false ->
-                            timer:sleep(100),
-                            wait_for_cluster_transport(Deadline)
-                    end
-            end
-    end.
-
-cluster_transport_ready(Peer) ->
-    try
-        %% Do not merely wait for vmq_cluster's periodic readiness check to
-        %% notice the new membership. The join path promises a bidirectional
-        %% transport barrier, so actively and idempotently establish both
-        %% per-peer transport workers before checking their status.
-        ok = vmq_cluster_node_sup:ensure_cluster_node(Peer),
-        ok = rpc:call(Peer, vmq_cluster_node_sup, ensure_cluster_node, [node()]),
-        vmq_cluster_node_sup:node_status(Peer) =:= up andalso
-            rpc:call(Peer, vmq_cluster_node_sup, node_status, [node()]) =:= up
-    catch
-        _:_ -> false
     end.
 
 connect_node(Node) ->

@@ -84,7 +84,7 @@ all() ->
      racing_connect_test,
      % ,racing_subscriber_test
      aborted_queue_migration_test,
-     cluster_join_waits_for_transport_test,
+     cluster_join_with_wait_reaches_readiness_test,
      cluster_leave_test,
      cluster_leave_myself_test,
      cluster_leave_dead_node_test,
@@ -107,11 +107,39 @@ all() ->
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %%% Actual Tests
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-cluster_join_waits_for_transport_test(Config) ->
-    ok = ensure_cluster(Config),
-    Nodes = nodenames(Config),
-    [?assertEqual(up, rpc:call(Node, vmq_cluster_node_sup, node_status, [Peer]))
-     || Node <- Nodes, Peer <- Nodes],
+cluster_join_with_wait_reaches_readiness_test(Config) ->
+    [{_, DiscoveryNode, _}|JoiningNodes] = proplists:get_value(nodes, Config),
+    true = lists:all(
+        fun(Result) -> Result =:= ok end,
+        vmq_cluster_test_utils:pmap(
+            fun({_Peer, JoiningNode, _}) ->
+                {ok, _} = rpc:call(
+                    JoiningNode,
+                    vmq_server_cli,
+                    command,
+                    [
+                        [
+                            "vmq-admin",
+                            "cluster",
+                            "join",
+                            "discovery-node=" ++ atom_to_list(DiscoveryNode),
+                            "--wait",
+                            "--timeout=300"
+                        ],
+                        false
+                    ]
+                ),
+                ok
+            end,
+            JoiningNodes
+        )
+    ),
+    [?assertEqual(up, rpc:call(JoiningNode, vmq_cluster_node_sup, node_status,
+                               [DiscoveryNode]))
+     || {_, JoiningNode, _} <- JoiningNodes],
+    [?assertEqual(up, rpc:call(DiscoveryNode, vmq_cluster_node_sup, node_status,
+                               [JoiningNode]))
+     || {_, JoiningNode, _} <- JoiningNodes],
     ok.
 
 multiple_connect_test(Config) ->

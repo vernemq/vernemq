@@ -996,11 +996,7 @@ snapshot_bootstrap_restart_test(Config) ->
                           ok = put_metadata(SourceNode, bootstrap_restart, I, I, [])
                   end, lists:seq(1, 500)),
 
-    Parent = self(),
-    spawn(fun() ->
-                  Parent ! {join_result,
-                            rpc:call(JoiningNode, vmq_swc_peer_service, join, [SourceNode])}
-          end),
+    ?assertEqual(ok, rpc:call(JoiningNode, vmq_swc_peer_service, join, [SourceNode])),
     ok = vmq_swc_test_utils:wait_until(
            fun() ->
                    bootstrap_marker(JoiningNode) =/= not_found andalso
@@ -1034,11 +1030,7 @@ snapshot_bootstrap_restart_test(Config) ->
     ?assertEqual(false, rpc:call(JoiningNode, vmq_swc_store, get_init_sync,
                                  [config(JoiningNode)])),
     rpc:call(JoiningNode, erlang, send, [?STORE_NAME, {sync_with, SourceNode}]),
-    receive
-        {join_result, JoinResult} -> ?assertEqual(ok, JoinResult)
-    after 300000 ->
-        ct:fail(join_timeout)
-    end,
+    ok = wait_for_bootstrap_completion(JoiningNode),
     Expected = lists:sort(Nodes),
     ok = vmq_swc_test_utils:wait_until_joined(Nodes, Expected),
     ok = wait_until_converged(Nodes, bootstrap_restart, 1, 1),
@@ -1059,11 +1051,7 @@ snapshot_bootstrap_concurrent_writes_test(Config) ->
                           ok = put_metadata(SourceNode, bootstrap_concurrent, Key, Val, [])
                   end, InitialObjects),
 
-    Parent = self(),
-    spawn(fun() ->
-                  Parent ! {join_result,
-                            rpc:call(JoiningNode, vmq_swc_peer_service, join, [SourceNode])}
-          end),
+    ?assertEqual(ok, rpc:call(JoiningNode, vmq_swc_peer_service, join, [SourceNode])),
     ok = vmq_swc_test_utils:wait_until(
            fun() ->
                    get_metadata(JoiningNode, bootstrap_concurrent, 250,
@@ -1081,11 +1069,7 @@ snapshot_bootstrap_concurrent_writes_test(Config) ->
                           ok = put_metadata(SourceNode, bootstrap_concurrent, Key, Val, [])
                   end, ConcurrentObjects),
 
-    receive
-        {join_result, JoinResult} -> ?assertEqual(ok, JoinResult)
-    after 300000 ->
-        ct:fail(join_timeout)
-    end,
+    ok = wait_for_bootstrap_completion(JoiningNode),
     Expected = lists:sort(Nodes),
     ok = vmq_swc_test_utils:wait_until_joined(Nodes, Expected),
     rpc:call(JoiningNode, erlang, send, [?STORE_NAME, {sync_with, SourceNode}]),
@@ -1112,11 +1096,7 @@ snapshot_bootstrap_empty_history_test(Config) ->
                           [config(SourceNode), obj, SKey])),
     SourceClock = rpc:call(SourceNode, vmq_swc_store, node_clock, [config(SourceNode)]),
 
-    Parent = self(),
-    spawn(fun() ->
-                  Parent ! {join_result,
-                            rpc:call(JoiningNode, vmq_swc_peer_service, join, [SourceNode])}
-          end),
+    ?assertEqual(ok, rpc:call(JoiningNode, vmq_swc_peer_service, join, [SourceNode])),
     InitResult = vmq_swc_test_utils:wait_until(
                    fun() ->
                            rpc:call(JoiningNode, persistent_term, get,
@@ -1133,11 +1113,6 @@ snapshot_bootstrap_empty_history_test(Config) ->
             Exchanges = rpc:call(JoiningNode, supervisor, which_children, [ExchangeSup]),
             ct:fail({bootstrap_not_completed, bootstrap_marker(JoiningNode),
                      bootstrap_peer_marker(JoiningNode), StoreInfo, Exchanges})
-    end,
-    receive
-        {join_result, JoinResult} -> ?assertEqual(ok, JoinResult)
-    after 300000 ->
-        ct:fail(join_timeout)
     end,
     ok = vmq_swc_test_utils:wait_until_joined(Nodes, lists:sort(Nodes)),
     ?assertEqual(undefined, get_metadata(JoiningNode, Prefix, Key, [{allow_put, false}])),
@@ -1161,11 +1136,7 @@ snapshot_bootstrap_local_write_test(Config) ->
                           ok = put_metadata(SourceNode, bootstrap_local_write, I, I, [])
                   end, lists:seq(1, 1000)),
 
-    Parent = self(),
-    spawn(fun() ->
-                  Parent ! {join_result,
-                            rpc:call(JoiningNode, vmq_swc_peer_service, join, [SourceNode])}
-          end),
+    ?assertEqual(ok, rpc:call(JoiningNode, vmq_swc_peer_service, join, [SourceNode])),
     ok = vmq_swc_test_utils:wait_until(
            fun() ->
                    get_metadata(JoiningNode, bootstrap_local_write, 10,
@@ -1184,11 +1155,7 @@ snapshot_bootstrap_local_write_test(Config) ->
     ?assertEqual(false, rpc:call(JoiningNode, vmq_swc_store, get_init_sync,
                                  [config(JoiningNode)])),
 
-    receive
-        {join_result, JoinResult} -> ?assertEqual(ok, JoinResult)
-    after 300000 ->
-        ct:fail(join_timeout)
-    end,
+    ok = wait_for_bootstrap_completion(JoiningNode),
     ok = vmq_swc_test_utils:wait_until_joined(Nodes, lists:sort(Nodes)),
     FinalClock = rpc:call(JoiningNode, vmq_swc_store, node_clock, [config(JoiningNode)]),
     ?assertEqual(LocalEntry, swc_node:get(LocalId, FinalClock)),
@@ -1230,6 +1197,9 @@ snapshot_bootstrap_concurrent_joins_test(Config) ->
                           after 300000 ->
                               ct:fail({join_timeout, JoiningNode})
                           end
+                  end, [JoiningNodeX, JoiningNodeZ]),
+    lists:foreach(fun(JoiningNode) ->
+                          ok = wait_for_bootstrap_completion(JoiningNode)
                   end, [JoiningNodeX, JoiningNodeZ]),
     Expected = lists:sort(Nodes),
     ok = vmq_swc_test_utils:wait_until_joined(Nodes, Expected),
@@ -1350,6 +1320,15 @@ bootstrap_marker(Node) ->
 
 bootstrap_peer_marker(Node) ->
     rpc:call(Node, vmq_swc_db, get, [config(Node), default, <<"IBP">>]).
+
+wait_for_bootstrap_completion(Node) ->
+    vmq_swc_test_utils:wait_until(
+        fun() ->
+            rpc:call(Node, vmq_swc_store, get_init_sync, [config(Node)]) =:= true
+        end,
+        3000,
+        100
+    ).
 
 swc_initialized_metric(Node) ->
     Metrics = rpc:call(Node, vmq_swc_metrics, metrics, []),
