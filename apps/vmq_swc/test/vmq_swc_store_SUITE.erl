@@ -507,24 +507,19 @@ diagnostic_stage(Watchdog, Stage) ->
     Watchdog ! {stage, Stage}.
 
 normal_sync_restart_watchdog(TestPid) ->
-    normal_sync_restart_watchdog(TestPid, starting, 1).
+    normal_sync_restart_watchdog(TestPid, starting).
 
-normal_sync_restart_watchdog(TestPid, Stage, Tick) ->
+normal_sync_restart_watchdog(TestPid, Stage) ->
     receive
         stop ->
             ok;
         {stage, NewStage} ->
-            normal_sync_restart_watchdog(TestPid, NewStage, Tick)
-    after 10_000 ->
-        ct:pal(
-            "normal_sync_restart watchdog tick ~p, stage ~p, test process: ~p",
-            [
-                Tick,
-                Stage,
-                process_info(TestPid, [current_function, current_stacktrace, status, message_queue_len])
-            ]
+            normal_sync_restart_watchdog(TestPid, NewStage)
+    after 30_000 ->
+        ProcessInfo = process_info(
+            TestPid, [current_function, current_stacktrace, status, message_queue_len]
         ),
-        normal_sync_restart_watchdog(TestPid, Stage, Tick + 1)
+        exit(TestPid, {normal_sync_restart_stuck, Stage, ProcessInfo})
     end.
 
 normal_sync_sparse_clock_test(Config) ->
