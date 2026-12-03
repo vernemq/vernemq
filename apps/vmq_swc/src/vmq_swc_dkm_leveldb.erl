@@ -138,9 +138,6 @@ handle_call({fold, Type, FoldFun, Acc, FirstKey0}, From, State) ->
 handle_cast(_Req, State) ->
     {noreply, State}.
 
-handle_info({'EXIT', Pid, Reason}, State) when Reason =/= normal ->
-    ?LOG_ERROR("SWC DKM LevelDB linked worker ~p exited unexpectedly: ~p", [Pid, Reason]),
-    {noreply, State};
 handle_info(_Info, State) ->
     {noreply, State}.
 

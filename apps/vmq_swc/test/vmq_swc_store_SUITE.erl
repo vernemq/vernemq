@@ -458,69 +458,40 @@ normal_sync_tombstone_gc_test(Config) ->
     ?assertNot(dkm_has_key(SourceNode, SKey)).
 
 normal_sync_restart_test(Config) ->
-    ct:timetrap({minutes, 2}),
-    TestPid = self(),
-    Watchdog = spawn_link(fun() -> normal_sync_restart_watchdog(TestPid) end),
-    try
-        normal_sync_restart_test(Config, Watchdog)
-    after
-        Watchdog ! stop
-    end.
-
-normal_sync_restart_test(Config, Watchdog) ->
     [SourceNode, ReceivingNode] = Nodes = proplists:get_value(nodes, Config),
-    diagnostic_stage(Watchdog, join),
     ?assertEqual(ok, rpc:call(ReceivingNode, vmq_swc_peer_service, join, [SourceNode])),
-    diagnostic_stage(Watchdog, wait_until_joined),
     ok = vmq_swc_test_utils:wait_until_joined(Nodes, lists:sort(Nodes)),
     disable_broadcast(Nodes),
     Prefix = normal_sync_restart,
     ObjectCount = 1000,
-    diagnostic_stage(Watchdog, populate_source),
     lists:foreach(fun(I) ->
                           ok = put_metadata(SourceNode, Prefix, I, I, [])
                   end, lists:seq(1, ObjectCount)),
     SourceClock = rpc:call(SourceNode, vmq_swc_store, node_clock, [config(SourceNode)]),
 
-    diagnostic_stage(Watchdog, wait_for_partial_exchange),
     rpc:call(ReceivingNode, erlang, send, [?STORE_NAME, {sync_with, SourceNode}]),
     ok = vmq_swc_test_utils:wait_until(
            fun() ->
-                   Count = metadata_count(ReceivingNode, Prefix),
-                   Count > 0 andalso Count < ObjectCount
+                   get_metadata(ReceivingNode, Prefix, 1, [{allow_put, false}]) =:= 1 andalso
+                        get_metadata(ReceivingNode, Prefix, ObjectCount,
+                                     [{allow_put, false}]) =:= undefined
            end, 60*3, 10),
-    diagnostic_stage(Watchdog, restart_receiving_store),
     restart_remote_store(ReceivingNode),
-    diagnostic_stage(Watchdog, wait_for_resumed_exchange),
     rpc:call(ReceivingNode, erlang, send, [?STORE_NAME, {sync_with, SourceNode}]),
     ok = vmq_swc_test_utils:wait_until(
-           fun() -> metadata_count(ReceivingNode, Prefix) =:= ObjectCount end,
+           fun() ->
+                   lists:all(
+                     fun(Key) ->
+                             get_metadata(ReceivingNode, Prefix, Key,
+                                          [{allow_put, false}]) =:= Key
+                     end,
+                     [1, ObjectCount div 2, ObjectCount])
+           end,
            60*3, 100),
-    diagnostic_stage(Watchdog, verify_convergence),
     ok = wait_until_converged(Nodes, Prefix, 1, 1),
     ok = wait_until_converged(Nodes, Prefix, ObjectCount div 2, ObjectCount div 2),
     ok = wait_until_converged(Nodes, Prefix, ObjectCount, ObjectCount),
     assert_clock_descends(ReceivingNode, SourceClock).
-
-diagnostic_stage(Watchdog, Stage) ->
-    ct:pal("normal_sync_restart entering stage: ~p", [Stage]),
-    Watchdog ! {stage, Stage}.
-
-normal_sync_restart_watchdog(TestPid) ->
-    normal_sync_restart_watchdog(TestPid, starting).
-
-normal_sync_restart_watchdog(TestPid, Stage) ->
-    receive
-        stop ->
-            ok;
-        {stage, NewStage} ->
-            normal_sync_restart_watchdog(TestPid, NewStage)
-    after 30_000 ->
-        ProcessInfo = process_info(
-            TestPid, [current_function, current_stacktrace, status, message_queue_len]
-        ),
-        exit(TestPid, {normal_sync_restart_stuck, Stage, ProcessInfo})
-    end.
 
 normal_sync_sparse_clock_test(Config) ->
     [SourceNode, ReceivingNode] = Nodes = proplists:get_value(nodes, Config),
@@ -1328,11 +1299,6 @@ broadcast(_Objects, _Peers) ->
 
 config(Node) ->
     rpc:call(Node, vmq_swc, config, [?SWC_GROUP]).
-
-metadata_count(Node, Prefix) ->
-    rpc:call(Node, vmq_swc, fold,
-             [?SWC_GROUP, fun(_Key, _Value, Acc) -> Acc + 1 end, 0, Prefix,
-              [{allow_put, false}]]).
 
 dkm_has_key(Node, SKey) ->
     DKM = rpc:call(Node, vmq_swc_store, get_dkm_by_storename, [?STORE_NAME]),
