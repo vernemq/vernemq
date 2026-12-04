@@ -308,7 +308,7 @@ register_subscriber_(SessionPid, SubscriberId, StartClean, QueueOpts, N, Reason)
             %% eventually reach the new queue.  Remapping triggers
             %% remote nodes to initiate queue migration
             {SubscriptionsPresent, UpdatedSubs, ChangedNodes} =
-                maybe_remap_subscriber(SubscriberId, StartClean),
+                maybe_remap_subscriber(SubscriberId, StartClean, QueueOpts),
             SessionPresent1 = SubscriptionsPresent or QueuePresent,
             SessionPresent2 =
                 case StartClean of
@@ -940,7 +940,7 @@ fix_dead_queues(DeadNodes, AccTargets) ->
     ?LOG_INFO("dead queues summary: ~p queues fixed", [N]).
 
 fix_dead_queue(SubscriberId, Subs, {DeadNodes, [Target | Targets], N}) ->
-    %%% Why not use maybe_remap_subscriber/2:
+    %%% Why not use maybe_remap_subscriber/3:
     %%%  it is possible that the original subscriber has used
     %%%  allow_multiple_sessions=true
     %%%
@@ -1330,17 +1330,21 @@ sync_reg_view_delta(SubscriberId, ToRemove, ToAdd) ->
 %% the return value is used to inform the caller
 %% if a session was already present for the given
 %% subscriber id.
--spec maybe_remap_subscriber(subscriber_id(), boolean()) ->
+-spec maybe_remap_subscriber(subscriber_id(), boolean(), map()) ->
     {boolean(), undefined | vmq_subscriber:subs(), [node()]}.
-maybe_remap_subscriber(SubscriberId, _StartClean = true) ->
+maybe_remap_subscriber(SubscriberId, _StartClean = true, QueueOpts) ->
     %% no need to remap, we can delete this subscriber
     %% we overwrite any other value
     OldSubs = subscriptions_for_subscriber_id(SubscriberId),
-    Subs = vmq_subscriber:new(true),
+    %% A clean start only drops the old session. Whether the new one outlives
+    %% the connection is up to the queue: an MQTT 5 session with a Session
+    %% Expiry Interval does, so it's stored like clean_session=false and its
+    %% queue and subscriptions are restored after a node restart.
+    Subs = vmq_subscriber:new(maps:get(cleanup_on_disconnect, QueueOpts, true)),
     vmq_subscriber_db:store(SubscriberId, Subs),
     sync_reg_view_update(SubscriberId, OldSubs, Subs),
     {false, Subs, []};
-maybe_remap_subscriber(SubscriberId, _StartClean = false) ->
+maybe_remap_subscriber(SubscriberId, _StartClean = false, _QueueOpts) ->
     case vmq_subscriber_db:read(SubscriberId) of
         undefined ->
             %% Store empty Subscriber Data
