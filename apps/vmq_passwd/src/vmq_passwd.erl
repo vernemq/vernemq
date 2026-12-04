@@ -36,7 +36,9 @@
 -export([
     change_config/1,
     auth_on_register/5,
-    auth_on_register_m5/6
+    auth_on_register/6,
+    auth_on_register_m5/6,
+    auth_on_register_m5/7
 ]).
 
 -define(TABLE, ?MODULE).
@@ -71,7 +73,13 @@ change_config(Configs) ->
 auth_on_register(_Peer, {Mountpoint, ClientId}, User, Password, _CleanSession) ->
     check(Mountpoint, User, ClientId, Password).
 
+auth_on_register(_Peer, {Mountpoint, ClientId}, User, Password, _CleanSession, _ConnOpts) ->
+    check(Mountpoint, User, ClientId, Password).
+
 auth_on_register_m5(_Peer, {Mountpoint, ClientId}, User, Password, _CleanStart, _Properties) ->
+    check(Mountpoint, User, ClientId, Password).
+
+auth_on_register_m5(_Peer, {Mountpoint, ClientId}, User, Password, _CleanStart, _Properties, _ConnOpts) ->
     check(Mountpoint, User, ClientId, Password).
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
