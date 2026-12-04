@@ -176,9 +176,12 @@ clean_start_with_expiry_is_persistent_test(Cfg) ->
 
     restart_broker(),
     enable_m5_hooks(),
+    %% the trie being ready doesn't mean the offline queues are loaded yet
+    wait_until_offline_messages(1),
 
     %% the subscription has to be back in the routing table as well
     publish_v5(Topic, <<"after-restart">>, 2),
+    wait_until_offline_messages(2),
 
     Reconnect = packetv5:gen_connect(ClientId, [{keepalive, 60},
                                                 {clean_start, false},
