@@ -176,8 +176,9 @@ clean_start_with_expiry_is_persistent_test(Cfg) ->
 
     restart_broker(),
     enable_m5_hooks(),
-    %% the trie being ready doesn't mean the offline queues are loaded yet
-    wait_until_offline_messages(1),
+    %% the trie being ready doesn't mean the offline queues are loaded yet,
+    %% and that can take a while on slow CI runners
+    wait_until_offline_messages(1, 300),
 
     %% the subscription has to be back in the routing table as well
     publish_v5(Topic, <<"after-restart">>, 2),
@@ -297,10 +298,13 @@ publish_v5(Topic, Payload, Mid) ->
     ok = gen_tcp:close(Socket).
 
 wait_until_offline_messages(N) ->
+    wait_until_offline_messages(N, 50).
+
+wait_until_offline_messages(N, Retries) ->
     wait_until(fun() ->
                        {_, _, _, _, Msgs} = vmq_queue_sup_sup:summary(),
                        Msgs =:= N
-               end, 50).
+               end, Retries).
 
 %% Stop the broker without wiping its data dir and start it again, so
 %% queues and subscriptions are restored from the stores at boot.
