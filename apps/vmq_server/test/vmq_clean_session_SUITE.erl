@@ -16,21 +16,29 @@ init_per_suite(Config) ->
 end_per_suite(_Config) ->
     _Config.
 
+init_per_testcase(clean_start_with_expiry_is_persistent_test = Case, Config) ->
+    %% This one restarts the broker, so it runs on a fresh peer node instead
+    %% of the shared test node, where state left behind by earlier suites
+    %% gets in the way of a clean restart.
+    Config0 = vmq_cluster_test_utils:init_distribution(Config),
+    {Name, Port} = vmq_cluster_test_utils:random_node_with_port(Case),
+    {_Peer, Node} = start_restore_node(Name, Port, Case, Config0),
+    [{restore_node, {Node, Port}} | Config0];
 init_per_testcase(_Case, Config) ->
     ct:pal("Clean sessions tests. Config: ~p~n", [Config]),
     vmq_test_utils:setup(),
-    configure_broker(),
-    Config.
-
-configure_broker() ->
     vmq_server_cmd:set_config(allow_anonymous, true),
     vmq_server_cmd:set_config(retry_interval, 10),
     vmq_server_cmd:set_config(max_client_id_size, 1000),
     vmq_server_cmd:set_config(metadata_plugin, vmq_swc), %doesn't work?
     vmq_server_cmd:listener_start(1888, [{allowed_protocol_versions, "3,4,5"}]),
     enable_on_publish(),
-    enable_on_subscribe().
+    enable_on_subscribe(),
+    Config.
 
+end_per_testcase(clean_start_with_expiry_is_persistent_test, Config) ->
+    stop_restore_node(),
+    Config;
 end_per_testcase(_, Config) ->
     disable_on_publish(),
     disable_on_subscribe(),
@@ -155,40 +163,42 @@ clean_start_with_expiry_is_persistent_test(Cfg) ->
     %% A Clean Start session with a Session Expiry Interval outlives the
     %% connection, so its subscriptions and offline messages have to survive
     %% a broker restart like a clean_start=false session does.
+    {Node, Port} = proplists:get_value(restore_node, Cfg),
     ClientId = vmq_cth:ustr(Cfg) ++ "-sub",
     Topic = "clean_start/expiry/restart",
     Props = #{p_session_expiry_interval => 600},
-    enable_m5_hooks(),
     Connect = packetv5:gen_connect(ClientId, [{keepalive, 60},
                                               {clean_start, true},
                                               {properties, Props}]),
     Connack = packetv5:gen_connack(0, ?M5_CONNACK_ACCEPT, #{}),
     Subscribe = packetv5:gen_subscribe(77, [packetv5:gen_subtopic(Topic, 1)], #{}),
     Suback = packetv5:gen_suback(77, [1], #{}),
-    {ok, Socket} = packetv5:do_client_connect(Connect, Connack, []),
+    {ok, Socket} = packetv5:do_client_connect(Connect, Connack, [{port, Port}]),
     ok = gen_tcp:send(Socket, Subscribe),
     ok = packetv5:expect_frame(Socket, Suback),
     ok = gen_tcp:send(Socket, packetv5:gen_disconnect()),
     ok = gen_tcp:close(Socket),
     %% the session is offline now, so this one ends up in the message store
-    publish_v5(Topic, <<"before-restart">>, 1),
-    wait_until_offline_messages(1),
+    publish_v5(Port, Topic, <<"before-restart">>, 1),
+    ok = wait_until_offline_messages(Node, 1),
 
-    restart_broker(),
-    enable_m5_hooks(),
-    %% the trie being ready doesn't mean the offline queues are loaded yet,
-    %% and that can take a while on slow CI runners
-    wait_until_offline_messages(1, 300),
+    %% stop the node and start it again on the same data dirs, so queues
+    %% and subscriptions are restored from the stores at boot
+    {Peer, Node} = persistent_term:get({?MODULE, restore_node}),
+    ok = vmq_cluster_test_utils:stop_peer(Peer, Node),
+    ok = vmq_cluster_test_utils:wait_until_offline(Node),
+    _ = start_restore_node(Node, Port, ?FUNCTION_NAME, Cfg),
+    ok = wait_until_offline_messages(Node, 1),
 
     %% the subscription has to be back in the routing table as well
-    publish_v5(Topic, <<"after-restart">>, 2),
-    wait_until_offline_messages(2),
+    publish_v5(Port, Topic, <<"after-restart">>, 2),
+    ok = wait_until_offline_messages(Node, 2),
 
     Reconnect = packetv5:gen_connect(ClientId, [{keepalive, 60},
                                                 {clean_start, false},
                                                 {properties, Props}]),
     ConnackSP = packetv5:gen_connack(1, ?M5_CONNACK_ACCEPT, #{}),
-    {ok, Socket1} = packetv5:do_client_connect(Reconnect, ConnackSP, []),
+    {ok, Socket1} = packetv5:do_client_connect(Reconnect, ConnackSP, [{port, Port}]),
     {ok, Pub1, Rest} = packetv5:receive_frame(Socket1),
     #mqtt5_publish{message_id = Mid1, payload = <<"before-restart">>} = Pub1,
     ok = gen_tcp:send(Socket1, packetv5:gen_puback(Mid1)),
@@ -287,51 +297,44 @@ disable_on_publish() ->
     vmq_plugin_mgr:disable_module_plugin(
       auth_on_publish, ?MODULE, hook_auth_on_publish, 6).
 
-publish_v5(Topic, Payload, Mid) ->
+publish_v5(Port, Topic, Payload, Mid) ->
     Connect = packetv5:gen_connect("clean-start-publisher", [{keepalive, 60}]),
     Connack = packetv5:gen_connack(0, ?M5_CONNACK_ACCEPT, #{}),
     Publish = packetv5:gen_publish(Topic, 1, Payload, [{mid, Mid}]),
-    {ok, Socket} = packetv5:do_client_connect(Connect, Connack, []),
+    {ok, Socket} = packetv5:do_client_connect(Connect, Connack, [{port, Port}]),
     ok = gen_tcp:send(Socket, Publish),
     ok = packetv5:expect_frame(Socket, packetv5:gen_puback(Mid)),
     ok = gen_tcp:send(Socket, packetv5:gen_disconnect()),
     ok = gen_tcp:close(Socket).
 
-wait_until_offline_messages(N) ->
-    wait_until_offline_messages(N, 50).
+wait_until_offline_messages(Node, N) ->
+    vmq_cluster_test_utils:wait_until(
+      fun() ->
+              {_, _, _, _, Msgs} = rpc:call(Node, vmq_queue_sup_sup, summary, []),
+              Msgs =:= N
+      end, 300, 100).
 
-wait_until_offline_messages(N, Retries) ->
-    wait_until(fun() ->
-                       {_, _, _, _, Msgs} = vmq_queue_sup_sup:summary(),
-                       Msgs =:= N
-               end, Retries).
+%% Start (or restart) a single broker node for the restore test. The data
+%% dirs only depend on the node name and the case, so a restart with the
+%% same arguments picks up what the previous run stored.
+start_restore_node(Name, Port, Case, Config) ->
+    {ok, Peer, Node} = vmq_cluster_test_utils:start_node(Name, Config, Case),
+    persistent_term:put({?MODULE, restore_node}, {Peer, Node}),
+    ok = vmq_cluster_test_utils:wait_until_ready([Node]),
+    _ = rpc:call(Node, vmq_server_cmd, set_config, [allow_anonymous, true]),
+    _ = rpc:call(Node, vmq_server_cmd, set_config, [max_client_id_size, 1000]),
+    {ok, _} = rpc:call(Node, vmq_server_cmd, listener_start,
+                       [Port, [{allowed_protocol_versions, "3,4,5"}]]),
+    ok = rpc:call(Node, ?MODULE, enable_m5_hooks, []),
+    {Peer, Node}.
 
-%% Stop the broker without wiping its data dir and start it again, so
-%% queues and subscriptions are restored from the stores at boot.
-restart_broker() ->
-    _ = vmq_server:stop(no_wait),
-    ok = wait_until(fun() -> whereis(vmq_server_sup) =:= undefined end, 100),
-    _ = application:stop(vmq_generic_msg_store),
-    _ = vmq_swc:stop(),
-    ok = wait_until(fun() ->
-                            not lists:keymember(vmq_swc, 1, application:which_applications())
-                    end, 100),
-    ok = vmq_server:start_no_auth(),
-    ok = wait_until(fun() ->
-                            persistent_term:get({subscribe_trie_ready, vmq_reg_trie}, 0) =:= 1
-                    end, 100),
-    configure_broker().
-
-wait_until(Fun, 0) ->
-    true = Fun(),
-    ok;
-wait_until(Fun, N) ->
-    case Fun() of
-        true ->
+stop_restore_node() ->
+    case persistent_term:get({?MODULE, restore_node}, undefined) of
+        undefined ->
             ok;
-        false ->
-            timer:sleep(100),
-            wait_until(Fun, N - 1)
+        {Peer, Node} ->
+            _ = persistent_term:erase({?MODULE, restore_node}),
+            vmq_cluster_test_utils:stop_peer(Peer, Node)
     end.
 
 clean_session_qos1_helper() ->
