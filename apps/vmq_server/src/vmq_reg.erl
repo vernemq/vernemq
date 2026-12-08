@@ -735,11 +735,14 @@ deliver_retained({MP, _} = SubscriberId, Topic, QoS, SubOpts, WaitSync) ->
     vmq_retain_srv:match_fold(
         fun
             (
-                {{_M, T}, #retain_msg{
-                    payload = Payload,
-                    properties = Properties,
-                    expiry_ts = ExpiryTs
-                } = RetainMessage},
+                {
+                    {_M, T},
+                    #retain_msg{
+                        payload = Payload,
+                        properties = Properties,
+                        expiry_ts = ExpiryTs
+                    } = RetainMessage
+                },
                 _
             ) ->
                 Msg = #vmq_msg{
