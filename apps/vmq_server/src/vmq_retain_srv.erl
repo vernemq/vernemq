@@ -21,8 +21,10 @@
 %% API functions
 -export([
     start_link/0,
+    reset/0,
     insert/3,
     delete/2,
+    delete_if_expired/3,
     match_fold/4,
     stats/0,
     fold_expired/0
@@ -38,7 +40,12 @@
     code_change/3
 ]).
 
--record(state, {expiry_cleanup}).
+-record(state, {
+    expiry_cleanup,
+    expiry_cursor = '$end_of_table',
+    persist_cursor = '$end_of_table',
+    mountpoint_usage = #{}
+}).
 
 -define(RETAIN_DB, {vmq, retain}).
 -define(RETAIN_CACHE, ?MODULE).
@@ -75,15 +82,41 @@ start_link() ->
     end,
     gen_server2:start_link({local, ?MODULE}, ?MODULE, [], []).
 
+reset() ->
+    gen_server2:call(?MODULE, reset, infinity).
+
 delete(MP, RoutingKey) ->
     Key = {MP, RoutingKey},
-    ets:delete(?RETAIN_CACHE, Key),
-    ets:update_counter(?RETAIN_UPDATE, Key, 1, {Key, 0}).
+    case quotas_enabled() of
+        true ->
+            gen_server2:call(?MODULE, {delete, Key}, infinity);
+        false ->
+            ets:delete(?RETAIN_CACHE, Key),
+            mark_updated(Key),
+            ok
+    end.
+
+delete_if_expired(MP, RoutingKey, ExpectedMessage) ->
+    Key = {MP, RoutingKey},
+    case quotas_enabled() of
+        true ->
+            gen_server2:call(
+                ?MODULE, {delete_if_expired, Key, ExpectedMessage}, infinity
+            );
+        false ->
+            delete_if_expired_concurrent(Key, ExpectedMessage)
+    end.
 
 insert(MP, RoutingKey, Message) ->
     Key = {MP, RoutingKey},
-    ets:insert(?RETAIN_CACHE, {Key, Message}),
-    ets:update_counter(?RETAIN_UPDATE, Key, 1, {Key, 0}).
+    case quotas_enabled() of
+        true ->
+            gen_server2:call(?MODULE, {insert, Key, Message}, infinity);
+        false ->
+            ets:insert(?RETAIN_CACHE, {Key, Message}),
+            mark_updated(Key),
+            ok
+    end.
 
 match_fold(FoldFun, Acc, MP, Topic) ->
     case has_wildcard(Topic) of
@@ -140,19 +173,7 @@ stats() ->
     end.
 
 fold_expired() ->
-    Fun = fun
-        ({{MP, Topic}, {retain_msg, _, #{p_message_expiry_interval := _}, {TS, _}}}, Acc) ->
-            case vmq_time:is_past(TS) of
-                true ->
-                    vmq_retain_srv:delete(MP, Topic),
-                    Acc + 1;
-                _ ->
-                    Acc
-            end;
-        ({{_, _}, {retain_msg, _, _, _}}, Acc) ->
-            Acc
-    end,
-    ets:foldl(Fun, 0, ?RETAIN_CACHE).
+    fold_expired(ets:first(?RETAIN_CACHE), 0, 0).
 
 %%%===================================================================
 %%% gen_server callbacks
@@ -193,7 +214,10 @@ init([]) ->
         _ ->
             ignore
     end,
-    {ok, #state{expiry_cleanup = ExpCleanup}}.
+    {ok, #state{
+        expiry_cleanup = ExpCleanup,
+        mountpoint_usage = rebuild_mountpoint_usage()
+    }}.
 
 %%--------------------------------------------------------------------
 %% @private
@@ -209,6 +233,51 @@ init([]) ->
 %%                                   {stop, Reason, State}
 %% @end
 %%--------------------------------------------------------------------
+handle_call({insert, {MP, _} = Key, Message}, _From, State) ->
+    OldMessage = lookup_message(Key),
+    OldSize =
+        case OldMessage of
+            undefined -> 0;
+            _ -> retained_size(Key, OldMessage)
+        end,
+    NewSize = retained_size(Key, Message),
+    CountDelta =
+        case OldMessage of
+            undefined -> 1;
+            _ -> 0
+        end,
+    ByteDelta = NewSize - OldSize,
+    {Count, Bytes} = mountpoint_usage(MP, State),
+    NewCount = Count + CountDelta,
+    NewBytes = Bytes + ByteDelta,
+    case within_mountpoint_quota(NewCount, NewBytes) of
+        true ->
+            ets:insert(?RETAIN_CACHE, {Key, Message}),
+            mark_updated(Key),
+            {reply, ok, set_mountpoint_usage(MP, NewCount, NewBytes, State)};
+        false ->
+            {reply, {error, quota_exceeded}, State}
+    end;
+handle_call(reset, _From, State) ->
+    ets:delete_all_objects(?RETAIN_CACHE),
+    ets:delete_all_objects(?RETAIN_UPDATE),
+    {reply, ok, State#state{
+        expiry_cursor = '$end_of_table',
+        persist_cursor = '$end_of_table',
+        mountpoint_usage = #{}
+    }};
+handle_call({delete, Key}, _From, State) ->
+    {reply, ok, delete_local(Key, State)};
+handle_call({delete_if_expired, Key, ExpectedMessage}, _From, State) ->
+    case lookup_message(Key) of
+        ExpectedMessage ->
+            case is_expired(ExpectedMessage) of
+                true -> {reply, true, delete_local(Key, State)};
+                false -> {reply, false, State}
+            end;
+        _ ->
+            {reply, false, State}
+    end;
 handle_call(_Req, _From, State) ->
     {reply, {error, not_implemented}, State}.
 
@@ -236,28 +305,42 @@ handle_cast(_Msg, State) ->
 %% @end
 %%--------------------------------------------------------------------
 handle_info({deleted, ?RETAIN_DB, Key, _Val}, State) ->
-    ets:delete(?RETAIN_CACHE, Key),
-    {noreply, State};
+    {noreply, delete_cached(Key, State)};
 handle_info({updated, ?RETAIN_DB, Key, _OldVal, NewVal}, State) ->
-    ets:insert(?RETAIN_CACHE, {Key, NewVal}),
-    {noreply, State};
-handle_info(persist, State) ->
-    ets:foldl(fun persist/2, ignore, ?RETAIN_UPDATE),
+    {noreply, replace_cached(Key, NewVal, State)};
+handle_info(persist, #state{persist_cursor = Cursor0} = State) ->
+    Cursor =
+        case Cursor0 of
+            '$end_of_table' -> ets:first(?RETAIN_UPDATE);
+            _ -> Cursor0
+        end,
+    Next = persist_batch(Cursor, persist_batch_size()),
     ets:match_delete(?RETAIN_UPDATE, {'_', 0}),
-    erlang:send_after(
-        vmq_config:get_env(retain_persist_interval, 1000),
-        self(),
-        persist
-    ),
-    {noreply, State};
-handle_info(remove_expired, #state{expiry_cleanup = ExpCleanup} = State) ->
-    fold_expired(),
-    erlang:send_after(
-        ExpCleanup,
-        self(),
-        remove_expired
-    ),
-    {noreply, State};
+    case Next of
+        '$end_of_table' ->
+            erlang:send_after(
+                vmq_config:get_env(retain_persist_interval, 1000),
+                self(),
+                persist
+            );
+        _ ->
+            erlang:send_after(0, self(), persist)
+    end,
+    {noreply, State#state{persist_cursor = Next}};
+handle_info(remove_expired, #state{expiry_cleanup = ExpCleanup, expiry_cursor = Cursor0} = State) ->
+    Cursor =
+        case Cursor0 of
+            '$end_of_table' -> ets:first(?RETAIN_CACHE);
+            _ -> Cursor0
+        end,
+    {Next, State1} = expire_batch(Cursor, expiry_batch_size(), State),
+    case Next of
+        '$end_of_table' ->
+            erlang:send_after(ExpCleanup, self(), remove_expired);
+        _ ->
+            erlang:send_after(0, self(), remove_expired)
+    end,
+    {noreply, State1#state{expiry_cursor = Next}};
 handle_info(_, State) ->
     {noreply, State}.
 
@@ -304,6 +387,193 @@ persist({Key, Counter}, _) ->
     %% next persistence loop. In other words it is recorded that we
     %% have persisted Counter updates, but not more than that.
     ets:update_counter(?RETAIN_UPDATE, Key, -Counter).
+
+persist_batch('$end_of_table', _Remaining) ->
+    '$end_of_table';
+persist_batch(Key, 0) ->
+    Key;
+persist_batch(Key, Remaining) ->
+    Next = ets:next(?RETAIN_UPDATE, Key),
+    case ets:lookup(?RETAIN_UPDATE, Key) of
+        [Entry] -> persist(Entry, ignore);
+        [] -> ok
+    end,
+    persist_batch(Next, Remaining - 1).
+
+fold_expired('$end_of_table', Count, _BatchCount) ->
+    Count;
+fold_expired(Key, Count, BatchCount) ->
+    Next = ets:next(?RETAIN_CACHE, Key),
+    Count1 =
+        case expired_message(Key) of
+            undefined ->
+                Count;
+            ExpectedMessage ->
+                case
+                    gen_server2:call(
+                        ?MODULE, {delete_if_expired, Key, ExpectedMessage}, infinity
+                    )
+                of
+                    true -> Count + 1;
+                    false -> Count
+                end
+        end,
+    BatchCount1 = BatchCount + 1,
+    case BatchCount1 >= expiry_batch_size() of
+        true ->
+            erlang:yield(),
+            fold_expired(Next, Count1, 0);
+        false ->
+            fold_expired(Next, Count1, BatchCount1)
+    end.
+
+expire_batch('$end_of_table', _Remaining, State) ->
+    {'$end_of_table', State};
+expire_batch(Key, 0, State) ->
+    {Key, State};
+expire_batch(Key, Remaining, State) ->
+    Next = ets:next(?RETAIN_CACHE, Key),
+    State1 =
+        case expired_message(Key) of
+            undefined -> State;
+            ExpectedMessage -> delete_if_expired_local(Key, ExpectedMessage, State)
+        end,
+    expire_batch(Next, Remaining - 1, State1).
+
+expired_message(Key) ->
+    case lookup_message(Key) of
+        {retain_msg, _, #{p_message_expiry_interval := _}, {_, _}} = Message ->
+            case is_expired(Message) of
+                true -> Message;
+                false -> undefined
+            end;
+        _ ->
+            undefined
+    end.
+
+delete_if_expired_local(Key, ExpectedMessage, State) ->
+    case lookup_message(Key) of
+        ExpectedMessage ->
+            case is_expired(ExpectedMessage) of
+                true -> delete_local(Key, State);
+                false -> State
+            end;
+        _ ->
+            State
+    end.
+
+is_expired({retain_msg, _, #{p_message_expiry_interval := _}, {TS, _}}) ->
+    vmq_time:is_past(TS) =:= true;
+is_expired(_) ->
+    false.
+
+delete_if_expired_concurrent(Key, ExpectedMessage) ->
+    case is_expired(ExpectedMessage) of
+        true ->
+            MatchSpec = [
+                {
+                    {'$1', '$2'},
+                    [
+                        {'=:=', '$1', {const, Key}},
+                        {'=:=', '$2', {const, ExpectedMessage}}
+                    ],
+                    [true]
+                }
+            ],
+            case ets:select_delete(?RETAIN_CACHE, MatchSpec) of
+                1 ->
+                    mark_updated(Key),
+                    true;
+                0 ->
+                    false
+            end;
+        false ->
+            false
+    end.
+
+delete_local(Key, State) ->
+    State1 = delete_cached(Key, State),
+    mark_updated(Key),
+    State1.
+
+delete_cached({MP, _} = Key, State) ->
+    case lookup_message(Key) of
+        undefined ->
+            State;
+        Message ->
+            {Count, Bytes} = mountpoint_usage(MP, State),
+            ets:delete(?RETAIN_CACHE, Key),
+            set_mountpoint_usage(MP, Count - 1, Bytes - retained_size(Key, Message), State)
+    end.
+
+replace_cached({MP, _} = Key, NewMessage, State) ->
+    OldMessage = lookup_message(Key),
+    {Count, Bytes} = mountpoint_usage(MP, State),
+    {CountDelta, OldSize} =
+        case OldMessage of
+            undefined -> {1, 0};
+            _ -> {0, retained_size(Key, OldMessage)}
+        end,
+    NewSize = retained_size(Key, NewMessage),
+    ets:insert(?RETAIN_CACHE, {Key, NewMessage}),
+    set_mountpoint_usage(MP, Count + CountDelta, Bytes + NewSize - OldSize, State).
+
+lookup_message(Key) ->
+    case ets:lookup(?RETAIN_CACHE, Key) of
+        [{_, Message}] -> Message;
+        [] -> undefined
+    end.
+
+mark_updated(Key) ->
+    ets:update_counter(?RETAIN_UPDATE, Key, 1, {Key, 0}).
+
+retained_size({_MP, RoutingKey}, Message) ->
+    erlang:external_size({RoutingKey, Message}).
+
+mountpoint_usage(MP, #state{mountpoint_usage = Usage}) ->
+    maps:get(MP, Usage, {0, 0}).
+
+set_mountpoint_usage(MP, 0, 0, #state{mountpoint_usage = Usage} = State) ->
+    State#state{mountpoint_usage = maps:remove(MP, Usage)};
+set_mountpoint_usage(MP, Count, Bytes, #state{mountpoint_usage = Usage} = State) ->
+    State#state{mountpoint_usage = Usage#{MP => {Count, Bytes}}}.
+
+rebuild_mountpoint_usage() ->
+    ets:foldl(
+        fun({{MP, _} = Key, Message}, Usage) ->
+            {Count, Bytes} = maps:get(MP, Usage, {0, 0}),
+            Usage#{MP => {Count + 1, Bytes + retained_size(Key, Message)}}
+        end,
+        #{},
+        ?RETAIN_CACHE
+    ).
+
+within_mountpoint_quota(Count, Bytes) ->
+    within_limit(Count, vmq_config:get_env(max_retained_messages_per_mountpoint, 0)) andalso
+        within_limit(Bytes, vmq_config:get_env(max_retained_bytes_per_mountpoint, 0)).
+
+within_limit(_Value, 0) -> true;
+within_limit(Value, Limit) when is_integer(Limit), Limit > 0 -> Value =< Limit;
+within_limit(_Value, _InvalidLimit) -> true.
+
+quotas_enabled() ->
+    quota_enabled(vmq_config:get_env(max_retained_messages_per_mountpoint, 0)) orelse
+        quota_enabled(vmq_config:get_env(max_retained_bytes_per_mountpoint, 0)).
+
+quota_enabled(Limit) ->
+    is_integer(Limit) andalso Limit > 0.
+
+expiry_batch_size() ->
+    case vmq_config:get_env(retain_expiry_batch_size, 1000) of
+        Size when is_integer(Size), Size > 0 -> Size;
+        _ -> 1000
+    end.
+
+persist_batch_size() ->
+    case vmq_config:get_env(retain_persist_batch_size, 100) of
+        Size when is_integer(Size), Size > 0 -> Size;
+        _ -> 100
+    end.
 
 has_wildcard([<<"+">> | _]) -> true;
 has_wildcard([<<"#">>]) -> true;

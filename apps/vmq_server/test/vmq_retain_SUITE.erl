@@ -1,6 +1,7 @@
 -module(vmq_retain_SUITE).
 
 -include_lib("vmq_commons/include/vmq_types.hrl").
+-include("../src/vmq_server.hrl").
 
 -compile(export_all).
 -compile(nowarn_export_all).
@@ -38,7 +39,9 @@ init_per_group(mqttv4waitsync, Config) ->
     [{protover, 4}|Config];
 init_per_group(mqttv5waitsync, Config) ->
     vmq_server_cmd:set_config(subscriber_retain_mode, waitsync),
-    [{protover, 5}|Config].
+    [{protover, 5}|Config];
+init_per_group(retain_maintenance, Config) ->
+    Config.
 
 end_per_group(_Group, _Config) ->
     ok.
@@ -54,7 +57,8 @@ all() ->
      {group, mqttv4},
      {group, mqttv4waitsync},
      {group, mqttv5},
-     {group, mqttv5waitsync}
+     {group, mqttv5waitsync},
+     {group, retain_maintenance}
     ].
 
 groups() ->
@@ -80,19 +84,49 @@ groups() ->
        subscribe_retain_handling_flags_test,
        subscribe_retain_subid_test
        |Tests]},
-       {mqttv5waitsync, GroupOpts,
+        {mqttv5waitsync, GroupOpts,
        [
         retain_with_properties,
         retain_with_message_expiry,
         subscribe_retain_as_published_test,
         subscribe_retain_handling_flags_test,
         subscribe_retain_subid_test
-        |Tests]} 
+        |Tests]},
+       {retain_maintenance, [],
+        [concurrent_without_quotas_test,
+         expired_cleanup_batches_test,
+         stale_expiry_candidate_test,
+         metadata_replacement_test,
+         reset_retained_cache_test,
+         retained_count_quota_test,
+         retained_byte_quota_test]}
     ].
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %%% Actual Tests
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+concurrent_without_quotas_test(Cfg) ->
+    MP = vmq_cth:ustr(Cfg) ++ "-no-quotas",
+    Topic = [<<"topic">>],
+    Msg = #retain_msg{payload = <<"retained">>, properties = #{}, expiry_ts = undefined},
+    OldCountLimit = vmq_config:get_env(max_retained_messages_per_mountpoint, 0),
+    OldByteLimit = vmq_config:get_env(max_retained_bytes_per_mountpoint, 0),
+    vmq_config:set_env(max_retained_messages_per_mountpoint, 0, false),
+    vmq_config:set_env(max_retained_bytes_per_mountpoint, 0, false),
+    Server = whereis(vmq_retain_srv),
+    ok = sys:suspend(Server),
+    try
+        ok = vmq_retain_srv:insert(MP, Topic, Msg),
+        [{{MP, Topic}, Msg}] = ets:lookup(vmq_retain_srv, {MP, Topic}),
+        ok = vmq_retain_srv:delete(MP, Topic),
+        [] = ets:lookup(vmq_retain_srv, {MP, Topic})
+    after
+        ok = sys:resume(Server),
+        vmq_retain_srv:delete(MP, Topic),
+        vmq_config:set_env(max_retained_messages_per_mountpoint, OldCountLimit, false),
+        vmq_config:set_env(max_retained_bytes_per_mountpoint, OldByteLimit, false)
+    end.
 
 retain_qos0_test(Cfg) ->
     Topic = vmq_cth:ustr(Cfg) ++ "retain/qos0/test",
@@ -335,11 +369,10 @@ retain_with_message_expiry(Cfg) ->
                                       [{keepalive, 60},
                                        {clean_start,true}]),
     {ok, SubSocket} = packetv5:do_client_connect(SubConnect, Connack, []),
-    SubTopic60s = packetv5:gen_subtopic(<<"message/expiry/60s">>, 0),
-    SubTopic1s = packetv5:gen_subtopic(<<"message/expiry/1s">>, 0),
-    SubscribeAll = packetv5:gen_subscribe(10, [SubTopic60s, SubTopic1s], #{}),
+    SubTopicAll = packetv5:gen_subtopic(<<"message/expiry/#">>, 0),
+    SubscribeAll = packetv5:gen_subscribe(10, [SubTopicAll], #{}),
     ok = gen_tcp:send(SubSocket, SubscribeAll),
-    SubAck = packetv5:gen_suback(10, [0,0], #{}),
+    SubAck = packetv5:gen_suback(10, [0], #{}),
     ok = packetv5:expect_frame(SubSocket, SubAck),
 
     %% receive the message with a long expiry interval
@@ -356,8 +389,157 @@ retain_with_message_expiry(Cfg) ->
 
     %% check that a message was really expired:
     1 = vmq_metrics:counter_val(queue_message_expired),
+    [] = ets:lookup(vmq_retain_srv, {[], [<<"message">>, <<"expiry">>, <<"1s">>]}),
 
     ok = gen_tcp:close(SubSocket).
+
+expired_cleanup_batches_test(Cfg) ->
+    MP = vmq_cth:ustr(Cfg),
+    OldBatchSize = vmq_config:get_env(retain_expiry_batch_size, 1000),
+    vmq_config:set_env(retain_expiry_batch_size, 2, false),
+    try
+        Expiry = {vmq_time:timestamp(second) - 1, 1},
+        Topics = [[list_to_binary("expired-" ++ integer_to_list(N))] || N <- lists:seq(1, 5)],
+        lists:foreach(
+            fun(Topic) ->
+                ok = vmq_retain_srv:insert(MP, Topic, #retain_msg{
+                    payload = <<"expired">>,
+                    properties = #{p_message_expiry_interval => 1},
+                    expiry_ts = Expiry
+                })
+            end,
+            Topics
+        ),
+        FutureTopic = [<<"not-expired">>],
+        ok = vmq_retain_srv:insert(MP, FutureTopic, #retain_msg{
+            payload = <<"not expired">>,
+            properties = #{p_message_expiry_interval => 60},
+            expiry_ts = {vmq_time:timestamp(second) + 60, 60}
+        }),
+        5 = vmq_retain_srv:fold_expired(),
+        lists:foreach(
+            fun(Topic) ->
+                [] = ets:lookup(vmq_retain_srv, {MP, Topic})
+            end,
+            Topics
+        ),
+        [_] = ets:lookup(vmq_retain_srv, {MP, FutureTopic}),
+        ok = vmq_retain_srv:delete(MP, FutureTopic)
+    after
+        vmq_config:set_env(retain_expiry_batch_size, OldBatchSize, false)
+    end.
+
+stale_expiry_candidate_test(Cfg) ->
+    MP = vmq_cth:ustr(Cfg) ++ "-stale-expiry",
+    Topic = [<<"topic">>],
+    Expiry = {vmq_time:timestamp(second) - 1, 1},
+    OldMessage = #retain_msg{
+        payload = <<"old">>,
+        properties = #{p_message_expiry_interval => 1},
+        expiry_ts = Expiry
+    },
+    NewMessage = OldMessage#retain_msg{payload = <<"new">>},
+    try
+        ok = vmq_retain_srv:insert(MP, Topic, OldMessage),
+        ok = vmq_retain_srv:insert(MP, Topic, NewMessage),
+        false = vmq_retain_srv:delete_if_expired(MP, Topic, OldMessage),
+        [{{MP, Topic}, NewMessage}] = ets:lookup(vmq_retain_srv, {MP, Topic}),
+        true = vmq_retain_srv:delete_if_expired(MP, Topic, NewMessage),
+        [] = ets:lookup(vmq_retain_srv, {MP, Topic})
+    after
+        vmq_retain_srv:delete(MP, Topic)
+    end.
+
+metadata_replacement_test(Cfg) ->
+    MP = vmq_cth:ustr(Cfg) ++ "-metadata-replacement",
+    Topic = [<<"topic">>],
+    Key = {MP, Topic},
+    OldMessage = #retain_msg{payload = <<"old">>, properties = #{}, expiry_ts = undefined},
+    NewMessage = OldMessage#retain_msg{payload = <<"new">>},
+    try
+        ok = vmq_retain_srv:insert(MP, Topic, OldMessage),
+        whereis(vmq_retain_srv) ! {updated, {vmq, retain}, Key, OldMessage, NewMessage},
+        ok = wait_for_retained_message(Key, NewMessage, 100),
+        [{{MP, Topic}, NewMessage}] = ets:lookup(vmq_retain_srv, Key)
+    after
+        vmq_retain_srv:delete(MP, Topic)
+    end.
+
+reset_retained_cache_test(Cfg) ->
+    MP = vmq_cth:ustr(Cfg) ++ "-reset",
+    OldCountLimit = vmq_config:get_env(max_retained_messages_per_mountpoint, 0),
+    vmq_config:set_env(max_retained_messages_per_mountpoint, 1, false),
+    Msg = #retain_msg{payload = <<"retained">>, properties = #{}, expiry_ts = undefined},
+    try
+        ok = vmq_retain_srv:insert(MP, [<<"one">>], Msg),
+        ok = vmq_retain_srv:reset(),
+        [] = ets:tab2list(vmq_retain_srv),
+        [] = ets:tab2list(vmq_retain_srv_updates),
+        ok = vmq_retain_srv:insert(MP, [<<"two">>], Msg)
+    after
+        vmq_retain_srv:delete(MP, [<<"one">>]),
+        vmq_retain_srv:delete(MP, [<<"two">>]),
+        vmq_config:set_env(max_retained_messages_per_mountpoint, OldCountLimit, false)
+    end.
+
+retained_count_quota_test(Cfg) ->
+    MP1 = vmq_cth:ustr(Cfg) ++ "-count-1",
+    MP2 = vmq_cth:ustr(Cfg) ++ "-count-2",
+    OldCountLimit = vmq_config:get_env(max_retained_messages_per_mountpoint, 0),
+    OldByteLimit = vmq_config:get_env(max_retained_bytes_per_mountpoint, 0),
+    vmq_config:set_env(max_retained_messages_per_mountpoint, 2, false),
+    vmq_config:set_env(max_retained_bytes_per_mountpoint, 0, false),
+    Msg = #retain_msg{payload = <<"retained">>, properties = #{}, expiry_ts = undefined},
+    try
+        ok = vmq_retain_srv:insert(MP1, [<<"one">>], Msg),
+        ok = vmq_retain_srv:insert(MP1, [<<"two">>], Msg),
+        {error, quota_exceeded} = vmq_retain_srv:insert(MP1, [<<"three">>], Msg),
+        ok = vmq_retain_srv:insert(MP1, [<<"one">>], Msg#retain_msg{payload = <<"replacement">>}),
+        ok = vmq_retain_srv:insert(MP2, [<<"one">>], Msg),
+        ok = vmq_retain_srv:delete(MP1, [<<"two">>]),
+        ok = vmq_retain_srv:insert(MP1, [<<"three">>], Msg)
+    after
+        vmq_retain_srv:delete(MP1, [<<"one">>]),
+        vmq_retain_srv:delete(MP1, [<<"two">>]),
+        vmq_retain_srv:delete(MP1, [<<"three">>]),
+        vmq_retain_srv:delete(MP2, [<<"one">>]),
+        vmq_config:set_env(max_retained_messages_per_mountpoint, OldCountLimit, false),
+        vmq_config:set_env(max_retained_bytes_per_mountpoint, OldByteLimit, false)
+    end.
+
+retained_byte_quota_test(Cfg) ->
+    MP = vmq_cth:ustr(Cfg) ++ "-bytes",
+    Topic = [<<"one">>],
+    Msg = #retain_msg{payload = <<"retained">>, properties = #{}, expiry_ts = undefined},
+    Limit = erlang:external_size({Topic, Msg}),
+    OldCountLimit = vmq_config:get_env(max_retained_messages_per_mountpoint, 0),
+    OldByteLimit = vmq_config:get_env(max_retained_bytes_per_mountpoint, 0),
+    vmq_config:set_env(max_retained_messages_per_mountpoint, 0, false),
+    vmq_config:set_env(max_retained_bytes_per_mountpoint, Limit, false),
+    try
+        ok = vmq_retain_srv:insert(MP, Topic, Msg),
+        {error, quota_exceeded} = vmq_retain_srv:insert(MP, [<<"two">>], Msg),
+        {error, quota_exceeded} = vmq_retain_srv:insert(
+            MP, Topic, Msg#retain_msg{payload = <<"a larger retained message">>}
+        ),
+        [{_, Msg}] = ets:lookup(vmq_retain_srv, {MP, Topic})
+    after
+        vmq_retain_srv:delete(MP, Topic),
+        vmq_retain_srv:delete(MP, [<<"two">>]),
+        vmq_config:set_env(max_retained_messages_per_mountpoint, OldCountLimit, false),
+        vmq_config:set_env(max_retained_bytes_per_mountpoint, OldByteLimit, false)
+    end.
+
+wait_for_retained_message(_Key, _Expected, 0) ->
+    {error, timeout};
+wait_for_retained_message(Key, Expected, Retries) ->
+    case ets:lookup(vmq_retain_srv, Key) of
+        [{Key, Expected}] ->
+            ok;
+        _ ->
+            timer:sleep(10),
+            wait_for_retained_message(Key, Expected, Retries - 1)
+    end.
 
 subscribe_retain_as_published_test(Cfg) ->
     %% Bit 3 of the Subscription Options represents the Retain As
