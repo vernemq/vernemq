@@ -52,7 +52,7 @@
     (msg(), list(), session_ctrl()) ->
         {ok, msg()}
         | {ok, msg(), session_ctrl()}
-        | {error, atom()}
+        | {error, atom() | {atom(), map()}}
 ).
 
 -type reg_view_fold_fun() :: fun(
