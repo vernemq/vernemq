@@ -48,7 +48,6 @@ simple_healthcheck_test(_) ->
         httpc:request(BaseUrl ++ "/health/ready"),
     ReadyResponse = vmq_json:decode(list_to_binary(ReadyBody), [return_maps, {labels, binary}]),
     <<"OK">> = maps:get(<<"status">>, ReadyResponse).
-    <<"OK">> = maps:get(<<"status">>, JsonResponse).
 
 default_http_api_disabled_test(_) ->
     HttpModules = default_http_modules(),
