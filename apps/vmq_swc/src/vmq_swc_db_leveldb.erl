@@ -48,7 +48,8 @@
     config,
     read_opts = [],
     write_opts = [],
-    fold_opts = [{fill_cache, false}]
+    fold_opts = [{fill_cache, false}],
+    fold_workers = #{}
 }).
 
 % vmq_swc_db impl
@@ -70,14 +71,18 @@ read(#swc_config{db = DBName}, Type, Key, _Opts) ->
 
 -spec fold(config(), type(), foldfun(), any(), first | db_key()) -> any().
 fold(#swc_config{db = DBName}, Type, FoldFun, Acc, FirstKey) ->
-    gen_server:call(DBName, {fold, Type, FoldFun, Acc, FirstKey}, infinity).
+    fold_reply(gen_server:call(DBName, {fold, Type, FoldFun, Acc, FirstKey}, infinity)).
 
 -spec fold(config(), type(), foldfun(), any(), first | db_key(), integer()) -> any().
 fold(#swc_config{db = DBName}, Type, FoldFun, Acc, FirstKey, N) ->
-    gen_server:call(DBName, {fold, Type, FoldFun, Acc, FirstKey, N}, infinity).
+    fold_reply(gen_server:call(DBName, {fold, Type, FoldFun, Acc, FirstKey, N}, infinity)).
 
 fold_with_iterator(#swc_config{db = DBName}, Type, FoldFun, Acc, FirstKey, N, Itr) ->
-    gen_server:call(DBName, {fold_with_iterator, Type, FoldFun, Acc, FirstKey, N, Itr}, infinity).
+    fold_reply(
+        gen_server:call(
+            DBName, {fold_with_iterator, Type, FoldFun, Acc, FirstKey, N, Itr}, infinity
+        )
+    ).
 
 get_ref(#swc_config{db = DBName}) ->
     gen_server:call(DBName, get_ref).
@@ -125,7 +130,8 @@ handle_call({read, Type, Key}, _From, State) ->
 handle_call(get_ref, _From, State) ->
     {reply, State#state.ref, State};
 handle_call({fold, Type, FoldFun, Acc, FirstKey0}, From, State) ->
-    spawn_link(
+    start_fold_worker(
+        From,
         fun() ->
             {ok, Itr} = eleveldb:iterator(State#state.ref, State#state.fold_opts),
             FirstKey1 =
@@ -137,20 +143,20 @@ handle_call({fold, Type, FoldFun, Acc, FirstKey0}, From, State) ->
                 end,
             KeyPrefix = key_prefix(Type),
             KeyPrefixSize = byte_size(KeyPrefix),
-            Result = iterate(
+            iterate(
                 FoldFun,
                 Acc,
                 Itr,
                 key_prefix(Type),
                 KeyPrefixSize,
                 eleveldb:iterator_move(Itr, FirstKey1)
-            ),
-            gen_server:reply(From, Result)
-        end
-    ),
-    {noreply, State};
+            )
+        end,
+        State
+    );
 handle_call({fold, Type, FoldFun, Acc, FirstKey0, _N}, From, State) ->
-    spawn_link(
+    start_fold_worker(
+        From,
         fun() ->
             {ok, Itr} = eleveldb:iterator(State#state.ref, State#state.fold_opts),
             FirstKey1 =
@@ -162,20 +168,20 @@ handle_call({fold, Type, FoldFun, Acc, FirstKey0, _N}, From, State) ->
                 end,
             KeyPrefix = key_prefix(Type),
             KeyPrefixSize = byte_size(KeyPrefix),
-            Result = iterate(
+            iterate(
                 FoldFun,
                 Acc,
                 Itr,
                 key_prefix(Type),
                 KeyPrefixSize,
                 eleveldb:iterator_move(Itr, FirstKey1)
-            ),
-            gen_server:reply(From, Result)
-        end
-    ),
-    {noreply, State};
+            )
+        end,
+        State
+    );
 handle_call({fold_with_iterator, Type, FoldFun, Acc, FirstKey0, _N, Itr}, From, State) ->
-    spawn_link(
+    start_fold_worker(
+        From,
         fun() ->
             FirstKey1 =
                 case FirstKey0 of
@@ -186,22 +192,34 @@ handle_call({fold_with_iterator, Type, FoldFun, Acc, FirstKey0, _N, Itr}, From, 
                 end,
             KeyPrefix = key_prefix(Type),
             KeyPrefixSize = byte_size(KeyPrefix),
-            Result = iterate(
+            iterate(
                 FoldFun,
                 Acc,
                 Itr,
                 key_prefix(Type),
                 KeyPrefixSize,
                 eleveldb:iterator_move(Itr, FirstKey1)
-            ),
-            gen_server:reply(From, Result)
-        end
-    ),
-    {noreply, State}.
+            )
+        end,
+        State
+    ).
 
 handle_cast(_Req, State) ->
     {noreply, State}.
 
+handle_info(
+    {'DOWN', MonitorRef, process, _Pid, Reason},
+    #state{fold_workers = FoldWorkers0} = State
+) ->
+    case maps:take(MonitorRef, FoldWorkers0) of
+        {_From, FoldWorkers1} when Reason =:= normal ->
+            {noreply, State#state{fold_workers = FoldWorkers1}};
+        {From, FoldWorkers1} ->
+            gen_server:reply(From, {worker_exit, Reason}),
+            {noreply, State#state{fold_workers = FoldWorkers1}};
+        error ->
+            {noreply, State}
+    end;
 handle_info(_Info, State) ->
     {noreply, State}.
 
@@ -249,6 +267,32 @@ iterate(FoldFun, Acc0, Itr, KeyPrefix, PrefixSize, {ok, PrefixedKey, Value}) ->
 iterate(_, Acc, _Itr, _, _, {error, _}) ->
     %% no need to close the iterator
     Acc.
+
+%% Keep fold workers linked to the store so they follow its lifecycle, and
+%% monitor them so every termination either produces a result or unblocks the
+%% caller with an error.
+start_fold_worker(From, Fold, #state{fold_workers = FoldWorkers} = State) ->
+    {_Pid, MonitorRef} = spawn_opt(fun() -> fold_worker(From, Fold) end, [link, monitor]),
+    {noreply, State#state{
+        fold_workers = maps:put(MonitorRef, From, FoldWorkers)
+    }}.
+
+fold_worker(From, Fold) ->
+    Reply =
+        try
+            {ok, Fold()}
+        catch
+            Class:Reason:Stacktrace ->
+                {raise, Class, Reason, Stacktrace}
+        end,
+    gen_server:reply(From, Reply).
+
+fold_reply({ok, Result}) ->
+    Result;
+fold_reply({raise, Class, Reason, Stacktrace}) ->
+    erlang:raise(Class, Reason, Stacktrace);
+fold_reply({worker_exit, Reason}) ->
+    exit({fold_worker_died, Reason}).
 
 init_state(DataRoot, Config) ->
     %% Get the data root directory
