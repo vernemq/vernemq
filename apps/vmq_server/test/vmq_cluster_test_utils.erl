@@ -299,9 +299,16 @@ heal_cluster(ANodes, BNodes) ->
 
 ensure_cluster(Config) ->
     [{_, Node1, _}|OtherNodes] = Nodes = proplists:get_value(nodes, Config),
-    [begin
-         ok = ensure_node_joined(Node, Node1)
-     end || {_Peer, Node, _} <- OtherNodes],
+    %% All nodes are started in parallel. Join them in parallel as well so one
+    %% snapshot bootstrap cannot leave later nodes outside the cluster long
+    %% enough to acquire independent local SWC history.
+    true = lists:all(
+        fun(Result) -> Result =:= ok end,
+        pmap(
+            fun({_Peer, Node, _}) -> ensure_node_joined(Node, Node1) end,
+            OtherNodes
+        )
+    ),
     {_, NodeNames, _} = lists:unzip3(Nodes),
     Expected = lists:sort(NodeNames),
     ok = vmq_cluster_test_utils:wait_until_joined(NodeNames, Expected),

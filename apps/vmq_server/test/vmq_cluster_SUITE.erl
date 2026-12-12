@@ -84,6 +84,7 @@ all() ->
      racing_connect_test,
      % ,racing_subscriber_test
      aborted_queue_migration_test,
+     cluster_join_with_wait_reaches_readiness_test,
      cluster_leave_test,
      cluster_leave_myself_test,
      cluster_leave_dead_node_test,
@@ -95,6 +96,10 @@ all() ->
      cross_node_publish_subscribe,
      late_join_node_syncs_subscriptions,
      late_join_node_syncs_retained_messages,
+     concurrent_retained_put_delete_metadata_test,
+     concurrent_retained_put_put_metadata_test,
+     concurrent_subscriber_metadata_lww_test,
+     concurrent_durable_config_lww_test,
      restarted_node_has_no_stale_sessions,
      routing_table_survives_node_restart,
      convert_new_msgs_to_old_format].
@@ -102,6 +107,41 @@ all() ->
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %%% Actual Tests
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+cluster_join_with_wait_reaches_readiness_test(Config) ->
+    [{_, DiscoveryNode, _}|JoiningNodes] = proplists:get_value(nodes, Config),
+    true = lists:all(
+        fun(Result) -> Result =:= ok end,
+        vmq_cluster_test_utils:pmap(
+            fun({_Peer, JoiningNode, _}) ->
+                {ok, _} = rpc:call(
+                    JoiningNode,
+                    vmq_server_cli,
+                    command,
+                    [
+                        [
+                            "vmq-admin",
+                            "cluster",
+                            "join",
+                            "discovery-node=" ++ atom_to_list(DiscoveryNode),
+                            "--wait",
+                            "--timeout=300"
+                        ],
+                        false
+                    ]
+                ),
+                ok
+            end,
+            JoiningNodes
+        )
+    ),
+    [?assertEqual(up, rpc:call(JoiningNode, vmq_cluster_node_sup, node_status,
+                               [DiscoveryNode]))
+     || {_, JoiningNode, _} <- JoiningNodes],
+    [?assertEqual(up, rpc:call(DiscoveryNode, vmq_cluster_node_sup, node_status,
+                               [JoiningNode]))
+     || {_, JoiningNode, _} <- JoiningNodes],
+    ok.
+
 multiple_connect_test(Config) ->
     ok = ensure_cluster(Config),
     {_, Nodes} = lists:keyfind(nodes, 1, Config),
@@ -1030,6 +1070,107 @@ late_join_node_syncs_retained_messages(Config) ->
     ok = gen_tcp:send(Subscriber, packet:gen_disconnect()),
     ok = gen_tcp:close(Subscriber).
 
+concurrent_retained_put_delete_metadata_test(Config) ->
+    ok = ensure_cluster(Config),
+    [{_, DeleteNode, _}, {_, PutNode, _} | _] = nodes_(Config),
+    NodeNames = nodenames(Config),
+    OtherNodes = NodeNames -- [DeleteNode],
+    Mountpoint = "",
+    Topic = topic_words("metadata/retain/concurrent-put-delete"),
+    Key = {Mountpoint, Topic},
+    Initial = #retain_msg{payload = <<"initial">>, properties = #{}, expiry_ts = undefined},
+    ConcurrentPut =
+        #retain_msg{payload = <<"concurrent-put">>, properties = #{}, expiry_ts = undefined},
+
+    _ = rpc:call(DeleteNode, vmq_retain_srv, insert, [Mountpoint, Topic, Initial]),
+    ok = force_retain_persist(DeleteNode),
+    ok = wait_until_retained_value(NodeNames, Key, Initial),
+
+    ok = vmq_cluster_test_utils:partition_cluster([DeleteNode], OtherNodes),
+    _ = rpc:call(DeleteNode, vmq_retain_srv, delete, [Mountpoint, Topic]),
+    _ = rpc:call(PutNode, vmq_retain_srv, insert, [Mountpoint, Topic, ConcurrentPut]),
+    ok = force_retain_persist(DeleteNode),
+    ok = force_retain_persist(PutNode),
+    ok = wait_until_metadata_value(DeleteNode, {vmq, retain}, Key, undefined),
+    ok = wait_until_metadata_value(PutNode, {vmq, retain}, Key, ConcurrentPut),
+
+    ok = vmq_cluster_test_utils:heal_cluster([DeleteNode], OtherNodes),
+    ok = wait_until_retained_value(NodeNames, Key, ConcurrentPut),
+    [?assertEqual([{Key, ConcurrentPut}], retained_cache_entry(Node, Key)) || Node <- NodeNames].
+
+concurrent_retained_put_put_metadata_test(Config) ->
+    ok = ensure_cluster(Config),
+    [{_, NodeA, _}, {_, NodeB, _} | _] = nodes_(Config),
+    NodeNames = nodenames(Config),
+    OtherNodes = NodeNames -- [NodeA],
+    Mountpoint = "",
+    Topic = topic_words("metadata/retain/concurrent-put-put"),
+    Key = {Mountpoint, Topic},
+    ValueA = #retain_msg{payload = <<"put-a">>, properties = #{}, expiry_ts = undefined},
+    ValueB = #retain_msg{payload = <<"put-b">>, properties = #{}, expiry_ts = undefined},
+
+    ok = vmq_cluster_test_utils:partition_cluster([NodeA], OtherNodes),
+    _ = rpc:call(NodeA, vmq_retain_srv, insert, [Mountpoint, Topic, ValueA]),
+    _ = rpc:call(NodeB, vmq_retain_srv, insert, [Mountpoint, Topic, ValueB]),
+    ok = force_retain_persist(NodeA),
+    ok = force_retain_persist(NodeB),
+    ok = wait_until_metadata_value(NodeA, {vmq, retain}, Key, ValueA),
+    ok = wait_until_metadata_value(NodeB, {vmq, retain}, Key, ValueB),
+    ?assertEqual([{Key, ValueA}], retained_cache_entry(NodeA, Key)),
+    ?assertEqual([{Key, ValueB}], retained_cache_entry(NodeB, Key)),
+
+    ok = vmq_cluster_test_utils:heal_cluster([NodeA], OtherNodes),
+    {ok, Winner} = wait_until_retained_lww_value(NodeNames, Key, [ValueA, ValueB]),
+    ?assert(lists:member(Winner, [ValueA, ValueB])).
+
+concurrent_subscriber_metadata_lww_test(Config) ->
+    ok = ensure_cluster(Config),
+    [{_, NodeA, _}, {_, NodeB, _} | _] = nodes_(Config),
+    NodeNames = nodenames(Config),
+    OtherNodes = NodeNames -- [NodeA],
+    SubscriberId = {"", <<"concurrent-metadata-subscriber">>},
+    ValueA = vmq_subscriber:new(false, [{topic_words("metadata/subscriber/a"), 1}], NodeA),
+    ValueB = vmq_subscriber:new(false, [{topic_words("metadata/subscriber/b"), 2}], NodeB),
+
+    ok = vmq_cluster_test_utils:partition_cluster([NodeA], OtherNodes),
+    ok = rpc:call(NodeA, vmq_subscriber_db, store, [SubscriberId, ValueA]),
+    ok = rpc:call(NodeB, vmq_subscriber_db, store, [SubscriberId, ValueB]),
+    ?assertEqual(ValueA, rpc:call(NodeA, vmq_subscriber_db, read, [SubscriberId])),
+    ?assertEqual(ValueB, rpc:call(NodeB, vmq_subscriber_db, read, [SubscriberId])),
+
+    ok = vmq_cluster_test_utils:heal_cluster([NodeA], OtherNodes),
+    {ok, Winner} = wait_until_consumer_lww_value(
+        NodeNames,
+        fun(Node) -> rpc:call(Node, vmq_subscriber_db, read, [SubscriberId]) end,
+        [ValueA, ValueB]
+    ),
+    ?assert(lists:member(Winner, [ValueA, ValueB])),
+    ?assertNotEqual(lists:sort(ValueA ++ ValueB), Winner).
+
+concurrent_durable_config_lww_test(Config) ->
+    ok = ensure_cluster(Config),
+    [{_, NodeA, _}, {_, NodeB, _} | _] = nodes_(Config),
+    NodeNames = nodenames(Config),
+    OtherNodes = NodeNames -- [NodeA],
+    App = vmq_server,
+    Key = concurrent_metadata_lww_value,
+    ValueA = #{source => NodeA, settings => [a, b]},
+    ValueB = #{source => NodeB, settings => [c, d]},
+
+    ok = vmq_cluster_test_utils:partition_cluster([NodeA], OtherNodes),
+    ok = rpc:call(NodeA, vmq_config, set_global_env, [App, Key, ValueA, true]),
+    ok = rpc:call(NodeB, vmq_config, set_global_env, [App, Key, ValueB, true]),
+    ?assertEqual(ValueA, uncached_config_value(NodeA, App, Key)),
+    ?assertEqual(ValueB, uncached_config_value(NodeB, App, Key)),
+
+    ok = vmq_cluster_test_utils:heal_cluster([NodeA], OtherNodes),
+    {ok, Winner} = wait_until_consumer_lww_value(
+        NodeNames,
+        fun(Node) -> uncached_config_value(Node, App, Key) end,
+        [ValueA, ValueB]
+    ),
+    ?assert(lists:member(Winner, [ValueA, ValueB])).
+
 convert_new_msgs_to_old_format(_Config) ->
     %% create a #vmq_msg{} as a raw tuple.
     Orig =
@@ -1369,6 +1510,70 @@ topic_words(Topic) ->
 retained_count(Node) ->
     {Count, _Memory} = rpc:call(Node, vmq_retain_srv, stats, []),
     Count.
+
+force_retain_persist(Node) ->
+    persist = rpc:call(Node, erlang, send, [vmq_retain_srv, persist]),
+    ok.
+
+wait_until_metadata_value(Node, Prefix, Key, Expected) ->
+    vmq_cluster_test_utils:wait_until(
+        fun() -> rpc:call(Node, vmq_metadata, get, [Prefix, Key]) =:= Expected end,
+        180,
+        100
+    ).
+
+wait_until_retained_value(Nodes, Key, Expected) ->
+    vmq_cluster_test_utils:wait_until(
+        fun() ->
+            lists:all(
+                fun(Node) ->
+                    rpc:call(Node, vmq_metadata, get, [{vmq, retain}, Key]) =:= Expected andalso
+                        retained_cache_entry(Node, Key) =:= [{Key, Expected}]
+                end,
+                Nodes
+            )
+        end,
+        180,
+        100
+    ).
+
+retained_cache_entry(Node, Key) ->
+    rpc:call(Node, ets, lookup, [vmq_retain_srv, Key]).
+
+wait_until_retained_lww_value(Nodes, Key, AllowedValues) ->
+    ReadFun = fun(Node) -> rpc:call(Node, vmq_metadata, get, [{vmq, retain}, Key]) end,
+    {ok, Winner} = wait_until_consumer_lww_value(Nodes, ReadFun, AllowedValues),
+    ok =
+        vmq_cluster_test_utils:wait_until(
+            fun() ->
+                lists:all(
+                    fun(Node) -> retained_cache_entry(Node, Key) =:= [{Key, Winner}] end,
+                    Nodes
+                )
+            end,
+            180,
+            100
+        ),
+    {ok, Winner}.
+
+wait_until_consumer_lww_value(Nodes, ReadFun, AllowedValues) ->
+    ok =
+        vmq_cluster_test_utils:wait_until(
+            fun() ->
+                case lists:usort([ReadFun(Node) || Node <- Nodes]) of
+                    [Value] -> lists:member(Value, AllowedValues);
+                    _ -> false
+                end
+            end,
+            180,
+            100
+        ),
+    [Winner] = lists:usort([ReadFun(Node) || Node <- Nodes]),
+    {ok, Winner}.
+
+uncached_config_value(Node, App, Key) ->
+    true = rpc:call(Node, ets, delete, [vmq_config_cache, {App, Key}]),
+    rpc:call(Node, vmq_config, get_env, [App, Key, undefined]).
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %%% Hooks
