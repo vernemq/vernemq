@@ -49,6 +49,7 @@ groups() ->
           allowed_eccs_test,
          default_eccs_test,
          invalid_eccs_test,
+         listener_shutdown_timeout_test,
          tls_handshake_timeout_test,
          syslog_test,
          listener_auth_plugin_chain_test,
@@ -65,6 +66,20 @@ global_substitutions() ->
     [{["metadata_plugin"], "vmq_swc"},
      {["listener", "max_connections"], "10000"},
      {["listener", "nr_of_acceptors"], "100"}].
+
+listener_shutdown_timeout_test(_Config) ->
+    30000 = expect(global_substitutions(), [vmq_server, mqtt_listener_shutdown_timeout]),
+    45000 = expect(
+        [{["listener", "shutdown_timeout"], "45000"} | global_substitutions()],
+        [vmq_server, mqtt_listener_shutdown_timeout]
+    ),
+    case catch expect(
+        [{["listener", "shutdown_timeout"], "0"} | global_substitutions()],
+        [vmq_server, mqtt_listener_shutdown_timeout]
+    ) of
+        {{error, validation, _}, _} -> ok;
+        _ -> ct:fail("Expected listener shutdown timeout to be positive")
+    end.
 
 
 dummy_file(Config, Name) ->
