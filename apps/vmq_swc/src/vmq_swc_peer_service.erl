@@ -52,20 +52,56 @@ join(_, Node, _Auto) ->
 attempt_join(Node) ->
     {_NrOfGroups, SwcGroups} = persistent_term:get({vmq_swc_plugin, swc}),
     PreventNonEmptyJoin = application:get_env(vmq_swc, prevent_nonempty_join, true),
-    case PreventNonEmptyJoin of
-        true ->
-            History = vmq_swc_plugin:history(SwcGroups),
-            ?LOG_DEBUG("History before Join ~p~n", [History]),
-            L = length(SwcGroups),
-            case History of
-                {L, 0, true} ->
-                    connect_node(Node);
-                _ ->
-                    ?LOG_INFO("Cannot join a cluster, as local node ~p is non-empty.~n", [node()]),
-                    {error, non_empty_node}
-            end;
-        _ ->
+    History = vmq_swc_plugin:history(SwcGroups),
+    ?LOG_DEBUG("History before Join ~p~n", [History]),
+    L = length(SwcGroups),
+    case {History, PreventNonEmptyJoin} of
+        {{L, 0, true}, _} ->
+            bootstrap_join(Node, SwcGroups);
+        {_, true} ->
+            ?LOG_INFO("Cannot join a cluster, as local node ~p is non-empty.~n", [node()]),
+            {error, non_empty_node};
+        {_, false} ->
             connect_node(Node)
+    end.
+
+bootstrap_join(Node, Groups) ->
+    ?LOG_INFO("Preparing snapshot bootstrap from discovery node: ~p~n", [Node]),
+    case net_kernel:connect_node(Node) of
+        false ->
+            {error, not_reachable};
+        true ->
+            case bootstrap_source_ready(Node, Groups) of
+                true ->
+                    case prepare_snapshot_bootstrap(Groups, Node) of
+                        ok ->
+                            {ok, Local} = vmq_swc_peer_service_manager:get_local_state(),
+                            %% Preserve the asynchronous join contract. The durable
+                            %% bootstrap marker lets the stores finish or resume the
+                            %% snapshot after membership has been announced.
+                            attempt_join(Node, Local);
+                        {error, _} = Error ->
+                            Error
+                    end;
+                false ->
+                    {error, bootstrap_source_not_ready}
+            end
+    end.
+
+bootstrap_source_ready(Node, Groups) ->
+    case rpc:call(Node, vmq_swc_group_coordinator, sync_state, []) of
+        SyncState when is_map(SyncState) ->
+            lists:all(fun(Group) -> maps:get(Group, SyncState, false) end, Groups);
+        _ ->
+            false
+    end.
+
+prepare_snapshot_bootstrap([], _Peer) ->
+    ok;
+prepare_snapshot_bootstrap([Group | Rest], Peer) ->
+    case vmq_swc_store:prepare_snapshot_bootstrap(vmq_swc:config(Group), Peer) of
+        ok -> prepare_snapshot_bootstrap(Rest, Peer);
+        {error, _} = Error -> Error
     end.
 
 connect_node(Node) ->
@@ -82,12 +118,17 @@ connect_node(Node) ->
 attempt_join(Node, Local) ->
     {ok, Remote} = gen_server:call({vmq_swc_peer_service_gossip, Node}, send_state),
     Merged = riak_dt_orswot:merge(Remote, Local),
-    %_ = vmq_swc_peer_service_manager:update_state(Merged),
+    %% Merge at the discovery node synchronously so concurrent joiners cannot
+    %% each broadcast a different two-node view and then depend on random
+    %% periodic gossip to discover one another.
+    {ok, ClusterState} = gen_server:call(
+        {vmq_swc_peer_service_gossip, Node}, {receive_state, Merged}
+    ),
     %% broadcast to all nodes
     %% get peer list
-    Members = riak_dt_orswot:value(Merged),
+    Members = riak_dt_orswot:value(ClusterState),
     _ = [
-        gen_server:cast({vmq_swc_peer_service_gossip, P}, {receive_state, Merged})
+        gen_server:cast({vmq_swc_peer_service_gossip, P}, {receive_state, ClusterState})
      || P <- Members
     ],
     ok.

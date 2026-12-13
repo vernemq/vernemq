@@ -529,6 +529,8 @@ connected(
     case Ret of
         {error, recv_max_exceeded} ->
             terminate(?RECEIVE_MAX_EXCEEDED, State);
+        {error, quota_exceeded} ->
+            terminate(?QUOTA_EXCEEDED, State);
         Out when is_list(Out) ->
             case do_throttle(#{}, State) of
                 false ->
@@ -995,6 +997,11 @@ terminate(
                 %% MQTT errors and as such we don't tell the client
                 %% about them, we just drop the connection.
                 [];
+            ?DISCONNECT_MIGRATION ->
+                %% Internal reason code: an online queue is only migrated when
+                %% the client connected to another node, so tell it its session
+                %% was taken over.
+                [gen_disconnect(?SESSION_TAKEN_OVER, Props)];
             _ ->
                 [gen_disconnect(Reason, Props)]
         end,
@@ -1710,7 +1717,7 @@ on_publish_hook(Other, _) ->
     list()
     | {state(), list()}
     | {state(), list(), session_ctrl()}
-    | {error, recv_max_exceeded}.
+    | {error, recv_max_exceeded | quota_exceeded}.
 dispatch_publish(Qos, MessageId, Msg, State) ->
     dispatch_publish_(Qos, MessageId, Msg, State).
 
@@ -1729,7 +1736,8 @@ dispatch_publish_(2, MessageId, Msg, State) ->
 
 -spec dispatch_publish_qos0(msg_id(), msg(), state()) ->
     list()
-    | {state(), list(), session_ctrl()}.
+    | {state(), list(), session_ctrl()}
+    | {error, quota_exceeded}.
 dispatch_publish_qos0(_MessageId, Msg, State) ->
     #state{
         username = User,
@@ -1740,6 +1748,8 @@ dispatch_publish_qos0(_MessageId, Msg, State) ->
     case publish(CAPSettings, RegView, User, SubscriberId, Msg, State) of
         {ok, _, SessCtrl, NewState} ->
             {NewState, [], SessCtrl};
+        {error, {quota_exceeded, _}} ->
+            {error, quota_exceeded};
         {error, {_, _}} ->
             %% TODOv5: reflect reason code in metrics
             _ = vmq_metrics:incr(?MQTT5_PUBLISH_AUTH_ERROR),

@@ -23,7 +23,8 @@
     delete/2,
     fold/3,
     subscribe/1,
-    subscribe/2
+    subscribe/2,
+    is_ready/0
 ]).
 
 start() ->
@@ -66,3 +67,6 @@ subscribe(FullPrefix) ->
 
 subscribe(FullPrefix, Opts) ->
     vmq_plugin:only(metadata_subscribe, [FullPrefix, Opts]).
+
+is_ready() ->
+    vmq_plugin:only(metadata_is_ready, []).

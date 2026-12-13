@@ -1,4 +1,14 @@
 - Bugfix: Publish client Will messages during graceful shutdown, with cleanup bounded by the configurable `listener.shutdown_timeout`.
+- Enhancement: Add optional per-mountpoint quota settings to the retain cache and improve expiry cleanup.
+- Enhancement: Make empty nodes automatically run a resumable SWC snapshot bootstrap when joining a cluster. Bootstrap readiness is exposed through `/health/ready` and the `swc_initialized` metric.
+- Bugfix: Repair existing cluster members which restart with a large metadata gap.
+- Dependency: Update Hackney to 4.12.5.
+- Bugfix: An MQTT 5 session created with Clean Start and a Session Expiry Interval keeps its queued messages and subscriptions across a node restart (#2564).
+- Bugfix: An MQTT 5 session that is taken over or whose queue is migrated to another node now gets a DISCONNECT with reason code Session taken over (0x8E).
+- Bugfix: An exception raised while folding over the LevelDB metadata store is now passed back to the caller instead of leaving it blocked forever (for example a subscription trie that never finishes loading and rejects every SUBSCRIBE with `not_ready`).
+- New feature: Add optional mountpoint/username/Client-ID binding with strict validation,
+  unique Client-ID ownership, and atomic file reloads for file-based authentication in
+  `vmq_passwd`.
 - New feature: TLS listeners can trust an intermediate CA from the `cafile` as trust anchor (new `partial_chain` setting for `ssl`, `wss`, `vmqs` and `https` listeners).
 - Bugfix: Load subscriber records with subscriptions on multiple nodes without crashing subscription trie initialization.
 - Spec compliance: persist the effective outgoing QoS for offline messages so that later delivery from offline queue uses the correct resulting QoS.
@@ -9,6 +19,8 @@
   letters also work now.
 - Bugfix: Removing a wildcard subscription that is a prefix of another wildcard subscription (e.g. `a/+` while `a/+/+` is subscribed) no longer stops messages from being routed to the longer subscription (`vmq_reg_trie` and `vmq_reg_ordered_trie`).
 - Bugfix: TLS listeners with a `crlfile` now reject revoked client certificates with a `certificate_revoked` alert instead of a generic `handshake_failure`.
+- Bugfix: Refuse the CONNECT of a client whose old node is still connected but no longer answers, instead of completing the registration once that node is declared down, which took over the client's newer session.
+- Bugfix: Bound migration from a client session's unresponsive old node with `subscriber_migration_timeout`. Registrations are refused without changing ownership in consistency mode, proceed as explicit failover when `allow_register_during_netsplit` is enabled, and no longer reassert stale ownership when superseded.
 - Bugfix: Don't drop the first CONNECT of a client with a persistent session that reconnects to another node after the node holding its session went down.
 - Spec compliance: preserve the retain-as-published flag for persisted offline messages delivered after MQTT 5 session reconnects.
 - Spec compliance: deliver MQTT 5 last will messages when clients send DISCONNECT packets with invalid reason codes.
