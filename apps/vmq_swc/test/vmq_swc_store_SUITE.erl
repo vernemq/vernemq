@@ -57,6 +57,8 @@ init_per_testcase(standalone_dkm_gc_test, Config) ->
     init_per_testcase(basic_store_test, Config);
 init_per_testcase(bad_convertfun_test, Config) ->
     init_per_testcase(basic_store_test, Config);
+init_per_testcase(crashing_fold_fun_test, Config) ->
+    init_per_testcase(basic_store_test, Config);
 init_per_testcase(init_sync_procedure_off_test, Config) ->
     init_per_testcase(basic_store_test, Config);
 init_per_testcase(init_sync_persistent_update_test, Config) ->
@@ -138,6 +140,8 @@ end_per_testcase(standalone_dkm_gc_test, _Config) ->
     application:stop(vmq_swc);
 end_per_testcase(bad_convertfun_test, _Config) ->
     application:stop(vmq_swc);
+end_per_testcase(crashing_fold_fun_test, _Config) ->
+    application:stop(vmq_swc);
 end_per_testcase(init_sync_procedure_off_test, _Config) ->
     application:stop(vmq_swc),
     application:unset_env(vmq_swc, init_sync_procedure);
@@ -167,6 +171,7 @@ groups() ->
                 init_sync_persistent_update_test,
                 store_restart_test,
                 bad_convertfun_test,
+                crashing_fold_fun_test,
                 read_write_delete_test,
                 partitioned_cluster_test,
                 partitioned_delete_test,
@@ -302,6 +307,81 @@ bad_convertfun_test(_Config) ->
         demonitor(MRef, [flush]),
         ok
     end.
+
+crashing_fold_fun_test(_Config) ->
+    Group = basic,
+    Prefix = {test, fold_crash},
+    ok = vmq_swc:put(Group, Prefix, key1, val1, []),
+    CollectFun = fun(K, V, Acc) -> [{K, V} | Acc] end,
+    %% put replies before the store has written to the db, so wait until a fold sees it
+    ok = vmq_swc_test_utils:wait_until(
+        fun() -> vmq_swc:fold(Group, CollectFun, [], Prefix, []) == [{key1, val1}] end, 50, 100
+    ),
+    CrashingFun = fun(_K, _V, _Acc) -> erlang:error(fold_crash) end,
+    assert_fold_failure(
+        fun() -> vmq_swc:fold(Group, CrashingFun, [], Prefix, []) end,
+        fold_crash
+    ),
+    %% Exercise both LevelDB stores directly. In addition to ordinary
+    %% exceptions, verify that an uncatchable worker exit cannot strand the
+    %% caller in its infinite gen_server call.
+    Config = vmq_swc:config(Group),
+    lists:foreach(
+        fun({Module, Type}) ->
+            CountFun = fun(_Key, _Value, Acc) -> Acc + 1 end,
+            ok = vmq_swc_test_utils:wait_until(
+                fun() -> Module:fold(Config, Type, CountFun, 0, first) > 0 end, 50, 100
+            ),
+            FoldResult = {'$vmq_swc_fold_exception', error, valid_fold_result, []},
+            ?assertEqual(
+                FoldResult,
+                Module:fold(Config, Type, fun(_, _, _) -> FoldResult end, [], first)
+            ),
+            assert_fold_failure(
+                fun() -> Module:fold(Config, Type, CrashingFun, [], first) end,
+                fold_crash
+            ),
+            KillingFun = fun(_Key, _Value, _Acc) -> exit(self(), kill) end,
+            assert_fold_failure(
+                fun() -> Module:fold(Config, Type, KillingFun, [], first) end,
+                fold_worker_killed
+            ),
+            ?assert(Module:fold(Config, Type, CountFun, 0, first) > 0)
+        end,
+        [{vmq_swc_db_leveldb, obj}, {vmq_swc_dkm_leveldb, dkm}]
+    ),
+    %% The public API remains usable after worker failures.
+    ?assertEqual([{key1, val1}], vmq_swc:fold(Group, CollectFun, [], Prefix, [])).
+
+assert_fold_failure(Fold, ExpectedFailure) ->
+    Self = self(),
+    {Pid, MRef} = spawn_monitor(
+        fun() ->
+            Self ! {fold_result, self(), catch Fold()}
+        end
+    ),
+    receive
+        {fold_result, Pid, Result} ->
+            assert_fold_failure_result(ExpectedFailure, Result)
+    after 5000 ->
+        exit(Pid, kill),
+        ct:fail(fold_caller_blocked)
+    end,
+    receive
+        {'DOWN', MRef, process, Pid, normal} ->
+            ok;
+        {'DOWN', MRef, process, Pid, Reason} ->
+            ct:fail({fold_caller_crashed, Reason})
+    after 5000 ->
+        ct:fail(fold_caller_did_not_exit)
+    end.
+
+assert_fold_failure_result(fold_crash, {'EXIT', {fold_crash, _Stacktrace}}) ->
+    ok;
+assert_fold_failure_result(fold_worker_killed, {'EXIT', {fold_worker_died, killed}}) ->
+    ok;
+assert_fold_failure_result(ExpectedFailure, Result) ->
+    ct:fail({unexpected_fold_result, ExpectedFailure, Result}).
 
 wait_until_pid(Name, OldPid, 0) ->
     Pid = whereis(Name),
