@@ -490,12 +490,12 @@ publish(
             publish_fold_wrapper(RegView, ClientId, Topic, Msg);
         true ->
             %% retain set action
-            vmq_retain_srv:insert(MP, Topic, #retain_msg{
+            RetainResult = vmq_retain_srv:insert(MP, Topic, #retain_msg{
                 payload = Payload,
                 properties = Properties,
                 expiry_ts = maybe_set_expiry_ts(Properties)
             }),
-            publish_fold_wrapper(RegView, ClientId, Topic, Msg);
+            maybe_publish_retained(RetainResult, RegView, ClientId, Topic, Msg);
         false ->
             publish_fold_wrapper(RegView, ClientId, Topic, Msg)
     end;
@@ -519,12 +519,12 @@ publish(
             publish_fold_wrapper(RegView, ClientId, Topic, Msg);
         true when (IsRetain == true) ->
             %% retain set action
-            vmq_retain_srv:insert(MP, Topic, #retain_msg{
+            RetainResult = vmq_retain_srv:insert(MP, Topic, #retain_msg{
                 payload = Payload,
                 properties = Properties,
                 expiry_ts = maybe_set_expiry_ts(Properties)
             }),
-            publish_fold_wrapper(RegView, ClientId, Topic, Msg);
+            maybe_publish_retained(RetainResult, RegView, ClientId, Topic, Msg);
         true ->
             publish_fold_wrapper(RegView, ClientId, Topic, Msg);
         false ->
@@ -679,6 +679,11 @@ maybe_set_expiry_ts(#{p_message_expiry_interval := ExpireAfter}) ->
 maybe_set_expiry_ts(_) ->
     undefined.
 
+maybe_publish_retained(ok, RegView, ClientId, Topic, Msg) ->
+    publish_fold_wrapper(RegView, ClientId, Topic, Msg);
+maybe_publish_retained({error, quota_exceeded}, _RegView, _ClientId, _Topic, _Msg) ->
+    {error, {quota_exceeded, #{}}}.
+
 maybe_add_sub_id({_, #{sub_id := SubId}}, #vmq_msg{properties = Props} = Msg) ->
     Msg#vmq_msg{properties = Props#{p_subscription_id => [SubId]}};
 maybe_add_sub_id(_, Msg) ->
@@ -730,11 +735,14 @@ deliver_retained({MP, _} = SubscriberId, Topic, QoS, SubOpts, WaitSync) ->
     vmq_retain_srv:match_fold(
         fun
             (
-                {{_M, T}, #retain_msg{
-                    payload = Payload,
-                    properties = Properties,
-                    expiry_ts = ExpiryTs
-                }},
+                {
+                    {_M, T},
+                    #retain_msg{
+                        payload = Payload,
+                        properties = Properties,
+                        expiry_ts = ExpiryTs
+                    } = RetainMessage
+                },
                 _
             ) ->
                 Msg = #vmq_msg{
@@ -749,7 +757,7 @@ deliver_retained({MP, _} = SubscriberId, Topic, QoS, SubOpts, WaitSync) ->
                     properties = Properties
                 },
                 Msg1 = maybe_add_sub_id({QoS, SubOpts}, Msg),
-                maybe_delete_expired(ExpiryTs, MP, Topic),
+                maybe_delete_expired(ExpiryTs, MP, T, RetainMessage),
                 vmq_queue:front(QPid, {deliver, QoS, Msg1});
             ({{_M, T}, Payload}, _) when is_binary(Payload) ->
                 %% compatibility with old style retained messages.
@@ -771,12 +779,12 @@ deliver_retained({MP, _} = SubscriberId, Topic, QoS, SubOpts, WaitSync) ->
     ),
     Ret0.
 
-maybe_delete_expired(undefined, _, _) ->
+maybe_delete_expired(undefined, _, _, _) ->
     ok;
-maybe_delete_expired({Ts, _}, MP, Topic) ->
+maybe_delete_expired({Ts, _}, MP, Topic, RetainMessage) ->
     case vmq_time:is_past(Ts) of
         true ->
-            vmq_retain_srv:delete(MP, Topic);
+            vmq_retain_srv:delete_if_expired(MP, Topic, RetainMessage);
         _ ->
             ok
     end.

@@ -322,6 +322,22 @@
                                                               {datatype, integer}
                                                              ]}.
 
+%% @doc Maximum number of retained messages stored for one mountpoint.
+%% Setting to 0 disables the limit. Changing between enabled and disabled
+%% requires a restart so retained-message usage can be rebuilt safely.
+{mapping, "max_retained_messages_per_mountpoint", "vmq_server.max_retained_messages_per_mountpoint", [
+                                                              {default, 0},
+                                                              {datatype, integer}
+                                                             ]}.
+
+%% @doc Maximum logical size in bytes of retained messages stored for one mountpoint.
+%% The size includes the topic, payload, and MQTT properties. Setting to 0 disables the limit.
+%% Changing between enabled and disabled requires a restart.
+{mapping, "max_retained_bytes_per_mountpoint", "vmq_server.max_retained_bytes_per_mountpoint", [
+                                                              {default, 0},
+                                                              {datatype, integer}
+                                                             ]}.
+
 %% @doc If a message is published with a QoS lower than the QoS of the subscription it is
 %% delivered to, VerneMQ can upgrade the outgoing QoS. This is a non-standard option.
 {mapping, "upgrade_outgoing_qos", "vmq_server.upgrade_outgoing_qos", [
@@ -2546,4 +2562,18 @@
                                                              {default, 0},
                                                              {commented, 0},
                                                              {datatype, integer}
+                                                            ]}.
+
+%% @doc Number of retained entries inspected in one expiry cleanup batch.
+{mapping, "retain_expiry_batch_size", "vmq_server.retain_expiry_batch_size", [
+                                                             {default, 1000},
+                                                             {datatype, integer},
+                                                             hidden
+                                                            ]}.
+
+%% @doc Maximum number of dirty retained entries persisted in one batch.
+{mapping, "retain_persist_batch_size", "vmq_server.retain_persist_batch_size", [
+                                                             {default, 100},
+                                                             {datatype, integer},
+                                                             hidden
                                                             ]}.

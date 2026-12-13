@@ -1,3 +1,4 @@
+- Enhancement: Add optional per-mountpoint quota settings to the retain cache and improve expiry cleanup.
 - Enhancement: Make empty nodes automatically run a resumable SWC snapshot bootstrap when joining a cluster. Bootstrap readiness is exposed through `/health/ready` and the `swc_initialized` metric.
 - Bugfix: Repair existing cluster members which restart with a large metadata gap.
 - Dependency: Update Hackney to 4.12.5.
