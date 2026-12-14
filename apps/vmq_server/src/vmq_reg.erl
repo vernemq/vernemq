@@ -665,6 +665,7 @@ publish(
         mountpoint = MP,
         routing_key = Topic,
         payload = Payload,
+        qos = PubQoS,
         retain = IsRetain,
         properties = Properties
     } = Msg
@@ -682,7 +683,8 @@ publish(
             RetainResult = vmq_retain_srv:insert(MP, Topic, #retain_msg{
                 payload = Payload,
                 properties = Properties,
-                expiry_ts = maybe_set_expiry_ts(Properties)
+                expiry_ts = maybe_set_expiry_ts(Properties),
+                qos = PubQoS
             }),
             maybe_publish_retained(RetainResult, RegView, ClientId, Topic, Msg);
         false ->
@@ -696,6 +698,7 @@ publish(
         mountpoint = MP,
         routing_key = Topic,
         payload = Payload,
+        qos = PubQoS,
         properties = Properties,
         retain = IsRetain
     } = Msg
@@ -711,7 +714,8 @@ publish(
             RetainResult = vmq_retain_srv:insert(MP, Topic, #retain_msg{
                 payload = Payload,
                 properties = Properties,
-                expiry_ts = maybe_set_expiry_ts(Properties)
+                expiry_ts = maybe_set_expiry_ts(Properties),
+                qos = PubQoS
             }),
             maybe_publish_retained(RetainResult, RegView, ClientId, Topic, Msg);
         true ->
@@ -929,11 +933,29 @@ deliver_retained({MP, _} = SubscriberId, Topic, QoS, SubOpts, WaitSync) ->
                     #retain_msg{
                         payload = Payload,
                         properties = Properties,
-                        expiry_ts = ExpiryTs
+                        expiry_ts = ExpiryTs,
+                        qos = PubQoS
                     } = RetainMessage
                 },
                 _
             ) ->
+                Msg = #vmq_msg{
+                    routing_key = T,
+                    payload = retain_pre(Payload),
+                    retain = true,
+                    qos = PubQoS,
+                    dup = false,
+                    mountpoint = MP,
+                    msg_ref = vmq_mqtt_fsm_util:msg_ref(),
+                    expiry_ts = ExpiryTs,
+                    properties = Properties
+                },
+                Msg1 = maybe_add_sub_id({QoS, SubOpts}, Msg),
+                maybe_delete_expired(ExpiryTs, MP, T, RetainMessage),
+                vmq_queue:front(QPid, {deliver, QoS, Msg1});
+            ({{_M, T}, {retain_msg, Payload, Properties, ExpiryTs} = RetainMessage}, _) ->
+                %% Records persisted before publication QoS was stored cannot be
+                %% capped reliably. Preserve their previous delivery behaviour.
                 Msg = #vmq_msg{
                     routing_key = T,
                     payload = retain_pre(Payload),
