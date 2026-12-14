@@ -1028,6 +1028,7 @@ message_expiry_interval(_) ->
     enable_on_publish(),
     enable_on_subscribe(),
     enable_on_message_drop(),
+    ExpiredBefore = vmq_metrics:counter_val(queue_message_expired),
 
     %% set up subscriber
     SubConnect = packetv5:gen_connect("message-expiry-sub", [{keepalive, 60},
@@ -1086,7 +1087,8 @@ message_expiry_interval(_) ->
     {error, timeout} = gen_tcp:recv(SubSocket1, 0, 500),
 
     %% check that a message was really expired:
-    1 = vmq_metrics:counter_val(queue_message_expired),
+    ExpiredAfter = vmq_metrics:counter_val(queue_message_expired),
+    true = ExpiredAfter =:= ExpiredBefore + 1,
 
     ok = gen_tcp:close(SubSocket1),
 
