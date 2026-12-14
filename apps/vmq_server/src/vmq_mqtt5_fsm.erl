@@ -527,6 +527,8 @@ connected(
                 dispatch_publish(QoS, MessageId, Msg, State)
         end,
     case Ret of
+        {error, topic_alias_invalid} ->
+            terminate(?TOPIC_ALIAS_INVALID, State);
         {error, recv_max_exceeded} ->
             terminate(?RECEIVE_MAX_EXCEEDED, State);
         {error, quota_exceeded} ->
@@ -1291,6 +1293,14 @@ check_will(
     {ok, msg(), session_ctrl(), state()}
     | {error, any()}.
 maybe_apply_topic_alias_in(
+    _User,
+    _SubscriberId,
+    #vmq_msg{properties = #{p_topic_alias := AliasId}},
+    _Fun,
+    #state{topic_alias_max = Max}
+) when AliasId =:= 0; AliasId > Max ->
+    {error, topic_alias_invalid};
+maybe_apply_topic_alias_in(
     User,
     SubscriberId,
     #vmq_msg{
@@ -1317,9 +1327,7 @@ maybe_apply_topic_alias_in(
                     E
             end;
         error ->
-            %% TODOv5 check the error code and add test case
-            %% for it
-            {error, ?M5_TOPIC_ALIAS_INVALID}
+            {error, topic_alias_invalid}
     end;
 maybe_apply_topic_alias_in(
     User,
@@ -1717,7 +1725,7 @@ on_publish_hook(Other, _) ->
     list()
     | {state(), list()}
     | {state(), list(), session_ctrl()}
-    | {error, recv_max_exceeded | quota_exceeded}.
+    | {error, recv_max_exceeded | quota_exceeded | topic_alias_invalid}.
 dispatch_publish(Qos, MessageId, Msg, State) ->
     dispatch_publish_(Qos, MessageId, Msg, State).
 
@@ -1737,7 +1745,7 @@ dispatch_publish_(2, MessageId, Msg, State) ->
 -spec dispatch_publish_qos0(msg_id(), msg(), state()) ->
     list()
     | {state(), list(), session_ctrl()}
-    | {error, quota_exceeded}.
+    | {error, quota_exceeded | topic_alias_invalid}.
 dispatch_publish_qos0(_MessageId, Msg, State) ->
     #state{
         username = User,
@@ -1748,6 +1756,8 @@ dispatch_publish_qos0(_MessageId, Msg, State) ->
     case publish(CAPSettings, RegView, User, SubscriberId, Msg, State) of
         {ok, _, SessCtrl, NewState} ->
             {NewState, [], SessCtrl};
+        {error, topic_alias_invalid} ->
+            {error, topic_alias_invalid};
         {error, {quota_exceeded, _}} ->
             {error, quota_exceeded};
         {error, {_, _}} ->
@@ -1764,7 +1774,7 @@ dispatch_publish_qos0(_MessageId, Msg, State) ->
     list()
     | {state(), list()}
     | {state(), list(), session_ctrl()}
-    | {error, recv_max_exceeded}.
+    | {error, recv_max_exceeded | topic_alias_invalid}.
 dispatch_publish_qos1(_, _, error, _) ->
     {error, recv_max_exceeded};
 dispatch_publish_qos1(MessageId, Msg, _Cnt, State) ->
@@ -1788,6 +1798,8 @@ dispatch_publish_qos1(MessageId, Msg, _Cnt, State) ->
                     })
                 ],
                 SessCtrl};
+        {error, topic_alias_invalid} ->
+            {error, topic_alias_invalid};
         {error, {RCN, Props}} when is_map(Props) ->
             _ = vmq_metrics:incr({?MQTT5_PUBACK_SENT, RCN}),
             {State, [
@@ -1816,7 +1828,7 @@ dispatch_publish_qos1(MessageId, Msg, _Cnt, State) ->
     list()
     | {state(), list()}
     | {state(), list(), session_ctrl()}
-    | {error, recv_max_exceeded}.
+    | {error, recv_max_exceeded | topic_alias_invalid}.
 dispatch_publish_qos2(_, _, error, _) ->
     {error, recv_max_exceeded};
 dispatch_publish_qos2(MessageId, Msg, Cnt, State) ->
@@ -1843,6 +1855,8 @@ dispatch_publish_qos2(MessageId, Msg, Cnt, State) ->
                         [serialise_frame(Frame)],
                         SessCtrl
                     };
+                {error, topic_alias_invalid} ->
+                    {error, topic_alias_invalid};
                 {error, {RCN, Props0}} when is_map(Props0) ->
                     _ = vmq_metrics:incr({?MQTT5_PUBREC_SENT, RCN}),
                     {State, [
