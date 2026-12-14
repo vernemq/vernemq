@@ -575,8 +575,19 @@ add_session_(
                 AllowRegister
             );
         {ok, Opts} ->
+            %% The queue overrides Session Present when takeover ended a clean
+            %% session. Replace the deleted subscriber record with metadata for
+            %% the newly attached session before its registration completes.
+            case maps:is_key(session_present, Opts) of
+                true ->
+                    reset_subscriber(
+                        SubscriberId, maps:get(cleanup_on_disconnect, QueueOpts, true)
+                    );
+                false ->
+                    ok
+            end,
             {ok, Opts#{
-                session_present => SessionPresent2,
+                session_present => maps:get(session_present, Opts, SessionPresent2),
                 queue_pid => QPid
             }}
     end.
@@ -1535,14 +1546,11 @@ maybe_remap_subscriber(
 ) ->
     %% no need to remap, we can delete this subscriber
     %% we overwrite any other value
-    OldSubs = subscriptions_for_subscriber_id(SubscriberId),
     %% A clean start only drops the old session. Whether the new one outlives
     %% the connection is up to the queue: an MQTT 5 session with a Session
     %% Expiry Interval does, so it's stored like clean_session=false and its
     %% queue and subscriptions are restored after a node restart.
-    Subs = vmq_subscriber:new(maps:get(cleanup_on_disconnect, QueueOpts, true)),
-    vmq_subscriber_db:store(SubscriberId, Subs),
-    sync_reg_view_update(SubscriberId, OldSubs, Subs),
+    Subs = reset_subscriber(SubscriberId, maps:get(cleanup_on_disconnect, QueueOpts, true)),
     {false, Subs, [], #{}};
 maybe_remap_subscriber(
     SubscriberId, _StartClean = false, _QueueOpts, QueuePresent, Deadline, AllowRegister
@@ -1577,6 +1585,13 @@ maybe_remap_subscriber(
                     {true, Subs, [], #{}}
             end
     end.
+
+reset_subscriber(SubscriberId, Clean) ->
+    OldSubs = subscriptions_for_subscriber_id(SubscriberId),
+    Subs = vmq_subscriber:new(Clean),
+    vmq_subscriber_db:store(SubscriberId, Subs),
+    sync_reg_view_update(SubscriberId, OldSubs, Subs),
+    Subs.
 
 preflight_old_queues(_SubscriberId, _ChangedNodes, true, _Deadline, _AllowRegister) ->
     %% An existing local queue means no remote migration is expected.

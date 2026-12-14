@@ -1,3 +1,4 @@
+- Spec compliance: End an MQTT 5 session with Session Expiry Interval 0 when its connection is taken over, so the replacement receives Session Present 0 and does not inherit subscriptions.
 - Bugfix: Publish client Will messages during graceful shutdown, with cleanup bounded by the configurable `listener.shutdown_timeout`.
 - Enhancement: Add optional per-mountpoint quota settings to the retain cache and improve expiry cleanup.
 - Enhancement: Make empty nodes automatically run a resumable SWC snapshot bootstrap when joining a cluster. Bootstrap readiness is exposed through `/health/ready` and the `swc_initialized` metric.
