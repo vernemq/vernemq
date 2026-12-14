@@ -1,3 +1,4 @@
+- Spec compliance: Fix MQTT 5 outbound PUBLISH handling to discard packets exceeding the client's Maximum Packet Size instead of stripping User Properties.
 - Bugfix: Publish client Will messages during graceful shutdown, with cleanup bounded by the configurable `listener.shutdown_timeout`.
 - Enhancement: Add optional per-mountpoint quota settings to the retain cache and improve expiry cleanup.
 - Enhancement: Make empty nodes automatically run a resumable SWC snapshot bootstrap when joining a cluster. Bootstrap readiness is exposed through `/health/ready` and the `swc_initialized` metric.
