@@ -1976,10 +1976,41 @@ handle_waiting_msgs(#state{waiting_msgs = Msgs, queue_pid = QPid} = State) ->
             {NewState#state{waiting_msgs = Waiting}, HandledMsgs}
     end.
 
-handle_messages([#deliver{qos = 0} = D | Rest], Frames, PubCnt, State, Waiting) ->
+handle_messages([#deliver{} = D | Rest], Frames, PubCnt, State, Waiting) ->
+    case maybe_expire_msg(D, State) of
+        expired ->
+            handle_messages(Rest, Frames, PubCnt, State, Waiting);
+        NewD ->
+            handle_message(NewD, Rest, Frames, PubCnt, State, Waiting)
+    end;
+handle_messages(
+    [{deliver_pubrel, {MsgId, #mqtt5_pubrel{} = Frame}} | Rest], Frames, PubCnt, State0, Waiting
+) ->
+    %% this is called when a pubrel is retried after a client reconnects
+    #state{waiting_acks = WAcks} = State0,
+    _ = vmq_metrics:incr({?MQTT5_PUBREL_SENT, ?SUCCESS}),
+    State1 = State0#state{waiting_acks = maps:put(MsgId, Frame, WAcks)},
+    handle_messages(
+        Rest,
+        [serialise_frame(Frame) | Frames],
+        PubCnt,
+        State1,
+        Waiting
+    );
+handle_messages([{{qos2, MsgId}, Frame} | Rest], Frames, PubCnt, State0, Waiting) ->
+    #state{waiting_acks = WAcks} = State0,
+    State1 = State0#state{waiting_acks = maps:put({qos2, MsgId}, Frame, WAcks)},
+    handle_messages(Rest, Frames, PubCnt, State1, Waiting);
+handle_messages([], [], _, State, Waiting) ->
+    {State, [], Waiting};
+handle_messages([], Frames, PubCnt, State, Waiting) ->
+    _ = vmq_metrics:incr(?MQTT5_PUBLISH_SENT, PubCnt),
+    {State, Frames, Waiting}.
+
+handle_message(#deliver{qos = 0} = D, Rest, Frames, PubCnt, State, Waiting) ->
     {Frame, NewState} = prepare_frame(D, State),
     handle_messages(Rest, [Frame | Frames], PubCnt + 1, NewState, Waiting);
-handle_messages([#deliver{qos = QoS, msg = Msg} = Obj | Rest], Frames, PubCnt, State, Waiting) ->
+handle_message(#deliver{qos = QoS, msg = Msg} = Obj, Rest, Frames, PubCnt, State, Waiting) ->
     NewQoS = maybe_upgrade_qos(QoS, Msg#vmq_msg.qos, State),
     case NewQoS of
         0 ->
@@ -2008,30 +2039,34 @@ handle_messages([#deliver{qos = QoS, msg = Msg} = Obj | Rest], Frames, PubCnt, S
                         end,
                     handle_messages(Rest, [Frame | Frames], PubCnt + 1, NewState, Waiting)
             end
-    end;
-handle_messages(
-    [{deliver_pubrel, {MsgId, #mqtt5_pubrel{} = Frame}} | Rest], Frames, PubCnt, State0, Waiting
+    end.
+
+maybe_expire_msg(#deliver{msg = #vmq_msg{expiry_ts = undefined}} = D, _State) ->
+    D;
+maybe_expire_msg(
+    #deliver{msg = #vmq_msg{expiry_ts = {ExpiryTS, _}} = Msg} = D,
+    #state{subscriber_id = SubscriberId}
 ) ->
-    %% this is called when a pubrel is retried after a client reconnects
-    #state{waiting_acks = WAcks} = State0,
-    _ = vmq_metrics:incr({?MQTT5_PUBREL_SENT, ?SUCCESS}),
-    State1 = State0#state{waiting_acks = maps:put(MsgId, Frame, WAcks)},
-    handle_messages(
-        Rest,
-        [serialise_frame(Frame) | Frames],
-        PubCnt,
-        State1,
-        Waiting
-    );
-handle_messages([{{qos2, MsgId}, Frame} | Rest], Frames, PubCnt, State0, Waiting) ->
-    #state{waiting_acks = WAcks} = State0,
-    State1 = State0#state{waiting_acks = maps:put({qos2, MsgId}, Frame, WAcks)},
-    handle_messages(Rest, Frames, PubCnt, State1, Waiting);
-handle_messages([], [], _, State, Waiting) ->
-    {State, [], Waiting};
-handle_messages([], Frames, PubCnt, State, Waiting) ->
-    _ = vmq_metrics:incr(?MQTT5_PUBLISH_SENT, PubCnt),
-    {State, Frames, Waiting}.
+    case vmq_time:is_past(ExpiryTS) of
+        true ->
+            vmq_plugin:all(on_message_drop, [
+                SubscriberId,
+                fun() ->
+                    #vmq_msg{
+                        routing_key = Topic,
+                        qos = QoS,
+                        payload = Payload,
+                        properties = Props
+                    } = Msg,
+                    {Topic, QoS, Payload, Props}
+                end,
+                expired
+            ]),
+            vmq_metrics:incr_queue_msg_expired(1),
+            expired;
+        Remaining ->
+            D#deliver{msg = Msg#vmq_msg{expiry_ts = {ExpiryTS, Remaining}}}
+    end.
 
 prepare_frame(#deliver{qos = QoS, msg_id = MsgId, msg = Msg}, State0) ->
     #state{username = User, subscriber_id = SubscriberId, waiting_acks = WAcks} = State0,
