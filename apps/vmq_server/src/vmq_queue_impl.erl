@@ -26,8 +26,12 @@
 -callback notify_recv(Queue :: pid()) -> ok.
 -callback set_last_waiting_acks(Queue :: pid(), WAcks :: map(), NextMsgId :: msg_id()) ->
     ok.
+-callback copy_inbound_qos2_waiting_acks(Queue :: pid(), Timeout :: timeout()) ->
+    {ok, map()} | {error, term()}.
 -callback extract_inbound_qos2_waiting_acks(Queue :: pid()) -> {ok, map()} | term().
 -callback add_inbound_qos2_waiting_acks(Queue :: pid(), WAcks :: map()) -> ok | term().
+-callback add_inbound_qos2_waiting_acks(Queue :: pid(), WAcks :: map(), Timeout :: timeout()) ->
+    ok | {error, term()}.
 
 % vmq_reg, vmq_cluster_com, vmq_shared_subscriptions
 -callback enqueue(Queue :: pid(), Msg :: msg()) -> ok.

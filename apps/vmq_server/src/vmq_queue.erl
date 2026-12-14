@@ -57,8 +57,10 @@
     get_opts/1,
     default_opts/0,
     set_last_waiting_acks/3,
+    copy_inbound_qos2_waiting_acks/2,
     extract_inbound_qos2_waiting_acks/1,
     add_inbound_qos2_waiting_acks/2,
+    add_inbound_qos2_waiting_acks/3,
     enqueue_many/2,
     enqueue_many/3,
     migrate/2,
@@ -192,11 +194,27 @@ set_delayed_will(Queue, Fun, Delay) when is_pid(Queue) ->
 set_last_waiting_acks(Queue, WAcks, NextMsgId) ->
     gen_fsm:sync_send_event(Queue, {set_last_waiting_acks, WAcks, NextMsgId}, infinity).
 
+copy_inbound_qos2_waiting_acks(Queue, Timeout) ->
+    case catch gen_fsm:sync_send_event(Queue, copy_inbound_qos2_waiting_acks, Timeout) of
+        {'EXIT', {normal, _}} -> {error, noproc};
+        {'EXIT', {noproc, _}} -> {error, noproc};
+        {'EXIT', Reason} -> {error, Reason};
+        Ret -> Ret
+    end.
+
 extract_inbound_qos2_waiting_acks(Queue) ->
     gen_fsm:sync_send_event(Queue, extract_inbound_qos2_waiting_acks, infinity).
 
 add_inbound_qos2_waiting_acks(Queue, WAcks) when is_map(WAcks) ->
     save_sync_send_event(Queue, {add_inbound_qos2_waiting_acks, WAcks}).
+
+add_inbound_qos2_waiting_acks(Queue, WAcks, Timeout) when is_map(WAcks) ->
+    case catch gen_fsm:sync_send_event(Queue, {add_inbound_qos2_waiting_acks, WAcks}, Timeout) of
+        {'EXIT', {normal, _}} -> {error, noproc};
+        {'EXIT', {noproc, _}} -> {error, noproc};
+        {'EXIT', Reason} -> {error, Reason};
+        Ret -> Ret
+    end.
 
 migrate(Queue, Queue) ->
     %% this scenario can happen, due to the eventual migration kickoff
@@ -326,6 +344,8 @@ online({migrate, OtherQueue}, From, State) when
     }};
 online({set_last_waiting_acks, WAcks, NextMsgId}, _From, State) ->
     {reply, ok, online, handle_waiting_acks_and_msgs(WAcks, NextMsgId, State)};
+online(copy_inbound_qos2_waiting_acks, _From, State) ->
+    {reply, {ok, copy_inbound_qos2_waiting_acks_(State)}, online, State};
 online(extract_inbound_qos2_waiting_acks, _From, State) ->
     {Extracted, NewState} = extract_inbound_qos2_waiting_acks_(State),
     {reply, {ok, Extracted}, online, NewState};
@@ -375,6 +395,8 @@ wait_for_offline(Event, State) ->
 
 wait_for_offline({set_last_waiting_acks, WAcks, NextMsgId}, _From, State) ->
     {reply, ok, wait_for_offline, handle_waiting_acks_and_msgs(WAcks, NextMsgId, State)};
+wait_for_offline(copy_inbound_qos2_waiting_acks, _From, State) ->
+    {reply, {ok, copy_inbound_qos2_waiting_acks_(State)}, wait_for_offline, State};
 wait_for_offline(extract_inbound_qos2_waiting_acks, _From, State) ->
     {Extracted, NewState} = extract_inbound_qos2_waiting_acks_(State),
     {reply, {ok, Extracted}, wait_for_offline, NewState};
@@ -533,6 +555,8 @@ drain({enqueue_many, Msgs, Opts}, _From, #state{drain_over_timer = TRef} = State
     gen_fsm:cancel_timer(TRef),
     gen_fsm:send_event(self(), drain_start),
     enqueue_many_(Msgs, drain, Opts, State);
+drain(copy_inbound_qos2_waiting_acks, _From, State) ->
+    {reply, {ok, copy_inbound_qos2_waiting_acks_(State)}, drain, State};
 drain(extract_inbound_qos2_waiting_acks, _From, State) ->
     {Extracted, NewState} = extract_inbound_qos2_waiting_acks_(State),
     {reply, {ok, Extracted}, drain, NewState};
@@ -601,12 +625,15 @@ offline(Event, State) ->
 offline({add_session, SessionPid, Opts}, _From, State) ->
     {State1, ReturnOpts} = add_session_with_opts(SessionPid, Opts, State, true),
     {reply, {ok, ReturnOpts}, state_change(add_session, offline, online), State1};
+offline(copy_inbound_qos2_waiting_acks, _From, State) ->
+    {reply, {ok, copy_inbound_qos2_waiting_acks_(State)}, offline, State};
 offline(extract_inbound_qos2_waiting_acks, _From, State) ->
     {Extracted, NewState} = extract_inbound_qos2_waiting_acks_(State),
     {reply, {ok, Extracted}, offline, NewState};
 offline({add_inbound_qos2_waiting_acks, WAcks}, _From, State) ->
     {reply, ok, offline, add_inbound_qos2_waiting_acks_(WAcks, State)};
 offline({migrate, OtherQueue}, From, State) ->
+    ok = copy_inbound_qos2_waiting_acks_to_queue(OtherQueue, State),
     gen_fsm:send_event(self(), drain_start),
     {next_state, state_change(migrate, offline, drain), State#state{
         waiting_call = {migrate, OtherQueue, From}
@@ -990,10 +1017,11 @@ handle_session_down(
             _ = vmq_plugin:all(on_client_gone, [SId]),
             gen_fsm:reply(From, ok),
             {stop, normal, NewState};
-        {0, wait_for_offline, {migrate, _, _}} ->
+        {0, wait_for_offline, {migrate, RemoteQueue, _}} ->
             %% last session gone
             %% ... but we've a migrate request waiting
             %%     go into drain state
+            ok = copy_inbound_qos2_waiting_acks_to_queue(RemoteQueue, NewState),
             gen_fsm:send_event(self(), drain_start),
             _ = vmq_plugin:all(on_client_offline, [SId]),
             {next_state, state_change({'DOWN', migrate}, wait_for_offline, drain), NewState};
@@ -1082,6 +1110,18 @@ extract_inbound_qos2_waiting_acks_(#state{offline = Offline} = State) ->
     {Extracted, NewOffline} = extract_inbound_qos2_waiting_acks_from_queue(Offline),
     {Extracted, State#state{offline = NewOffline}}.
 
+copy_inbound_qos2_waiting_acks_(#state{offline = #queue{queue = Q, backup = BQ}}) ->
+    maps:merge(
+        copy_inbound_qos2_waiting_acks_from_queue(Q),
+        copy_inbound_qos2_waiting_acks_from_queue(BQ)
+    ).
+
+copy_inbound_qos2_waiting_acks_to_queue(Queue, State) ->
+    case copy_inbound_qos2_waiting_acks_(State) of
+        WAcks when map_size(WAcks) =:= 0 -> ok;
+        WAcks -> add_inbound_qos2_waiting_acks(Queue, WAcks)
+    end.
+
 add_inbound_qos2_waiting_acks_(WAcks, State) ->
     maps:fold(
         fun(Key, Frame, AccState) ->
@@ -1094,7 +1134,7 @@ add_inbound_qos2_waiting_acks_(WAcks, State) ->
 add_inbound_qos2_waiting_ack_(
     Marker, #state{id = SId, offline = Offline, insert_fun = QFun} = State
 ) ->
-    State#state{offline = queue_insert(true, QFun, Marker, Offline, SId)}.
+    State#state{offline = queue_insert(true, QFun, Marker, Offline, SId, false)}.
 
 disconnect_sessions(Reason, #state{sessions = Sessions}) ->
     maps:fold(
@@ -1260,6 +1300,20 @@ extract_inbound_qos2_waiting_acks_from_queue_(Q) ->
         ),
     {Extracted, Kept, Removed}.
 
+copy_inbound_qos2_waiting_acks_from_queue(Q) ->
+    lists:foldl(
+        fun
+            ({{qos2, MsgId}, Frame}, Acc) when
+                is_record(Frame, mqtt_pubrec); is_record(Frame, mqtt5_pubrec)
+            ->
+                maps:put({qos2, MsgId}, Frame, Acc);
+            (_, Acc) ->
+                Acc
+        end,
+        #{},
+        queue:to_list(Q)
+    ).
+
 insert_many(MsgsOrRefs, State) ->
     lists:foldl(
         fun(MsgOrRef, AccState) ->
@@ -1368,6 +1422,17 @@ session_insert(SId, QFun, #session{status = notify, queue = Q} = Session, MsgOrR
         MsgOrRef
     }.
 
+%% Inbound QoS 2 exchanges are protocol session state, not queued application
+%% messages. They must survive even when the configured offline queue is full.
+queue_insert(
+    _Offline,
+    _QFun,
+    {{qos2, _}, _} = Marker,
+    #queue{size = Size, queue = Queue} = Q,
+    _SId,
+    _UpgradeQoS
+) ->
+    Q#queue{queue = queue:in(Marker, Queue), size = Size + 1};
 %% unlimited messages accepted
 queue_insert(
     Offline, enqueue, MsgOrRef, #queue{max = -1, size = Size, queue = Queue} = Q, SId, UpgradeQoS

@@ -370,6 +370,7 @@ register_subscriber_(
                     StartClean,
                     QueueOpts,
                     QueuePresent,
+                    QPid,
                     Deadline,
                     AllowRegister
                 )
@@ -1594,10 +1595,18 @@ sync_reg_view_delta(SubscriberId, ToRemove, ToAdd) ->
 %% present for the subscriber id. For a remote persistent session, check that
 %% all old owners answer before publishing the new owner. A refused CONNECT
 %% must not trigger a queue migration when the old node recovers.
--spec maybe_remap_subscriber(subscriber_id(), boolean(), map(), boolean(), integer(), boolean()) ->
+-spec maybe_remap_subscriber(
+    subscriber_id(), boolean(), map(), boolean(), pid(), integer(), boolean()
+) ->
     {boolean(), vmq_subscriber:subs(), [node()], map()} | {error, any()}.
 maybe_remap_subscriber(
-    SubscriberId, _StartClean = true, QueueOpts, _QueuePresent, _Deadline, _AllowRegister
+    SubscriberId,
+    _StartClean = true,
+    QueueOpts,
+    _QueuePresent,
+    _QPid,
+    _Deadline,
+    _AllowRegister
 ) ->
     %% no need to remap, we can delete this subscriber
     %% we overwrite any other value
@@ -1608,7 +1617,13 @@ maybe_remap_subscriber(
     Subs = reset_subscriber(SubscriberId, maps:get(cleanup_on_disconnect, QueueOpts, true)),
     {false, Subs, [], #{}};
 maybe_remap_subscriber(
-    SubscriberId, _StartClean = false, _QueueOpts, QueuePresent, Deadline, AllowRegister
+    SubscriberId,
+    _StartClean = false,
+    _QueueOpts,
+    QueuePresent,
+    QPid,
+    Deadline,
+    AllowRegister
 ) ->
     case vmq_subscriber_db:read(SubscriberId) of
         undefined ->
@@ -1630,9 +1645,18 @@ maybe_remap_subscriber(
                         )
                     of
                         {ok, OldQueues} ->
-                            vmq_subscriber_db:store(SubscriberId, NewSubs),
-                            sync_reg_view_update(SubscriberId, Subs, NewSubs),
-                            {true, NewSubs, ChangedNodes, OldQueues};
+                            case
+                                copy_inbound_qos2_waiting_acks(
+                                    OldQueues, QPid, Deadline, AllowRegister
+                                )
+                            of
+                                ok ->
+                                    vmq_subscriber_db:store(SubscriberId, NewSubs),
+                                    sync_reg_view_update(SubscriberId, Subs, NewSubs),
+                                    {true, NewSubs, ChangedNodes, OldQueues};
+                                {error, _} = Error ->
+                                    Error
+                            end;
                         {error, _} = Error ->
                             Error
                     end;
@@ -1647,6 +1671,53 @@ reset_subscriber(SubscriberId, Clean) ->
     vmq_subscriber_db:store(SubscriberId, Subs),
     sync_reg_view_update(SubscriberId, OldSubs, Subs),
     Subs.
+
+copy_inbound_qos2_waiting_acks(OldQueues, QPid, Deadline, AllowRegister) ->
+    Result =
+        maps:fold(
+            fun
+                (_OldNode, _OldQueue, {error, _} = Error) ->
+                    Error;
+                (OldNode, OldQueue, {ok, Acc}) when is_pid(OldQueue) ->
+                    case remaining_time(Deadline) of
+                        timeout ->
+                            copy_inbound_qos2_waiting_acks_error(
+                                OldNode, timeout, AllowRegister, Acc
+                            );
+                        Timeout ->
+                            case vmq_queue:copy_inbound_qos2_waiting_acks(OldQueue, Timeout) of
+                                {ok, WAcks} ->
+                                    {ok, maps:merge(Acc, WAcks)};
+                                {error, noproc} ->
+                                    {ok, Acc};
+                                {error, Reason} ->
+                                    copy_inbound_qos2_waiting_acks_error(
+                                        OldNode, Reason, AllowRegister, Acc
+                                    )
+                            end
+                    end;
+                (_OldNode, _OldQueue, {ok, Acc}) ->
+                    {ok, Acc}
+            end,
+            {ok, #{}},
+            OldQueues
+        ),
+    add_inbound_qos2_waiting_acks(Result, QPid, Deadline).
+
+add_inbound_qos2_waiting_acks({error, _} = Error, _QPid, _Deadline) ->
+    Error;
+add_inbound_qos2_waiting_acks({ok, WAcks}, _QPid, _Deadline) when map_size(WAcks) =:= 0 ->
+    ok;
+add_inbound_qos2_waiting_acks({ok, WAcks}, QPid, Deadline) ->
+    case remaining_time(Deadline) of
+        timeout -> {error, subscriber_migration_timeout};
+        Timeout -> vmq_queue:add_inbound_qos2_waiting_acks(QPid, WAcks, Timeout)
+    end.
+
+copy_inbound_qos2_waiting_acks_error(_OldNode, _Reason, true, Acc) ->
+    {ok, Acc};
+copy_inbound_qos2_waiting_acks_error(OldNode, Reason, false, _Acc) ->
+    {error, {old_node_unreachable, OldNode, Reason}}.
 
 preflight_old_queues(_SubscriberId, _ChangedNodes, true, _Deadline, _AllowRegister) ->
     %% An existing local queue means no remote migration is expected.
