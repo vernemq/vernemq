@@ -1,3 +1,4 @@
+- Spec compliance: Fix pipelined MQTT packets sent with CONNECT being stalled until the next socket event, while ensuring CONNACK is sent before processing them.
 - Bugfix: vmq_bridge: take up the configured keepalive timeout in v5 bridge.
 - Bugfix: vmq_acl/vmq_diversity: Fix wildcard patterns.
 - Bugfix: Publish client Will messages during graceful shutdown, with cleanup bounded by the configurable `listener.shutdown_timeout`.
