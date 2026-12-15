@@ -452,10 +452,8 @@ subst_identifier(MP, User, ClientId, Rest, Acc, Identifier) ->
         false -> subst(MP, User, ClientId, Rest, [Identifier | Acc])
     end.
 
-contains_wildcard_token(Identifier) when is_binary(Identifier) ->
-    binary:match(Identifier, [<<"+">>, <<"#">>]) =/= nomatch;
-contains_wildcard_token(_) ->
-    true.
+contains_wildcard_token(Identifier) ->
+    binary:match(Identifier, [<<"+">>, <<"#">>]) =/= nomatch.
 
 key(MP, ClientId) when
     is_binary(MP) and
