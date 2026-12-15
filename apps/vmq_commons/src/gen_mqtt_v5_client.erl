@@ -919,7 +919,7 @@ send_connect(
         username = Username,
         password = Password,
         clean_start = CleanSession,
-        keep_alive = Int,
+        keep_alive = Int div 1000,
         client_id = iolist_to_binary(ClientId),
         lwt = undefined,
         properties = #{p_session_expiry_interval => 120}

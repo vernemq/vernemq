@@ -1,3 +1,4 @@
+- Bugfix: vmq_bridge: take up the configured keepalive timeout in v5 bridge.
 - Bugfix: vmq_acl/vmq_diversity: Fix wildcard patterns.
 - Bugfix: Publish client Will messages during graceful shutdown, with cleanup bounded by the configurable `listener.shutdown_timeout`.
 - Enhancement: Add optional per-mountpoint quota settings to the retain cache and improve expiry cleanup.
