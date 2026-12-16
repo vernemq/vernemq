@@ -1,4 +1,13 @@
 - Spec compliance: Fix MQTT 5 Topic Alias validation to disconnect clients with reason code 0x94 when an alias is zero, disabled, unknown, or exceeds the advertised maximum.
+- Spec compliance: Fix retained message resulting QoS.
+- Enhancement: Optionally reauthorize persistent subscriptions on reconnect with the new
+  `reauthorize_persistent_subscriptions_on_reconnect` setting (off by default). Subscription authorization hooks are
+  reapplied through the connection's listener-specific plugin chain, but plugin caches are not
+  bypassed.
+- Spec compliance: Fix pipelined MQTT packets sent with CONNECT being stalled until the next socket event, while ensuring CONNACK is sent before processing them.
+- Bugfix: Fix MQTT 5 QoS 1/2 delivery stalling after oversized messages are dropped due to a client’s Maximum Packet Size limit.
+- Bugfix: vmq_bridge: take up the configured keepalive timeout in v5 bridge.
+- Bugfix: vmq_acl/vmq_diversity: Fix wildcard patterns.
 - Bugfix: Publish client Will messages during graceful shutdown, with cleanup bounded by the configurable `listener.shutdown_timeout`.
 - Enhancement: Add optional per-mountpoint quota settings to the retain cache and improve expiry cleanup.
 - Enhancement: Make empty nodes automatically run a resumable SWC snapshot bootstrap when joining a cluster. Bootstrap readiness is exposed through `/health/ready` and the `swc_initialized` metric.

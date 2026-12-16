@@ -217,7 +217,29 @@
                      Val -> Val
                  end
          end
- end}.
+  end}.
+
+%% @doc Reapply the current subscription authorization hooks when a persistent
+%% session reconnects. Subscriptions that are no longer authorized are removed
+%% from the session before the connection completes. This re-runs the configured
+%% hooks but does not bypass authorization caches maintained by plugins.
+%%
+%% In particular, vmq_webhooks cache entries remain valid across disconnects and
+%% reconnects until their HTTP Cache-Control max-age expires. To make subscription
+%% reauthorization consult the webhook endpoint on reconnect, return Cache-Control:
+%% no-store or no-cache from auth_on_subscribe and auth_on_subscribe_m5 endpoints.
+%% Alternatively, use a short max-age that reflects the acceptable authorization
+%% revocation delay, or run `vmq-admin webhooks cache clear` on every relevant
+%% cluster node after changing ACLs. The same guidance applies to auth_on_publish
+%% and auth_on_publish_m5 when fresh publish authorization is required, although
+%% publish authorization is evaluated when a client publishes rather than as part
+%% of subscription reauthorization.
+{mapping, "reauthorize_persistent_subscriptions_on_reconnect",
+ "vmq_server.reauthorize_persistent_subscriptions_on_reconnect", [
+    {default, off},
+    {commented, off},
+    {datatype, flag}
+ ]}.
 
 %% @doc The maximum delay for a last will message. This setting
 %% applies only to MQTTv5 sessions and can be used to override the
