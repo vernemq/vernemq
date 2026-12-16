@@ -1,3 +1,4 @@
+- Enhancement: Add exponential backoff with jitter to cluster node reconnect timer. Configurable via `outgoing_clustering_reconnect_base_delay` (default: 1000ms) and `outgoing_clustering_reconnect_max_delay` (default: 10000ms).
 - Bugfix: Deliver messages to QoS 0 subscriptions after the subscriber's queue restarts.
 - Bugfix: Fix return value in v5 compat plugins (used in test suites only).
 - Spec compliance: Fix MQTT 5 Message Expiry handling for messages waiting behind a client’s Receive Maximum, dropping expired messages and correctly decrementing the remaining expiry interval.

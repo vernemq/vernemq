@@ -39,6 +39,20 @@ init_per_testcase(Case, Config) when
     persistent_term:erase({?MODULE, cluster_node_pid}),
     vmq_test_utils:seed_rand(Config),
     Config;
+init_per_testcase(reconnect_backoff_test, Config) ->
+    persistent_term:erase({?MODULE, transport}),
+    persistent_term:erase({?MODULE, cluster_node_pid}),
+    vmq_test_utils:seed_rand(Config),
+    Node = proplists:get_value(node, Config),
+    %% Use short delays so the test runs quickly.
+    ok = rpc:block_call(Node, vmq_config, set_env, [
+        outgoing_clustering_reconnect_base_delay, 100, false
+    ]),
+    ok = rpc:block_call(Node, vmq_config, set_env, [
+        outgoing_clustering_reconnect_max_delay, 800, false
+    ]),
+    ClusterNodePid = setup_mock_vmq_cluster_node(Config),
+    [{cluster_node_pid, ClusterNodePid} | Config];
 init_per_testcase(_Case, Config) ->
     persistent_term:erase({?MODULE, transport}),
     persistent_term:erase({?MODULE, cluster_node_pid}),
@@ -69,7 +83,8 @@ all() ->
      invalid_connect_term_test,
      invalid_msg_term_test,
      invalid_enq_term_test,
-     invalid_inner_cluster_frame_test
+     invalid_inner_cluster_frame_test,
+     reconnect_backoff_test
     ].
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
@@ -216,6 +231,47 @@ invalid_inner_cluster_frame_test(_) ->
     Bytes = <<"vmq-send", 2:32, "ms">>,
     {error, invalid_cluster_frame} = vmq_cluster_com:test_process_bytes(Bytes, <<>>, 64).
 
+
+reconnect_backoff_test(Config) ->
+    %% Configured with base_delay=100, max_delay=800 in init_per_testcase.
+    %% Verify that successive reconnects take progressively longer.
+    _ClusterNodePid = cluster_node_pid(Config),
+    {ok, ListenSocket} = gen_tcp:listen(12345, [binary, {reuseaddr, true}, {active, false}]),
+
+    %% Accept initial connection.
+    {ok, Socket0} = gen_tcp:accept(ListenSocket, 5000),
+    recv_connect(Socket0, Config),
+    gen_tcp:close(Socket0),
+
+    %% Measure time for 3 successive reconnects.
+    Delays = measure_reconnect_delays(ListenSocket, Config, 3, []),
+    ct:pal("Measured reconnect delays: ~p ms", [Delays]),
+
+    %% Verify backoff: each delay should be greater than the previous.
+    true = is_increasing(Delays),
+
+    %% Verify the first delay is roughly in the base range (100ms +/- 20% jitter = 80-120ms).
+    %% Allow generous bounds since timer precision and scheduling add noise.
+    [First | _] = Delays,
+    true = First >= 50,
+    true = First =< 300,
+
+    gen_tcp:close(ListenSocket),
+    ok.
+
+measure_reconnect_delays(_ListenSocket, _Config, 0, Acc) ->
+    lists:reverse(Acc);
+measure_reconnect_delays(ListenSocket, Config, N, Acc) ->
+    T0 = erlang:monotonic_time(millisecond),
+    {ok, Socket} = gen_tcp:accept(ListenSocket, 10000),
+    T1 = erlang:monotonic_time(millisecond),
+    recv_connect(Socket, Config),
+    gen_tcp:close(Socket),
+    measure_reconnect_delays(ListenSocket, Config, N - 1, [T1 - T0 | Acc]).
+
+is_increasing([_]) -> true;
+is_increasing([A, B | Rest]) when B > A -> is_increasing([B | Rest]);
+is_increasing(_) -> false.
 
 send_until_tcp_buffer_full(ClusterNodePid) ->
    send_until_tcp_buffer_full(ClusterNodePid, 0).
