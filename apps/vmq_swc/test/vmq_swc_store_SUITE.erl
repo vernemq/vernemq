@@ -186,6 +186,7 @@ groups() ->
                 metadata_lww_stale_snapshot_test,
                 metadata_delete_semantics_test,
                 siblings_test,
+                subscription_siblings_test,
                 cluster_leave_test,
                 cluster_join_test,
                 events_test,
@@ -918,6 +919,39 @@ siblings_test(Config) ->
     %% check all the nodes see the resolution
     ok = wait_until_converged(Nodes, {foo, bar}, baz, spork),
     ok.
+
+subscription_siblings_test(Config) ->
+    [A, B | Others] = Nodes = proplists:get_value(nodes, Config),
+    [ok = rpc:call(Node, vmq_swc_peer_service, join, [A]) || Node <- [B | Others]],
+    ok = vmq_swc_test_utils:wait_until_joined(Nodes, lists:sort(Nodes)),
+    Prefix = {vmq, subscriber},
+    Key = {"", <<"partitioned-subscriber">>},
+    Old = {[<<"old">>], 1},
+    NewA = {[<<"a">>], 0},
+    NewB = {[<<"b">>], 2},
+    Initial = [{A, false, [Old]}],
+    ok = metadata_put(A, Prefix, Key, Initial),
+    ok = wait_until_metadata_value(Nodes, Prefix, Key, Initial),
+
+    %% A unsubscribes while B moves its queue with a stale copy of Old.
+    Left = [{A, false, [NewA]}],
+    Right = [{B, false, [NewB, Old]}],
+    ok = vmq_swc_test_utils:partition_cluster([A], [B | Others]),
+    try
+        ok = metadata_put(A, Prefix, Key, Left),
+        ok = metadata_put(B, Prefix, Key, Right),
+        ok = wait_until_raw_metadata_values([A], Prefix, Key, [Left]),
+        ok = wait_until_raw_metadata_values([B | Others], Prefix, Key, [Right])
+    after
+        ok = vmq_swc_test_utils:heal_cluster([A], [B | Others])
+    end,
+    ok = wait_until_raw_metadata_values(Nodes, Prefix, Key, [Left, Right]),
+    Expected = lists:sort([{A, false, [NewA]}, {B, false, [NewB]}]),
+    %% Use a library callback so the peer doesn't need the runner's copy of the suite.
+    Folded = rpc:call(A, vmq_swc_plugin, metadata_fold, [Prefix, fun queue:in/2, queue:new()]),
+    ?assertEqual([{Key, Expected}], queue:to_list(Folded)),
+    ok = wait_until_raw_metadata_values(Nodes, Prefix, Key, [Expected]),
+    ok = wait_until_metadata_value(Nodes, Prefix, Key, Expected).
 
 cluster_join_test(Config) ->
     % we form two clusters, fill them with data, let the log GC cleanup

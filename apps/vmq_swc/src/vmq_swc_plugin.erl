@@ -40,6 +40,7 @@
 ]).
 
 -define(METRIC, metadata).
+-define(SUBSCRIBER_DB, {vmq, subscriber}).
 -define(INFO_KEY, {?MODULE, swc}).
 -define(NR_OF_GROUPS, (application:get_env(vmq_swc, swc_groups, 10))).
 -define(SWC_GROUPS, (persistent_term:get(?INFO_KEY))).
@@ -126,7 +127,7 @@ cluster_events_call_handler(Module, Msg, Timeout) ->
     gen_event:call(vmq_swc_peer_service_events, Module, Msg, Timeout).
 
 metadata_put(FullPrefix, Key, Value) ->
-    TsValue = {os:timestamp(), Value},
+    TsValue = timestamped_value(FullPrefix, Value),
     vmq_swc_metrics:timed_measurement(
         {?METRIC, put},
         vmq_swc,
@@ -135,7 +136,7 @@ metadata_put(FullPrefix, Key, Value) ->
     ).
 
 metadata_get(FullPrefix, Key) ->
-    metadata_get(FullPrefix, Key, [{resolver, fun lww_resolver/1}]).
+    metadata_get(FullPrefix, Key, [{resolver, resolver_for_prefix(FullPrefix)}]).
 
 metadata_get(FullPrefix, Key, Opts) ->
     case
@@ -175,7 +176,7 @@ metadata_fold(FullPrefix, Fun, Acc) ->
                     end,
                     AccAcc,
                     FullPrefix,
-                    [{resolver, fun lww_resolver/1}]
+                    [{resolver, resolver_for_prefix(FullPrefix)}]
                 )
             end,
             Acc,
@@ -188,12 +189,12 @@ metadata_subscribe(FullPrefix) ->
 
 metadata_subscribe(FullPrefix, Opts) ->
     {_, SWCGroups} = ?SWC_GROUPS,
+    Resolver = resolver_for_prefix(FullPrefix),
     ConvertFun = fun
         ({deleted, FP, Key, OldValues}) ->
-            {deleted, FP, Key, extract_val(lww_resolver(OldValues))};
+            {deleted, FP, Key, extract_val(Resolver(OldValues))};
         ({updated, FP, Key, OldValues, Values}) ->
-            {updated, FP, Key, extract_val(lww_resolver(OldValues)),
-                extract_val(lww_resolver(Values))}
+            {updated, FP, Key, extract_val(Resolver(OldValues)), extract_val(Resolver(Values))}
     end,
     lists:foreach(
         fun(Group) ->
@@ -215,6 +216,30 @@ lww_resolver(TimestampedVals) ->
 
 extract_val({_Ts, Val}) -> Val;
 extract_val(undefined) -> undefined.
+
+timestamped_value(?SUBSCRIBER_DB, Subs) when is_list(Subs) ->
+    case subscription_resolver() of
+        lww ->
+            {os:timestamp(), Subs};
+        _ ->
+            {ok, Actor} = vmq_swc_peer_service_manager:get_actor(),
+            fun(Values) ->
+                vmq_swc_subscriptions:write(Values, Subs, Actor, os:timestamp())
+            end
+    end;
+timestamped_value(_, Value) ->
+    {os:timestamp(), Value}.
+
+subscription_resolver() ->
+    application:get_env(vmq_swc, subscription_resolver, observed_remove).
+
+resolver_for_prefix(?SUBSCRIBER_DB) ->
+    case subscription_resolver() of
+        lww -> fun vmq_swc_subscriptions:latest/1;
+        _ -> fun vmq_swc_subscriptions:resolve/1
+    end;
+resolver_for_prefix(_) ->
+    fun lww_resolver/1.
 
 summary() ->
     {_, Groups} = ?SWC_GROUPS,
