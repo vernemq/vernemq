@@ -25,11 +25,13 @@ init_per_testcase(clean_start_with_expiry_is_persistent_test = Case, Config) ->
     {_Peer, Node} = start_restore_node(Name, Port, Case, Config0),
     [{restore_node, {Node, Port}} | Config0];
 init_per_testcase(_Case, Config) ->
+    persistent_term:erase({?MODULE, revoked_client}),
     ct:pal("Clean sessions tests. Config: ~p~n", [Config]),
     vmq_test_utils:setup(),
     vmq_server_cmd:set_config(allow_anonymous, true),
     vmq_server_cmd:set_config(retry_interval, 10),
     vmq_server_cmd:set_config(max_client_id_size, 1000),
+    vmq_server_cmd:set_config(reauthorize_persistent_subscriptions_on_reconnect, true),
     vmq_server_cmd:set_config(metadata_plugin, vmq_swc), %doesn't work?
     vmq_server_cmd:listener_start(1888, [{allowed_protocol_versions, "3,4,5"}]),
     enable_on_publish(),
@@ -40,6 +42,7 @@ end_per_testcase(clean_start_with_expiry_is_persistent_test, Config) ->
     stop_restore_node(),
     Config;
 end_per_testcase(_, Config) ->
+    persistent_term:erase({?MODULE, revoked_client}),
     disable_on_publish(),
     disable_on_subscribe(),
     vmq_test_utils:teardown(),
@@ -55,11 +58,15 @@ groups() ->
     Tests =
     [clean_session_qos1_test,
      session_cleanup_test,
-     session_present_test],
+     session_present_test,
+     reauthorize_resumed_shared_subscription_test,
+     disabled_reauthorization_preserves_subscription_test,
+     reauthorize_uses_listener_authz_chain_test],
     [
      {mqttv4, [], Tests},
      {mqttv5, [shuffle],
-      [session_expiration_connect_test,
+       [session_expiration_connect_test,
+       reauthorize_resumed_shared_subscription_m5_test,
        clean_start_with_expiry_is_persistent_test,
        session_expiration_disconnect_test,
        session_expiration_reset_at_disconnect,
@@ -137,6 +144,91 @@ session_present_test(Cfg) ->
 
     {ok, Socket2} = packet:do_client_connect(Connect, ConnackSessionPresentTrue, []),
     ok = gen_tcp:close(Socket2).
+
+reauthorize_resumed_shared_subscription_test(_Cfg) ->
+    ClientId = <<"resumed-shared-sub-reauth-v4">>,
+    WireTopic = <<"$share/group/reauthorize/v4">>,
+    Topic = [<<"$share">>, <<"group">>, <<"reauthorize">>, <<"v4">>],
+    Connect = packet:gen_connect(ClientId, [{keepalive, 10}, {clean_session, false}]),
+    {ok, Socket} = packet:do_client_connect(Connect, packet:gen_connack(false, 0), []),
+    ok = gen_tcp:send(Socket, packet:gen_subscribe(1, [{WireTopic, 1}])),
+    ok = packet:expect_packet(Socket, "suback", packet:gen_suback(1, 1)),
+    ok = gen_tcp:send(Socket, packet:gen_disconnect()),
+    ok = gen_tcp:close(Socket),
+
+    persistent_term:put({?MODULE, revoked_client}, ClientId),
+    {ok, Socket1} = packet:do_client_connect(Connect, packet:gen_connack(true, 0), []),
+    false = subscription_exists({"", ClientId}, Topic),
+    ok = gen_tcp:close(Socket1).
+
+disabled_reauthorization_preserves_subscription_test(_Cfg) ->
+    ClientId = <<"resumed-sub-reauth-disabled">>,
+    WireTopic = <<"$share/group/reauthorize/disabled">>,
+    Topic = [<<"$share">>, <<"group">>, <<"reauthorize">>, <<"disabled">>],
+    Connect = packet:gen_connect(ClientId, [{keepalive, 10}, {clean_session, false}]),
+    {ok, Socket} = packet:do_client_connect(Connect, packet:gen_connack(false, 0), []),
+    ok = gen_tcp:send(Socket, packet:gen_subscribe(1, [{WireTopic, 1}])),
+    ok = packet:expect_packet(Socket, "suback", packet:gen_suback(1, 1)),
+    ok = gen_tcp:send(Socket, packet:gen_disconnect()),
+    ok = gen_tcp:close(Socket),
+
+    persistent_term:put({?MODULE, revoked_client}, ClientId),
+    vmq_server_cmd:set_config(reauthorize_persistent_subscriptions_on_reconnect, false),
+    {ok, Socket1} = packet:do_client_connect(Connect, packet:gen_connack(true, 0), []),
+    true = subscription_exists({"", ClientId}, Topic),
+    ok = gen_tcp:close(Socket1).
+
+reauthorize_uses_listener_authz_chain_test(_Cfg) ->
+    Port = 1889,
+    ClientId = <<"resumed-sub-listener-authz-chain">>,
+    WireTopic = <<"$share/group/reauthorize/listener-chain">>,
+    Topic = [<<"$share">>, <<"group">>, <<"reauthorize">>, <<"listener-chain">>],
+    ok = vmq_plugin_mgr:enable_plugin(vmq_acl),
+    ok = vmq_acl:load_from_list([<<"topic read $share/group/reauthorize/listener-chain">>]),
+    {ok, _} = vmq_server_cmd:listener_start(Port, [
+        {allowed_protocol_versions, "3,4,5"}, {authz_plugins, "[vmq_acl]"}
+    ]),
+    Connect = packet:gen_connect(ClientId, [{keepalive, 10}, {clean_session, false}]),
+    {ok, Socket} = packet:do_client_connect(
+        Connect, packet:gen_connack(false, 0), [{port, Port}]
+    ),
+    ok = gen_tcp:send(Socket, packet:gen_subscribe(1, [{WireTopic, 1}])),
+    ok = packet:expect_packet(Socket, "suback", packet:gen_suback(1, 1)),
+    ok = gen_tcp:send(Socket, packet:gen_disconnect()),
+    ok = gen_tcp:close(Socket),
+
+    ok = vmq_acl:load_from_list([]),
+    {ok, Socket1} = packet:do_client_connect(
+        Connect, packet:gen_connack(true, 0), [{port, Port}]
+    ),
+    false = subscription_exists({"", ClientId}, Topic),
+    ok = gen_tcp:close(Socket1),
+    {ok, _} = vmq_server_cmd:listener_stop(Port, "127.0.0.1", false),
+    ok = vmq_plugin_mgr:disable_plugin(vmq_acl).
+
+reauthorize_resumed_shared_subscription_m5_test(_Cfg) ->
+    ClientId = <<"resumed-shared-sub-reauth-v5">>,
+    WireTopic = <<"$share/group/reauthorize/v5">>,
+    Topic = [<<"$share">>, <<"group">>, <<"reauthorize">>, <<"v5">>],
+    Props = #{p_session_expiry_interval => 60},
+    Connect = packetv5:gen_connect(ClientId, [
+        {keepalive, 10}, {clean_start, false}, {properties, Props}
+    ]),
+    {ok, Socket} = packetv5:do_client_connect(
+        Connect, packetv5:gen_connack(0, ?M5_CONNACK_ACCEPT, #{}), []
+    ),
+    Subscribe = packetv5:gen_subscribe(1, [packetv5:gen_subtopic(WireTopic, 1)], #{}),
+    ok = gen_tcp:send(Socket, Subscribe),
+    ok = packetv5:expect_frame(Socket, packetv5:gen_suback(1, [1], #{})),
+    ok = gen_tcp:send(Socket, packetv5:gen_disconnect()),
+    ok = gen_tcp:close(Socket),
+
+    persistent_term:put({?MODULE, revoked_client}, ClientId),
+    {ok, Socket1} = packetv5:do_client_connect(
+        Connect, packetv5:gen_connack(1, ?M5_CONNACK_ACCEPT, #{}), []
+    ),
+    false = subscription_exists({"", ClientId}, Topic),
+    ok = gen_tcp:close(Socket1).
 
 session_expiration_connect_test(Cfg) ->
     %% connect with clean_start false 1 sec expiration
@@ -270,15 +362,22 @@ session_exp_only_at_disconnect_is_illegal(Cfg) ->
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %%% Hooks
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-hook_auth_on_subscribe(_,_, _) -> ok.
+hook_auth_on_subscribe(_, {_, ClientId}, _) ->
+    case persistent_term:get({?MODULE, revoked_client}, undefined) of
+        ClientId -> {error, not_allowed};
+        _ -> ok
+    end.
 hook_auth_on_publish(_, _, _, _, _, _) -> ok.
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %%% Helper
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 enable_on_subscribe() ->
-    vmq_plugin_mgr:enable_module_plugin(
-      auth_on_subscribe, ?MODULE, hook_auth_on_subscribe, 3).
+    ok = vmq_plugin_mgr:enable_module_plugin(
+      auth_on_subscribe, ?MODULE, hook_auth_on_subscribe, 3),
+    ok = vmq_plugin_mgr:enable_module_plugin(
+      auth_on_subscribe, ?MODULE, hook_auth_on_subscribe, 3,
+      [{compat, {auth_on_subscribe_m5, vmq_plugin_compat_m5, convert, 4}}]).
 enable_on_publish() ->
     vmq_plugin_mgr:enable_module_plugin(
       auth_on_publish, ?MODULE, hook_auth_on_publish, 6).
@@ -291,8 +390,12 @@ enable_m5_hooks() ->
           [{compat, {auth_on_publish_m5, vmq_plugin_compat_m5, convert, 7}}]),
     ok.
 disable_on_subscribe() ->
-    vmq_plugin_mgr:disable_module_plugin(
-      auth_on_subscribe, ?MODULE, hook_auth_on_subscribe, 3).
+    _ = vmq_plugin_mgr:disable_module_plugin(
+      auth_on_subscribe, ?MODULE, hook_auth_on_subscribe, 3),
+    _ = vmq_plugin_mgr:disable_module_plugin(
+      auth_on_subscribe, ?MODULE, hook_auth_on_subscribe, 3,
+      [{compat, {auth_on_subscribe_m5, vmq_plugin_compat_m5, convert, 4}}]),
+    ok.
 disable_on_publish() ->
     vmq_plugin_mgr:disable_module_plugin(
       auth_on_publish, ?MODULE, hook_auth_on_publish, 6).
@@ -313,6 +416,14 @@ wait_until_offline_messages(Node, N) ->
               {_, _, _, _, Msgs} = rpc:call(Node, vmq_queue_sup_sup, summary, []),
               Msgs =:= N
       end, 300, 100).
+
+subscription_exists(SubscriberId, Topic) ->
+    lists:any(
+        fun({_Node, _CleanSession, Subscriptions}) ->
+            lists:keymember(Topic, 1, Subscriptions)
+        end,
+        vmq_reg:subscriptions_for_subscriber_id(SubscriberId)
+    ).
 
 %% Start (or restart) a single broker node for the restore test. The data
 %% dirs only depend on the node name and the case, so a restart with the

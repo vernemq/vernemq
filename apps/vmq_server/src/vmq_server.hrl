@@ -9,7 +9,8 @@
     properties :: any(),
     expiry_ts ::
         undefined
-        | msg_expiry_ts()
+        | msg_expiry_ts(),
+    qos = 0 :: qos()
 }).
 -type retain_msg() :: #retain_msg{}.
 
