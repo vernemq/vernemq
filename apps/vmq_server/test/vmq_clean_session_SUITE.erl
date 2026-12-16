@@ -57,6 +57,7 @@ all() ->
 groups() ->
     Tests =
     [clean_session_qos1_test,
+     qos0_after_queue_restart_test,
      session_cleanup_test,
      session_present_test,
      reauthorize_resumed_shared_subscription_test,
@@ -76,6 +77,33 @@ groups() ->
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %%% Actual Tests
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+qos0_after_queue_restart_test(_Config) ->
+    ClientId = <<"queue-restart">>,
+    SubscriberId = {"", ClientId},
+    Topic = "queue/restart",
+    Connect = packet:gen_connect(ClientId, [{proto_ver, 4}, {clean_session, false}]),
+    {ok, Socket} = packet:do_client_connect(Connect, packet:gen_connack(0), []),
+    ok = gen_tcp:send(Socket, packet:gen_subscribe(1, Topic, 0)),
+    ok = packet:expect_packet(Socket, "suback", packet:gen_suback(1, 0)),
+    ok = gen_tcp:send(Socket, packet:gen_disconnect()),
+    {error, closed} = gen_tcp:recv(Socket, 0, 5000),
+
+    %% The subscription survives a queue restart without a new SUBSCRIBE.
+    OldQueue = vmq_queue_sup_sup:get_queue_pid(SubscriberId),
+    true = exit(OldQueue, kill),
+    ok = vmq_cluster_test_utils:wait_until(
+        fun() ->
+            Queue = vmq_queue_sup_sup:get_queue_pid(SubscriberId),
+            is_pid(Queue) andalso Queue =/= OldQueue andalso is_process_alive(Queue)
+        end, 100, 50
+    ),
+
+    {ok, Resumed} = packet:do_client_connect(Connect, packet:gen_connack(true, 0), []),
+    Publish = packet:gen_publish(Topic, 0, <<"after restart">>, []),
+    ok = gen_tcp:send(Resumed, Publish),
+    ok = packet:expect_packet(gen_tcp, Resumed, "publish", Publish, 5000),
+    ok = gen_tcp:close(Resumed).
+
 clean_session_qos1_test(Cfg) ->
     ct:pal("Starting Summary in 'clean_session_qos1_test1' ~p~n", [vmq_queue_sup_sup:summary()]),
 
