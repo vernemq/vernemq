@@ -258,15 +258,26 @@ topic(User, {MP, ClientId}, Topic) ->
     subst(list_to_binary(MP), User, ClientId, Topic, []).
 
 subst(MP, User, ClientId, [U | Rest], Acc) when U == ?USER_SUP ->
-    subst(MP, User, ClientId, Rest, [User | Acc]);
+    subst_identifier(MP, User, ClientId, Rest, Acc, User);
 subst(MP, User, ClientId, [C | Rest], Acc) when C == ?CLIENT_SUP ->
-    subst(MP, User, ClientId, Rest, [ClientId | Acc]);
+    subst_identifier(MP, User, ClientId, Rest, Acc, ClientId);
 subst(MP, User, ClientId, [M | Rest], Acc) when M == ?MOUNTPOINT_SUP ->
     subst(MP, User, ClientId, Rest, [MP | Acc]);
 subst(MP, User, ClientId, [W | Rest], Acc) ->
     subst(MP, User, ClientId, Rest, [W | Acc]);
 subst(_, _, _, [], Acc) ->
     lists:reverse(Acc).
+
+subst_identifier(MP, User, ClientId, Rest, Acc, Identifier) ->
+    case contains_wildcard_token(Identifier) of
+        true -> [];
+        false -> subst(MP, User, ClientId, Rest, [Identifier | Acc])
+    end.
+
+contains_wildcard_token(Identifier) when is_binary(Identifier) ->
+    binary:match(Identifier, [<<"+">>, <<"#">>]) =/= nomatch;
+contains_wildcard_token(_) ->
+    true.
 
 in(Type, User, Topic) when is_binary(Topic) ->
     STopic = trim(Topic),

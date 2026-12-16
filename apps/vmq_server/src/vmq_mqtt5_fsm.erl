@@ -1976,7 +1976,16 @@ handle_messages([#deliver{qos = QoS, msg = Msg} = Obj | Rest], Frames, PubCnt, S
                     % reached outgoing flow control max, queue up rest of messages
                     handle_messages(Rest, Frames, PubCnt, State, [Obj | Waiting]);
                 Cnt ->
-                    {Frame, NewState} = prepare_frame(Obj, State#state{fc_send_cnt = Cnt}),
+                    {Frame, NewState0} = prepare_frame(Obj, State#state{fc_send_cnt = Cnt}),
+                    NewState =
+                        case Frame of
+                            [] ->
+                                % A message discarded due to the client's maximum packet size
+                                % was not sent and must not occupy its receive maximum window.
+                                NewState0#state{fc_send_cnt = State#state.fc_send_cnt};
+                            _ ->
+                                NewState0
+                        end,
                     handle_messages(Rest, [Frame | Frames], PubCnt + 1, NewState, Waiting)
             end
     end;
@@ -2049,7 +2058,9 @@ prepare_frame(#deliver{qos = QoS, msg_id = MsgId, msg = Msg}, State0) ->
                 fun() -> {Topic1, NewQoS, Payload1, Props0} end,
                 Reason
             ]),
-            {[], State2};
+            % The packet was not sent, so do not retain protocol state such as a
+            % newly assigned topic alias or generated packet identifier.
+            {[], State0};
         _ when NewQoS == 0 ->
             {Frame, State2};
         _ ->

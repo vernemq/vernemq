@@ -101,6 +101,8 @@ groups() ->
          uname_no_password_denied_test,
          uname_password_denied_test,
          uname_password_success_test,
+         pipelined_connect_test,
+         pipelined_rejected_connect_test,
          change_subscriber_id_test
         ],
     [
@@ -142,6 +144,62 @@ anon_success_test(Config) ->
     Connack = packet:gen_connack(0),
     {ok, Socket} = packet:do_client_connect(Connect, Connack, conn_opts(Config)),
     ok = close(Socket, Config).
+
+pipelined_connect_test(Config) ->
+    vmq_server_cmd:set_config(allow_anonymous, true),
+    vmq_config:configure_node(),
+    with_subscription_hook(fun() -> pipelined_connect_test0(Config) end).
+
+pipelined_rejected_connect_test(Config) ->
+    with_subscription_hook(fun() -> pipelined_rejected_connect_test0(Config) end).
+
+with_subscription_hook(Fun) ->
+    true = register(vmq_connect_pipelined_test, self()),
+    ok = vmq_plugin_mgr:enable_module_plugin(
+      auth_on_subscribe, ?MODULE, hook_auth_on_subscribe, 3),
+    try
+        Fun()
+    after
+        vmq_plugin_mgr:disable_module_plugin(
+          auth_on_subscribe, ?MODULE, hook_auth_on_subscribe, 3),
+        unregister(vmq_connect_pipelined_test)
+    end.
+
+pipelined_connect_test0(Config) ->
+    ClientId = "pipelined-connect",
+    Topic = vmq_cth:utopic(Config) ++ "/pipelined-connect",
+    Connect = packet:gen_connect(ClientId, [{keepalive, 10}]),
+    Subscribe = packet:gen_subscribe(1, Topic, 0),
+    Connack = packet:gen_connack(0),
+    Suback = packet:gen_suback(1, [0]),
+    ConnOpts = conn_opts(Config),
+    Transport = proplists:get_value(transport, ConnOpts),
+    {ok, Socket} = connect(ConnOpts),
+    ok = Transport:send(Socket, iolist_to_binary([Connect, Subscribe])),
+    ok = packet:expect_packet(Transport, Socket, "connack", Connack),
+    ok = packet:expect_packet(Transport, Socket, "suback", Suback),
+    receive
+        subscription_processed -> ok
+    after 1000 ->
+        ct:fail(subscription_not_processed)
+    end,
+    ok = close(Socket, Config).
+
+pipelined_rejected_connect_test0(Config) ->
+    Connect = packet:gen_connect("pipeline-rejected", [{keepalive, 10}]),
+    Subscribe = packet:gen_subscribe(1, "pipelined/rejected", 0),
+    Connack = packet:gen_connack(5),
+    ConnOpts = conn_opts(Config),
+    Transport = proplists:get_value(transport, ConnOpts),
+    {ok, Socket} = connect(ConnOpts),
+    ok = Transport:send(Socket, iolist_to_binary([Connect, Subscribe])),
+    ok = packet:expect_packet(Transport, Socket, "connack", Connack),
+    {error, closed} = Transport:recv(Socket, 1, 1000),
+    receive
+        subscription_processed -> ct:fail(subscription_processed_after_rejected_connect)
+    after 0 ->
+        ok
+    end.
 
 uname_anon_username_test_m5(Config) ->
     %% we test that the given v5 username is taken, even for anonymous access
@@ -527,7 +585,25 @@ hook_on_register_changed_username_m5(_,_, <<"new_username">>, _) ->
 hook_on_register_uname_anon_username_m5(_,_,<<"user">>, _) ->
     ok.
 
+hook_auth_on_subscribe(_, _, _) ->
+    case whereis(vmq_connect_pipelined_test) of
+        undefined -> ok;
+        Pid -> Pid ! subscription_processed
+    end,
+    ok.
+
 %% Helpers
+connect(Opts) ->
+    Host = proplists:get_value(hostname, Opts, "localhost"),
+    Port = proplists:get_value(port, Opts, 1888),
+    Transport = proplists:get_value(transport, Opts, gen_tcp),
+    SocketOpts = [binary,
+                  {reuseaddr, true},
+                  {active, false},
+                  {packet, raw}
+                  | proplists:get_value(conn_opts, Opts, [])],
+    Transport:connect(Host, Port, SocketOpts, 60000).
+
 stop_listener(Config) ->
     Port = proplists:get_value(port, Config),
     Address = proplists:get_value(address, Config),
