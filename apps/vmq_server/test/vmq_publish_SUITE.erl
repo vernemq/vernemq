@@ -109,6 +109,7 @@ groups() ->
                    not_allowed_publish_qos2_mqtt_5,
                    message_expiry_interval,
                    publish_c2b_topic_alias,
+                   publish_c2b_invalid_topic_alias,
                    publish_b2c_topic_alias,
                    forward_properties,
                    not_allowed_properties,
@@ -1133,6 +1134,38 @@ publish_c2b_topic_alias(_Config) ->
     disable_on_publish(),
     disable_on_subscribe(),
     ok.
+
+publish_c2b_invalid_topic_alias(_Config) ->
+    Cases = [
+        {0, 1, "disabled"},
+        {3, 0, "zero"},
+        {3, 4, "over-maximum"}
+    ],
+    lists:foreach(
+        fun({Max, AliasId, Suffix}) ->
+            {ok, _} = vmq_server_cmd:set_config(topic_alias_max_client, Max),
+            Connect = packetv5:gen_connect("publish-c2b-invalid-topic-alias-" ++ Suffix, [
+                {keepalive, 60}
+            ]),
+            ConnackProps =
+                case Max of
+                    0 -> #{};
+                    _ -> #{p_topic_alias_max => Max}
+                end,
+            Connack = packetv5:gen_connack(0, ?M5_CONNACK_ACCEPT, ConnackProps),
+            {ok, Socket} = packetv5:do_client_connect(Connect, Connack, []),
+            Publish = packetv5:gen_publish("alias/topic", 1, <<"invalid alias">>, [
+                {mid, 1}, {properties, #{p_topic_alias => AliasId}}
+            ]),
+
+            ok = gen_tcp:send(Socket, Publish),
+            {ok, #mqtt5_disconnect{
+                reason_code = ?M5_TOPIC_ALIAS_INVALID, properties = #{}
+            }, <<>>} = packetv5:receive_frame(Socket),
+            {error, closed} = gen_tcp:recv(Socket, 0, 1000)
+        end,
+        Cases
+    ).
 
 publish_b2c_topic_alias(Config) ->
     enable_on_publish(),
