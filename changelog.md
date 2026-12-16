@@ -1,3 +1,4 @@
+- Spec compliance: Fix MQTT 5 Message Expiry handling for messages waiting behind a client’s Receive Maximum, dropping expired messages and correctly decrementing the remaining expiry interval.
 - Spec compliance: Fix MQTT 5 outbound PUBLISH handling to discard packets exceeding the client's Maximum Packet Size instead of stripping User Properties.
 - Spec compliance: Fix MQTT 5 delayed Will messages being published after session resumption and a subsequent normal disconnect.
 - Spec compliance: Fix MQTT 5 Topic Alias validation to disconnect clients with reason code 0x94 when an alias is zero, disabled, unknown, or exceeds the advertised maximum.

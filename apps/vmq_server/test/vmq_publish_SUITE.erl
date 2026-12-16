@@ -108,6 +108,7 @@ groups() ->
                    not_allowed_publish_qos1_mqtt_5,
                    not_allowed_publish_qos2_mqtt_5,
                    message_expiry_interval,
+                   message_expiry_while_waiting_for_receive_maximum,
                    publish_c2b_topic_alias,
                    publish_c2b_invalid_topic_alias,
                    publish_b2c_topic_alias,
@@ -1027,6 +1028,7 @@ message_expiry_interval(_) ->
     enable_on_publish(),
     enable_on_subscribe(),
     enable_on_message_drop(),
+    ExpiredBefore = vmq_metrics:counter_val(queue_message_expired),
 
     %% set up subscriber
     SubConnect = packetv5:gen_connect("message-expiry-sub", [{keepalive, 60},
@@ -1085,13 +1087,71 @@ message_expiry_interval(_) ->
     {error, timeout} = gen_tcp:recv(SubSocket1, 0, 500),
 
     %% check that a message was really expired:
-    1 = vmq_metrics:counter_val(queue_message_expired),
+    ExpiredAfter = vmq_metrics:counter_val(queue_message_expired),
+    true = ExpiredAfter =:= ExpiredBefore + 1,
 
     ok = gen_tcp:close(SubSocket1),
 
     disable_on_publish(),
     disable_on_subscribe(),
     disable_on_message_drop().
+
+message_expiry_while_waiting_for_receive_maximum(_) ->
+    enable_on_publish(),
+    enable_on_subscribe(),
+    enable_on_message_drop(),
+
+    Topic = <<"message/expiry/receive-maximum">>,
+    Connack = packetv5:gen_connack(?M5_CONNACK_ACCEPT),
+    SubConnect = packetv5:gen_connect("message-expiry-receive-max-sub",
+                                      [{keepalive, 60},
+                                       {properties, #{p_receive_max => 1}}]),
+    {ok, SubSocket} = packetv5:do_client_connect(SubConnect, Connack, []),
+    Subscribe = packetv5:gen_subscribe(1, [packetv5:gen_subtopic(Topic, 1)], #{}),
+    ok = gen_tcp:send(SubSocket, Subscribe),
+    ok = packetv5:expect_frame(SubSocket, packetv5:gen_suback(1, [1], #{})),
+
+    PubConnect = packetv5:gen_connect("message-expiry-receive-max-pub", [{keepalive, 60}]),
+    {ok, PubSocket} = packetv5:do_client_connect(PubConnect, Connack, []),
+
+    %% Leave the first message unacknowledged so that the expiring message
+    %% waits in the session FSM behind the client's Receive Maximum.
+    ok = publish_qos1(PubSocket, Topic, <<"blocking-expired">>, 1, #{}),
+    {ok, #mqtt5_publish{message_id = BlockingExpired}, <<>>} =
+        packetv5:receive_frame(SubSocket),
+    ok = publish_qos1(PubSocket, Topic, <<"expired">>, 2,
+                      #{p_message_expiry_interval => 1}),
+    timer:sleep(1100),
+    ok = gen_tcp:send(SubSocket, packetv5:gen_puback(BlockingExpired)),
+    {error, timeout} = gen_tcp:recv(SubSocket, 0, 500),
+
+    %% A message which has not expired must carry its remaining lifetime,
+    %% including the time spent waiting in the session FSM.
+    ok = publish_qos1(PubSocket, Topic, <<"blocking-decrement">>, 3, #{}),
+    {ok, #mqtt5_publish{message_id = BlockingDecrement}, <<>>} =
+        packetv5:receive_frame(SubSocket),
+    ok = publish_qos1(PubSocket, Topic, <<"decremented">>, 4,
+                      #{p_message_expiry_interval => 60}),
+    timer:sleep(1100),
+    ok = gen_tcp:send(SubSocket, packetv5:gen_puback(BlockingDecrement)),
+    {ok, #mqtt5_publish{message_id = DecrementedMid,
+                        payload = <<"decremented">>,
+                        properties = #{p_message_expiry_interval := Remaining}}, <<>>} =
+        packetv5:receive_frame(SubSocket),
+    true = Remaining < 60,
+    ok = gen_tcp:send(SubSocket, packetv5:gen_puback(DecrementedMid)),
+
+    ok = gen_tcp:close(PubSocket),
+    ok = gen_tcp:close(SubSocket),
+    disable_on_publish(),
+    disable_on_subscribe(),
+    disable_on_message_drop().
+
+publish_qos1(Socket, Topic, Payload, Mid, Properties) ->
+    Publish = packetv5:gen_publish(Topic, 1, Payload,
+                                   [{mid, Mid}, {properties, Properties}]),
+    ok = gen_tcp:send(Socket, Publish),
+    packetv5:expect_frame(Socket, packetv5:gen_puback(Mid)).
 
 publish_c2b_topic_alias(_Config) ->
     enable_on_publish(),
@@ -1507,7 +1567,8 @@ hook_on_message_drop(_, Promise, max_packet_size_exceeded) ->
     {_QoS, _Topic, Payload, _Props} = Promise(),
     true = lists:member(Payload, [<<"publish">>, <<"large enough to be discarded publish">>]),
     ok;
-hook_on_message_drop({"", <<"message-expiry-sub">>}, _, expired) -> ok.
+hook_on_message_drop({"", <<"message-expiry-sub">>}, _, expired) -> ok;
+hook_on_message_drop({"", <<"message-expiry-receive-max-sub">>}, _, expired) -> ok.
 
 hook_on_client_offline(SubscriberId) ->
     ?CLIENT_OFFLINE_EVENT_SRV ! {on_client_offline, SubscriberId}.
