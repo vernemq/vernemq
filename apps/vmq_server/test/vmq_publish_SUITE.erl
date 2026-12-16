@@ -1314,11 +1314,10 @@ max_packet_size(Config) ->
     PubConnack = packetv5:gen_connack(0, ?M5_CONNACK_ACCEPT, #{}),
     {ok, PubSocket} = packetv5:do_client_connect(PubConnect, PubConnack, []),
 
-    % checks that the user property of a publish message is stripped in
-    % case the message would be larger than specified maximum packet
-    % size [MQTT-3.4.2-3]
+    % checks that the complete application message is discarded rather
+    % than stripping its user property [MQTT-3.1.2-25, MQTT-3.3.2-17]
     ok = gen_tcp:send(PubSocket, Pub),
-    ok = packetv5:expect_frame(SubSocket, ReducedPub),
+    {error, timeout} = gen_tcp:recv(SubSocket, 0, 1000),
 
     % checks that the message is discarded in case the message would be
     % larger than specified maximum packet size [MQTT-3.1.2-25]
@@ -1505,7 +1504,8 @@ direct_plugin_exports_test(Cfg) ->
 hook_auth_on_subscribe(_, _, _) -> ok.
 hook_auth_on_publish(_, _, _, _, _, _) -> ok.
 hook_on_message_drop(_, Promise, max_packet_size_exceeded) ->
-    {_QoS, _Topic, <<"large enough to be discarded publish">> = _Payload, _Props} = Promise(),
+    {_QoS, _Topic, Payload, _Props} = Promise(),
+    true = lists:member(Payload, [<<"publish">>, <<"large enough to be discarded publish">>]),
     ok;
 hook_on_message_drop({"", <<"message-expiry-sub">>}, _, expired) -> ok.
 

@@ -379,6 +379,12 @@ maybe_strip_problem_information(F, PropIndex, RCIndex, false) ->
 
 maybe_reduce_packet_size(F0, _, undefined) ->
     vmq_parser_mqtt5:serialise(F0);
+maybe_reduce_packet_size(#mqtt5_publish{} = F0, _, MaxPacketSize) ->
+    B0 = vmq_parser_mqtt5:serialise(F0),
+    case iolist_size(B0) > MaxPacketSize of
+        true -> [];
+        false -> B0
+    end;
 maybe_reduce_packet_size(F0, PropIndex, MaxPacketSize) ->
     B0 = vmq_parser_mqtt5:serialise(F0),
     case iolist_size(B0) > MaxPacketSize of
