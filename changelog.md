@@ -1,3 +1,7 @@
+- Enhancement: Optionally reauthorize persistent subscriptions on reconnect with the new
+  `reauthorize_persistent_subscriptions_on_reconnect` setting (off by default). Subscription authorization hooks are
+  reapplied through the connection's listener-specific plugin chain, but plugin caches are not
+  bypassed.
 - Spec compliance: Fix pipelined MQTT packets sent with CONNECT being stalled until the next socket event, while ensuring CONNACK is sent before processing them.
 - Bugfix: Fix MQTT 5 QoS 1/2 delivery stalling after oversized messages are dropped due to a client’s Maximum Packet Size limit.
 - Bugfix: vmq_bridge: take up the configured keepalive timeout in v5 bridge.

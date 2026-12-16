@@ -1211,6 +1211,7 @@ register_subscriber(
                 User,
                 OutProps0
             ]),
+            reauthorize_resumed_subscriptions(SessionPresent, User, SubscriberId, State),
             OutProps1 = maybe_set_receive_maximum(OutProps0, ReceiveMax),
             check_will(
                 F,
@@ -1225,6 +1226,34 @@ register_subscriber(
             ),
             connack_terminate(?SERVER_UNAVAILABLE, State)
     end.
+
+reauthorize_resumed_subscriptions(true, User, SubscriberId, State) ->
+    case vmq_config:get_env(reauthorize_persistent_subscriptions_on_reconnect, false) of
+        true -> reauthorize_subscriptions(User, SubscriberId, State);
+        false -> ok
+    end;
+reauthorize_resumed_subscriptions(false, _User, _SubscriberId, _State) ->
+    ok.
+
+reauthorize_subscriptions(User, SubscriberId, State) ->
+    AuthorizeFun = fun(Topic, SubInfo) ->
+        case is_tuple(SubInfo) of
+            true ->
+                plugin_all_till_ok_authz(
+                    auth_on_subscribe_m5,
+                    [User, SubscriberId, [{Topic, SubInfo}], #{}],
+                    State
+                );
+            false ->
+                plugin_all_till_ok_authz(
+                    auth_on_subscribe,
+                    [User, SubscriberId, [{Topic, SubInfo}]],
+                    State
+                )
+        end
+    end,
+    _ = vmq_reg:reauthorize_subscriptions(SubscriberId, AuthorizeFun),
+    ok.
 
 check_will(#mqtt5_connect{lwt = undefined}, SessionPresent, OutProps, State) ->
     OutProps0 = maybe_add_topic_alias_max(OutProps, State),
