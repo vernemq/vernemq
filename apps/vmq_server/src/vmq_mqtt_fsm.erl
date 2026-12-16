@@ -741,6 +741,9 @@ check_user(#mqtt_connect{username = User, password = Password} = F, State) ->
                             State2 = State1#state{
                                 queue_pid = QPid, next_msg_id = MsgId, conn_opts = undefined
                             },
+                            reauthorize_resumed_subscriptions(
+                                SessionPresent, State2#state.username, SubscriberId, State2
+                            ),
                             check_will(F, SessionPresent, State2);
                         {error, Reason} ->
                             ?LOG_WARNING(
@@ -794,9 +797,11 @@ check_user(#mqtt_connect{username = User, password = Password} = F, State) ->
                 }} ->
                     monitor(process, QPid),
                     _ = vmq_plugin:all(on_register, [Peer, SubscriberId, User]),
-                    check_will(F, SessionPresent, State#state{
+                    State1 = State#state{
                         queue_pid = QPid, username = User, next_msg_id = MsgId
-                    });
+                    },
+                    reauthorize_resumed_subscriptions(SessionPresent, User, SubscriberId, State1),
+                    check_will(F, SessionPresent, State1);
                 {error, Reason} ->
                     ?LOG_WARNING(
                         "can't register client ~p due to reason ~p",
@@ -805,6 +810,36 @@ check_user(#mqtt_connect{username = User, password = Password} = F, State) ->
                     connack_terminate(?CONNACK_SERVER, State)
             end
     end.
+
+reauthorize_resumed_subscriptions(true, User, SubscriberId, State) ->
+    case vmq_config:get_env(reauthorize_persistent_subscriptions_on_reconnect, false) of
+        true -> reauthorize_subscriptions(User, SubscriberId, State);
+        false -> ok
+    end;
+reauthorize_resumed_subscriptions(false, _User, _SubscriberId, _State) ->
+    ok.
+
+reauthorize_subscriptions(User, SubscriberId, State) ->
+    AuthorizeFun = fun(Topic, SubInfo) ->
+        case is_tuple(SubInfo) of
+            true ->
+                plugin_all_till_ok(
+                    auth_on_subscribe_m5,
+                    [User, SubscriberId, [{Topic, SubInfo}], #{}],
+                    State,
+                    authz
+                );
+            false ->
+                plugin_all_till_ok(
+                    auth_on_subscribe,
+                    [User, SubscriberId, [{Topic, SubInfo}]],
+                    State,
+                    authz
+                )
+        end
+    end,
+    _ = vmq_reg:reauthorize_subscriptions(SubscriberId, AuthorizeFun),
+    ok.
 
 -spec check_will(mqtt_connect(), flag(), state()) ->
     {state(), [mqtt_connack()], session_ctrl()}

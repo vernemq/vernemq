@@ -14,6 +14,7 @@ init_per_suite(Config) ->
     vmq_server_cmd:set_config(allow_anonymous, true),
     vmq_server_cmd:set_config(max_client_id_size, 1000),
     vmq_server_cmd:set_config(retry_interval, 10),
+    vmq_server_cmd:set_config(upgrade_outgoing_qos, false),
     vmq_server_cmd:listener_start(1888, [{allowed_protocol_versions, "3,4,5"}]),
     cover:start(),
     enable_on_publish(),
@@ -68,6 +69,7 @@ groups() ->
          retain_qos0_fresh_test,
          retain_qos0_clear_test,
          retain_qos1_qos0_test,
+         retain_qos_not_upgraded_test,
          retain_wildcard_test,
          publish_empty_retained_msg_test,
          retain_compat_pre_test,
@@ -258,6 +260,48 @@ retain_qos1_qos0_test(Cfg) ->
     ok = mqtt5_v4compat:expect_packet(Socket, "suback", Suback, Cfg),
     ok = mqtt5_v4compat:expect_packet(Socket, "publish0", Publish0, Cfg),
     ok = gen_tcp:close(Socket).
+
+retain_qos_not_upgraded_test(Cfg) ->
+    Prefix = vmq_cth:ustr(Cfg) ++ "retain/qos/not-upgraded/",
+    retain_qos_not_upgraded(Prefix ++ "qos0", 0, Cfg),
+    retain_qos_not_upgraded(Prefix ++ "qos1", 1, Cfg).
+
+retain_qos_not_upgraded(Topic, PubQoS, Cfg) ->
+    ClientId = vmq_cth:ustr(Cfg) ++ "retain-qos-not-upgraded-" ++ integer_to_list(PubQoS),
+    Connect = mqtt5_v4compat:gen_connect(ClientId, [{keepalive, 60}], Cfg),
+    Connack = mqtt5_v4compat:gen_connack(success, Cfg),
+    PubOpts =
+        case PubQoS of
+            0 -> [{retain, true}];
+            1 -> [{mid, 6}, {retain, true}]
+        end,
+    Publish = mqtt5_v4compat:gen_publish(Topic, PubQoS, <<"retained message">>, PubOpts, Cfg),
+    {ok, PubSocket} = mqtt5_v4compat:do_client_connect(Connect, Connack, [], Cfg),
+    ok = gen_tcp:send(PubSocket, Publish),
+    case PubQoS of
+        0 ->
+            ok;
+        1 ->
+            Puback = mqtt5_v4compat:gen_puback(6, Cfg),
+            ok = mqtt5_v4compat:expect_packet(PubSocket, "puback", Puback, Cfg)
+    end,
+    ok = gen_tcp:close(PubSocket),
+
+    SubConnect = mqtt5_v4compat:gen_connect(ClientId ++ "-sub", [{keepalive, 60}], Cfg),
+    {ok, SubSocket} = mqtt5_v4compat:do_client_connect(SubConnect, Connack, [], Cfg),
+    Subscribe = mqtt5_v4compat:gen_subscribe(19, Topic, 2, Cfg),
+    Suback = mqtt5_v4compat:gen_suback(19, 2, Cfg),
+    ExpectedOpts =
+        case PubQoS of
+            0 -> [{retain, true}];
+            1 -> [{mid, 1}, {retain, true}]
+        end,
+    Expected =
+        mqtt5_v4compat:gen_publish(Topic, PubQoS, <<"retained message">>, ExpectedOpts, Cfg),
+    ok = gen_tcp:send(SubSocket, Subscribe),
+    ok = mqtt5_v4compat:expect_packet(SubSocket, "suback", Suback, Cfg),
+    ok = mqtt5_v4compat:expect_packet(SubSocket, "publish", Expected, Cfg),
+    ok = gen_tcp:close(SubSocket).
 
 publish_empty_retained_msg_test(Cfg) ->
     Topic = vmq_cth:ustr(Cfg) ++ "retain/clear/emptytest",

@@ -527,6 +527,8 @@ connected(
                 dispatch_publish(QoS, MessageId, Msg, State)
         end,
     case Ret of
+        {error, topic_alias_invalid} ->
+            terminate(?TOPIC_ALIAS_INVALID, State);
         {error, recv_max_exceeded} ->
             terminate(?RECEIVE_MAX_EXCEEDED, State);
         {error, quota_exceeded} ->
@@ -1211,6 +1213,7 @@ register_subscriber(
                 User,
                 OutProps0
             ]),
+            reauthorize_resumed_subscriptions(SessionPresent, User, SubscriberId, State),
             OutProps1 = maybe_set_receive_maximum(OutProps0, ReceiveMax),
             check_will(
                 F,
@@ -1225,6 +1228,34 @@ register_subscriber(
             ),
             connack_terminate(?SERVER_UNAVAILABLE, State)
     end.
+
+reauthorize_resumed_subscriptions(true, User, SubscriberId, State) ->
+    case vmq_config:get_env(reauthorize_persistent_subscriptions_on_reconnect, false) of
+        true -> reauthorize_subscriptions(User, SubscriberId, State);
+        false -> ok
+    end;
+reauthorize_resumed_subscriptions(false, _User, _SubscriberId, _State) ->
+    ok.
+
+reauthorize_subscriptions(User, SubscriberId, State) ->
+    AuthorizeFun = fun(Topic, SubInfo) ->
+        case is_tuple(SubInfo) of
+            true ->
+                plugin_all_till_ok_authz(
+                    auth_on_subscribe_m5,
+                    [User, SubscriberId, [{Topic, SubInfo}], #{}],
+                    State
+                );
+            false ->
+                plugin_all_till_ok_authz(
+                    auth_on_subscribe,
+                    [User, SubscriberId, [{Topic, SubInfo}]],
+                    State
+                )
+        end
+    end,
+    _ = vmq_reg:reauthorize_subscriptions(SubscriberId, AuthorizeFun),
+    ok.
 
 check_will(#mqtt5_connect{lwt = undefined}, SessionPresent, OutProps, State) ->
     OutProps0 = maybe_add_topic_alias_max(OutProps, State),
@@ -1291,6 +1322,14 @@ check_will(
     {ok, msg(), session_ctrl(), state()}
     | {error, any()}.
 maybe_apply_topic_alias_in(
+    _User,
+    _SubscriberId,
+    #vmq_msg{properties = #{p_topic_alias := AliasId}},
+    _Fun,
+    #state{topic_alias_max = Max}
+) when AliasId =:= 0; AliasId > Max ->
+    {error, topic_alias_invalid};
+maybe_apply_topic_alias_in(
     User,
     SubscriberId,
     #vmq_msg{
@@ -1317,9 +1356,7 @@ maybe_apply_topic_alias_in(
                     E
             end;
         error ->
-            %% TODOv5 check the error code and add test case
-            %% for it
-            {error, ?M5_TOPIC_ALIAS_INVALID}
+            {error, topic_alias_invalid}
     end;
 maybe_apply_topic_alias_in(
     User,
@@ -1717,7 +1754,7 @@ on_publish_hook(Other, _) ->
     list()
     | {state(), list()}
     | {state(), list(), session_ctrl()}
-    | {error, recv_max_exceeded | quota_exceeded}.
+    | {error, recv_max_exceeded | quota_exceeded | topic_alias_invalid}.
 dispatch_publish(Qos, MessageId, Msg, State) ->
     dispatch_publish_(Qos, MessageId, Msg, State).
 
@@ -1737,7 +1774,7 @@ dispatch_publish_(2, MessageId, Msg, State) ->
 -spec dispatch_publish_qos0(msg_id(), msg(), state()) ->
     list()
     | {state(), list(), session_ctrl()}
-    | {error, quota_exceeded}.
+    | {error, quota_exceeded | topic_alias_invalid}.
 dispatch_publish_qos0(_MessageId, Msg, State) ->
     #state{
         username = User,
@@ -1748,6 +1785,8 @@ dispatch_publish_qos0(_MessageId, Msg, State) ->
     case publish(CAPSettings, RegView, User, SubscriberId, Msg, State) of
         {ok, _, SessCtrl, NewState} ->
             {NewState, [], SessCtrl};
+        {error, topic_alias_invalid} ->
+            {error, topic_alias_invalid};
         {error, {quota_exceeded, _}} ->
             {error, quota_exceeded};
         {error, {_, _}} ->
@@ -1764,7 +1803,7 @@ dispatch_publish_qos0(_MessageId, Msg, State) ->
     list()
     | {state(), list()}
     | {state(), list(), session_ctrl()}
-    | {error, recv_max_exceeded}.
+    | {error, recv_max_exceeded | topic_alias_invalid}.
 dispatch_publish_qos1(_, _, error, _) ->
     {error, recv_max_exceeded};
 dispatch_publish_qos1(MessageId, Msg, _Cnt, State) ->
@@ -1788,6 +1827,8 @@ dispatch_publish_qos1(MessageId, Msg, _Cnt, State) ->
                     })
                 ],
                 SessCtrl};
+        {error, topic_alias_invalid} ->
+            {error, topic_alias_invalid};
         {error, {RCN, Props}} when is_map(Props) ->
             _ = vmq_metrics:incr({?MQTT5_PUBACK_SENT, RCN}),
             {State, [
@@ -1816,7 +1857,7 @@ dispatch_publish_qos1(MessageId, Msg, _Cnt, State) ->
     list()
     | {state(), list()}
     | {state(), list(), session_ctrl()}
-    | {error, recv_max_exceeded}.
+    | {error, recv_max_exceeded | topic_alias_invalid}.
 dispatch_publish_qos2(_, _, error, _) ->
     {error, recv_max_exceeded};
 dispatch_publish_qos2(MessageId, Msg, Cnt, State) ->
@@ -1843,6 +1884,8 @@ dispatch_publish_qos2(MessageId, Msg, Cnt, State) ->
                         [serialise_frame(Frame)],
                         SessCtrl
                     };
+                {error, topic_alias_invalid} ->
+                    {error, topic_alias_invalid};
                 {error, {RCN, Props0}} when is_map(Props0) ->
                     _ = vmq_metrics:incr({?MQTT5_PUBREC_SENT, RCN}),
                     {State, [
@@ -1947,7 +1990,16 @@ handle_messages([#deliver{qos = QoS, msg = Msg} = Obj | Rest], Frames, PubCnt, S
                     % reached outgoing flow control max, queue up rest of messages
                     handle_messages(Rest, Frames, PubCnt, State, [Obj | Waiting]);
                 Cnt ->
-                    {Frame, NewState} = prepare_frame(Obj, State#state{fc_send_cnt = Cnt}),
+                    {Frame, NewState0} = prepare_frame(Obj, State#state{fc_send_cnt = Cnt}),
+                    NewState =
+                        case Frame of
+                            [] ->
+                                % A message discarded due to the client's maximum packet size
+                                % was not sent and must not occupy its receive maximum window.
+                                NewState0#state{fc_send_cnt = State#state.fc_send_cnt};
+                            _ ->
+                                NewState0
+                        end,
                     handle_messages(Rest, [Frame | Frames], PubCnt + 1, NewState, Waiting)
             end
     end;
@@ -2020,7 +2072,9 @@ prepare_frame(#deliver{qos = QoS, msg_id = MsgId, msg = Msg}, State0) ->
                 fun() -> {Topic1, NewQoS, Payload1, Props0} end,
                 Reason
             ]),
-            {[], State2};
+            % The packet was not sent, so do not retain protocol state such as a
+            % newly assigned topic alias or generated packet identifier.
+            {[], State0};
         _ when NewQoS == 0 ->
             {Frame, State2};
         _ ->
