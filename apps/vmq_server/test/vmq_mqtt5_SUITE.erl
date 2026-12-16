@@ -37,6 +37,7 @@ groups() ->
      empty_client_id,
      invalid_id,
      session_take_over,
+     session_migration,
      uname_no_password_success,
      password_no_uname_success,
      uname_password_denied,
@@ -50,7 +51,8 @@ groups() ->
      enhanced_auth_new_auth_method_fails,
      reauthenticate,
      reauthenticate_server_rejects,
-     unsubscribe_hook
+     unsubscribe_hook,
+     subscribe_invalid_wildcard
     ],
     [
      {mqtt, [shuffle], ConnectTests}
@@ -122,6 +124,34 @@ session_take_over(_Config) ->
     ok = packetv5:expect_frame(Socket, Disconnect),
     ok = gen_tcp:close(Socket),
     ok = gen_tcp:close(NewSocket).
+
+session_migration(_Config) ->
+    %% Migrating an online queue disconnects its session with the internal
+    %% disconnect_migration reason. That isn't an MQTT reason code, so the
+    %% session must send Session taken over and close without crashing.
+    vmq_server_cmd:set_config(allow_anonymous, true),
+    vmq_config:configure_node(),
+    Connack = packetv5:gen_connack(),
+    {ok, Socket} = packetv5:do_client_connect(
+        packetv5:gen_connect("migrate-session-from", [{keepalive, 10}]), Connack, []
+    ),
+    {ok, OtherSocket} = packetv5:do_client_connect(
+        packetv5:gen_connect("migrate-session-to", [{keepalive, 10}]), Connack, []
+    ),
+    QPid = vmq_queue_sup_sup:get_queue_pid({"", <<"migrate-session-from">>}),
+    OtherQPid = vmq_queue_sup_sup:get_queue_pid({"", <<"migrate-session-to">>}),
+    [SessionPid] = vmq_queue:get_sessions(QPid),
+    MRef = monitor(process, SessionPid),
+    ok = vmq_queue:migrate(QPid, OtherQPid),
+    ok = packetv5:expect_frame(Socket, packetv5:gen_disconnect(?M5_SESSION_TAKEN_OVER, #{})),
+    receive
+        {'DOWN', MRef, process, SessionPid, Reason} ->
+            normal = Reason
+    after 5000 ->
+        ct:fail(session_not_stopped)
+    end,
+    {error, closed} = gen_tcp:recv(Socket, 0, 5000),
+    ok = gen_tcp:close(OtherSocket).
 
 uname_no_password_success(_Config) ->
     %% Connect = packet:gen_connect("connect-uname-test-", [{keepalive,10}, {username, "user"}]),
@@ -371,6 +401,24 @@ unsubscribe_hook(_Config) ->
         auth_on_register_m5, ?MODULE, auth_on_register_ok_hook, 6),
 
     ets:delete(?MODULE).
+
+subscribe_invalid_wildcard(_Config) ->
+    %% A SUBSCRIBE whose topic filter contains a '+' wildcard in the middle
+    %% of a word is invalid [MQTT-4.7.1-3]. The parser rejects it before the
+    %% frame reaches the state machine; for MQTT 5.0 the broker informs the
+    %% client with a DISCONNECT carrying reason code 0x8F (Topic Filter
+    %% invalid) and then closes the connection.
+    vmq_server_cmd:set_config(allow_anonymous, true),
+    vmq_config:configure_node(),
+    Connect = packetv5:gen_connect("subscribe-invalid-wildcard-test", [{keepalive, 10}]),
+    Connack = packetv5:gen_connack(),
+    {ok, Socket} = packetv5:do_client_connect(Connect, Connack, []),
+    Topic = packetv5:gen_subtopic("sport/tennis+", 0),
+    Sub = packetv5:gen_subscribe(7, [Topic], #{}),
+    ok = gen_tcp:send(Socket, Sub),
+    Disconnect = packetv5:gen_disconnect(?M5_TOPIC_FILTER_INVALID, #{}),
+    ok = packetv5:expect_frame(Socket, Disconnect),
+    {error, closed} = gen_tcp:recv(Socket, 0, 1000).
 
 %%%%% Helpers %%%%%
 auth_props(Method, Data) ->

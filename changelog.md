@@ -1,3 +1,117 @@
+- Enhancement: Optimize shared subscription subscriber selection from O(N log N) sort to O(N) list rotation.
+- Bugfix: Deliver messages to QoS 0 subscriptions after the subscriber's queue restarts.
+- Bugfix: Fix return value in v5 compat plugins (used in test suites only).
+- Spec compliance: Fix MQTT 5 Message Expiry handling for messages waiting behind a client’s Receive Maximum, dropping expired messages and correctly decrementing the remaining expiry interval.
+- Spec compliance: Fix MQTT 5 outbound PUBLISH handling to discard packets exceeding the client's Maximum Packet Size instead of stripping User Properties.
+- Spec compliance: Fix MQTT 5 delayed Will messages being published after session resumption and a subsequent normal disconnect.
+- Spec compliance: Fix MQTT 5 Topic Alias validation to disconnect clients with reason code 0x94 when an alias is zero, disabled, unknown, or exceeds the advertised maximum.
+- Spec compliance: Fix retained message resulting QoS.
+- Enhancement: Optionally reauthorize persistent subscriptions on reconnect with the new
+  `reauthorize_persistent_subscriptions_on_reconnect` setting (off by default). Subscription authorization hooks are
+  reapplied through the connection's listener-specific plugin chain, but plugin caches are not
+  bypassed.
+- Spec compliance: Fix pipelined MQTT packets sent with CONNECT being stalled until the next socket event, while ensuring CONNACK is sent before processing them.
+- Bugfix: Fix MQTT 5 QoS 1/2 delivery stalling after oversized messages are dropped due to a client’s Maximum Packet Size limit.
+- Bugfix: vmq_bridge: take up the configured keepalive timeout in v5 bridge.
+- Bugfix: vmq_acl/vmq_diversity: Fix wildcard patterns.
+- Bugfix: Publish client Will messages during graceful shutdown, with cleanup bounded by the configurable `listener.shutdown_timeout`.
+- Enhancement: Add optional per-mountpoint quota settings to the retain cache and improve expiry cleanup.
+- Enhancement: Make empty nodes automatically run a resumable SWC snapshot bootstrap when joining a cluster. Bootstrap readiness is exposed through `/health/ready` and the `swc_initialized` metric.
+- Bugfix: Repair existing cluster members which restart with a large metadata gap.
+- Dependency: Update Hackney to 4.12.5.
+- Bugfix: An MQTT 5 session created with Clean Start and a Session Expiry Interval keeps its queued messages and subscriptions across a node restart (#2564).
+- Bugfix: An MQTT 5 session that is taken over or whose queue is migrated to another node now gets a DISCONNECT with reason code Session taken over (0x8E).
+- Bugfix: An exception raised while folding over the LevelDB metadata store is now passed back to the caller instead of leaving it blocked forever (for example a subscription trie that never finishes loading and rejects every SUBSCRIBE with `not_ready`).
+- New feature: Add optional mountpoint/username/Client-ID binding with strict validation,
+  unique Client-ID ownership, and atomic file reloads for file-based authentication in
+  `vmq_passwd`.
+- New feature: TLS listeners can trust an intermediate CA from the `cafile` as trust anchor (new `partial_chain` setting for `ssl`, `wss`, `vmqs` and `https` listeners).
+- Bugfix: Load subscriber records with subscriptions on multiple nodes without crashing subscription trie initialization.
+- Spec compliance: persist the effective outgoing QoS for offline messages so that later delivery from offline queue uses the correct resulting QoS.
+- Spec compliance: reject a CONNECT whose Will QoS is 3 (MQTT-3.1.2-14 in MQTT 3.1.1, MQTT-3.1.2-12 in MQTT 5)
+  instead of accepting it.
+- Dependency: Update Hackney to 4.10.1. Webhook endpoints on a unix socket (`http+unix://`)
+  now work; pooled requests to them always failed with `nxdomain`. Socket paths with capital
+  letters also work now.
+- Bugfix: Removing a wildcard subscription that is a prefix of another wildcard subscription (e.g. `a/+` while `a/+/+` is subscribed) no longer stops messages from being routed to the longer subscription (`vmq_reg_trie` and `vmq_reg_ordered_trie`).
+- Bugfix: TLS listeners with a `crlfile` now reject revoked client certificates with a `certificate_revoked` alert instead of a generic `handshake_failure`.
+- Bugfix: Refuse the CONNECT of a client whose old node is still connected but no longer answers, instead of completing the registration once that node is declared down, which took over the client's newer session.
+- Bugfix: Bound migration from a client session's unresponsive old node with `subscriber_migration_timeout`. Registrations are refused without changing ownership in consistency mode, proceed as explicit failover when `allow_register_during_netsplit` is enabled, and no longer reassert stale ownership when superseded.
+- Bugfix: Don't drop the first CONNECT of a client with a persistent session that reconnects to another node after the node holding its session went down.
+- Spec compliance: preserve the retain-as-published flag for persisted offline messages delivered after MQTT 5 session reconnects.
+- Spec compliance: deliver MQTT 5 last will messages when clients send DISCONNECT packets with invalid reason codes.
+- Enhancement: Fix vmq_webhooks caching to honor Cache-Control: no-store/no-cache and avoid storing responses with non-positive max-age, preventing stale cache entries from accumulating.
+- Enhancement: Forward the TLS SNI (server name indication) as `tls_sni` to the extended
+  `auth_on_register` and `auth_on_register_m5` hooks for SSL and WSS listeners with
+  `forward_connection_opts` enabled. Supported in `vmq_webhooks` and `vmq_diversity`.
+- Bugfix: vmq_webhooks no longer crashes when serializing a missing client certificate
+  (`client_cert` is now sent as `null`) for SSL listeners with `forward_connection_opts`
+  enabled but without `require_certificate`.
+- Feature: Add `vmq-admin webhooks pool show` command to display in-use, idle, and maximum connection counts for registered webhook connection pools.
+- Bugfix: Fix MQTT session termination caused by late internal cluster enqueue replies.
+- Dependency: Update Hackney to 4.9.1. New pooled connections are opened by the requesting
+  process instead of the pool, so one slow connect no longer stalls every request to the same
+  webhook endpoint. A configured `vmq_webhooks.cafile` now limits trust to that CA.
+- Bugfix: `vmq_webhooks.pool_max_connections` caps concurrent webhook requests again. Since
+  the update to Hackney 4, concurrency was capped at Hackney's default of 50 per host:port
+  regardless of this setting, and requests beyond it failed with `checkout_timeout`.
+
+## VerneMQ 2.2.1
+
+- Bugfix: Fix stale local shared subscriptions after trie restart
+- Spec compliance: enforce non-zero message ids.
+- Bugfix: Aggregate labelless graphite metrics to summarize instead of drop metrics
+- Bugfix: Fix `vmq_swc` dot-key-map GC on standalone nodes by ensuring the local watermark row is initialized. 
+- Dependency: Update Hackney to 4.7.4
+- Enhancement: Add `connect_options` to vmq_webhooks, defaults to [{no_delay, true}]. Fixes
+  performance regression in Hackney (Nagle's).
+- Enchancement: Extend configuration for `syslog` to support remote SysLog logging
+
+## VerneMQ 2.2.0
+
+- Dependency: Update Hackney to 4.7.2.
+- vmq_webhooks: Improve webhook request handling by supporting cancellable auth webhook calls.
+- Adapt vmq_diversity to newer Luerl API return formats, related to Lua plugin loading and hook execution.
+- Dependency: Update Cuttlefish to 3.9.1
+- Dependency: Update Cowboy to 2.18.0
+- Dependency: Update Ranch to 2.2.1
+- Dependency: Update riak_sysmon to 2.2.1
+- Dependency: Update edown to 0.9.2
+- Dependency: Update clique to 0.3.8-verne
+- Dependency: Update mysql-otp to 1.9.0
+- Dependency: Update mongodb-erlang to 3.1.2
+- Dependency: Update credentials_obfuscation to 3.5.0
+- Dependency: Pin riak_dt to 2.1.4
+- Dependency: update rebar3 binary to 3.27.0
+- Enhancement: Bound SWC metadata sync calls and repair writes with configurable timeouts to prevent stalled peers or slow stores from blocking anti-entropy indefinitely. New hidden setting: ` vmq_swc.fast_call_timeout`
+- New feature: allow sharding of fanout scenarios to increase throughput and lower backpressure on high-frequency publishers. (includes new settings `fanout.shard_count` and `fanout.async_handoff`)
+- New per listener setting `active_n` to define the number of incoming TCP packets read
+- New feature: Listeners now can have individual authentication and authorization plugin chains (new `auth_n` and `auth_z` settings for named listeners).
+- Make VerneMQ run on Erlang/OTP 29.
+- Bugfix: Fix a session-takeover wedge where the queue could get stuck in `wait_for_offline` (never completing the takeover) when a draining session reported a state change instead of terminating. (#571, #1369)
+- Make VerneMQ run on Erlang/OTP 28.
+- Enhancement: Improved internode MQTT delivery with a connect-ack handshake, controlled by `outgoing_cluster_handshake_ack_timeout`, so cluster nodes only mark peers reachable after the receiving side has accepted the delivery connection.
+- Enhancement: Added bounded inbound buffering and frame validation for internode MQTT traffic, rejecting malformed or oversized cluster frames according to `incoming_clustering_buffer_size` instead of buffering them indefinitely.
+- Performance: Reduced internode delivery overhead by tracking pending outgoing bytes directly and batching writes with `outgoing_clustering_flush_threshold`.
+- Enhancement: Increased the default `outgoing_clustering_buffer_size` to better tolerate short peer disconnects and reconnect handshakes without dropping messages.
+- Performance (throughput) improvements for high-frequency SUBSCRIBES.
+- New global setting: `max_subscriptions_per_client`
+- Reduce memory effect of high-frequency SUBSCRIBES. (#2507)
+- Send out SUBACK only after local trie is updated. During trie initialization, update events are still buffered.
+- Bugfix: Make `vmq_diversity` more robust in case of script errors and plugin chains.
+- Add minimal Prometheus alarming template example
+- Set SWC init_sync procedure to off as a default.
+- Extend the `allow_anonymous_override` feature to WebSockets listeners.
+- vmq_diversity: Fix handling of v5 user property modifiers in `auth_on_publish_m5` and `on_deliver_m5`.
+- Enhancement: Parallel cluster readiness checks via erpc:multicall (5s total worst-case vs N*5s). New hidden setting: cluster_ready_rpc_timeout.
+- Extend `forward_connection_opts` to TCP and WS listeners and pass listener metadata to the extended `auth_on_register` and `auth_on_register_m5` hooks when enabled.
+
+## VerneMQ 2.1.3 RC1
+
+- Bugfix: closed connection count for mqtt listeners when there is an exception in the connection loop.
+- Enhancement: Disable `expire_retain_cache` as a default.
+- Enhancement: Make SWC store processes more robust in boot and re-spawn cases.
+
 ## VerneMQ 2.1.2
 
 - HTTP status page: Full-page container for improved status page view - especially helpful on wider monitors.
@@ -7,8 +121,6 @@
 - Bugfix: MQTT Session FSMs now send out SUBACKs for any error clause.
 - Enhancement: Don't log msg payload in pubauth errors.
 - Bugfix: active connections count for WS in metrics and listener info.
-- Enhancement: Optimize shared subscription subscriber selection from O(N log N) sort to O(N) list rotation.
-
 
 ## VerneMQ 2.1.1
 
@@ -60,13 +172,13 @@
 - Breaking on-disk format enhancement: separate metadata stores into DKM store and object store.
 - Bugfix: Configuration parsing for domain sockets (#2372)
 - Dependency: Update Cuttlefish to 3.4.0
-- Retain Cache/Server: Add setting (`expire_retain_cache`) for automatic removal of expired retained messages (#2373) 
+- Retain Cache/Server: Add setting (`expire_retain_cache`) for automatic removal of expired retained messages (#2373)
 - vmq_diversity (PostGreSQL): Add method parameter to validate_result_client_side (#2361)
 - vmq_diversity: change mongodb-erlang dep to fork supporting MongoDB 6 (#2358)
 - Add NULL check in ensure_utf8 (#2356)
 - Enhancement: tighten max_packet_size checks in parsers (#2352)
 - Enhancement: Do not load non-persistent subscriptions into routing tables at boot (#2351)
-- Remove vmq_pulse (deprecated remote diagnostics plugin) (#2329) 
+- Remove vmq_pulse (deprecated remote diagnostics plugin) (#2329)
 - vmq_diversity: set SSL to 'off' as a default in MySQL2 plugin (#2340)
 - vmq_diversity: extend SSL options for MongoDB (#2324)
 - Initial support for compile with OTP-27 (#2293)
@@ -80,7 +192,7 @@
 - Bugfix: Client Pub Messages should not accept subscription identifier (#2283)
 - Enhancement: Support JSON Logformat on Console (#2295)
 - Bugfix: Ensure that client_id, username and topics are well-formed UTF8 strings (#2283)
-- Bugfix: Fix an auth issue with vmq_http_pub when using vmq_diversity (#2308) 
+- Bugfix: Fix an auth issue with vmq_http_pub when using vmq_diversity (#2308)
 - Bugfix: Correct SWC summary for empty Nodeclocks that prevented cluster joins in some situations
 - Enhancement (vmq_diversity): add "depth", "verify", "use_system_cas" and "customize_hostname_check" SSL settings to Postgres settings. Set server name indication to configured host automatically.
 - Bugfix: Per MQTT v5 protocol spec authentication data without authentication method is a protocol error.
@@ -101,7 +213,7 @@
 - Remove deprecated subscriber format (#2247)
 - Protect against empty XFF CN/Username
 - Add simple options to HTTP health listener (health/ping)
-- Remove deprecated allow_multiple_sessions 
+- Remove deprecated allow_multiple_sessions
 - Improve systemd support: Add support of systemd-notify
 - New feature: Allow downgrade of client stopped due to keepalive from warning to info message (logging.keepalive_as_warning = off)
 - Bugix: Persist QoS0 to disk in case of outgoing upgrade_qos (#2220)
@@ -126,7 +238,7 @@
 - New Plugin: 'vmq_http_pub', allows to ingest MQTT messages via a HTTP REST interface
 - Allow configuration of `max_request_line_length` for HTTP(S) listeners
 - Improve memory footprint and performance of sessions that subscribe to many topics (new configurable `vmq_reg_ordered_trie` module, the old `vmq_reg_trie` is kept as default)
-- Bugfix: Use default regview as information source for status page 
+- Bugfix: Use default regview as information source for status page
 - Add support for x-forward-for (XFF) header (Websockets) (#1783)
 - Bugfix: QoS0 message shall ignore receive maximum setting (#2150)
 - Offline queues to online queue transition can (temporarily) override the max online queue size (#1663)
@@ -142,7 +254,7 @@
 - Add 'keypasswd': Allows setting password for pem keyfile (#1676)
 - Bugfix: Improve warning messages for unexpected frame type error to track origin (#1671)
 - Bugfix: Remove special chars in auto-generated client id (#1673)
-- Bugfix: Websocket returned error 500 and wrote to log, instead of returning 426 (protocol upgrade) #1983 
+- Bugfix: Websocket returned error 500 and wrote to log, instead of returning 426 (protocol upgrade) #1983
 - Allow to specify a maximum connection lifetime (per listener). The lifetime can be overwriten by on_register hooks.
 - Improve TLSv1.3 support (Documentation, CLI, Testsuite)
 - Improve HTTP/2 support for HTTPS listeners (#2117)

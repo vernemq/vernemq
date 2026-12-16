@@ -19,6 +19,9 @@
 -include_lib("kernel/include/logger.hrl").
 -include("vmq_server.hrl").
 -include("vmq_metrics.hrl").
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+-endif.
 
 -export([
     init/3,
@@ -67,7 +70,12 @@
         undefined
         | username()
         | {preauth, string() | undefined},
-    conn_opts :: map(),
+    conn_opts :: undefined | map(),
+    auth_plugins = undefined :: undefined | [atom()],
+    authz_plugins = undefined :: undefined | [atom()],
+    listener_addr :: undefined | tuple() | {local, string()},
+    listener_port :: undefined | non_neg_integer(),
+    listener_type :: undefined | atom(),
     keep_alive :: undefined | non_neg_integer(),
     keep_alive_tref :: undefined | reference(),
     clean_start = false :: flag(),
@@ -154,6 +162,11 @@ init(
             {_, PreAuth} -> {preauth, PreAuth}
         end,
     ConnOpts = proplists:get_value(conn_opts, Opts, undefined),
+    AuthPlugins = proplists:get_value(auth_plugins, Opts, undefined),
+    AuthzPlugins = proplists:get_value(authz_plugins, Opts, undefined),
+    ListenerAddr = proplists:get_value(listener_addr, Opts, undefined),
+    ListenerPort = proplists:get_value(listener_port, Opts, undefined),
+    ListenerType = proplists:get_value(listener_type, Opts, undefined),
     AllowAnonymous = vmq_config:get_env(allow_anonymous, false),
     SharedSubPolicy = vmq_config:get_env(shared_subscription_policy, prefer_local),
     MaxClientIdSize = vmq_config:get_env(max_client_id_size, 23),
@@ -212,6 +225,11 @@ init(
         max_message_rate = MaxMessageRate,
         username = PreAuthUser,
         conn_opts = ConnOpts,
+        auth_plugins = AuthPlugins,
+        authz_plugins = AuthzPlugins,
+        listener_addr = ListenerAddr,
+        listener_port = ListenerPort,
+        listener_type = ListenerType,
         max_client_id_size = MaxClientIdSize,
         keep_alive = KeepAlive,
         keep_alive_tref = undefined,
@@ -253,6 +271,23 @@ data_in(Data, SessionState, OutAcc) ->
             E;
         {error, Reason} ->
             {error, Reason, lists:reverse(OutAcc)};
+        {{error, Reason}, _Rest} ->
+            %% The parser embeds frame-level validation errors (e.g. an
+            %% invalid wildcard in a SUBSCRIBE topic filter) as the "frame"
+            %% of a {Frame, Rest} tuple, so they never reach the state
+            %% machine as a real frame. Handle them here as protocol errors
+            %% instead of feeding the error term to the FSM as an unexpected
+            %% message. For an established session we inform the client with
+            %% a DISCONNECT carrying an appropriate reason code; a DISCONNECT
+            %% must not precede the CONNACK, so in any other session state we
+            %% just close the connection.
+            case SessionState of
+                {connected, State} ->
+                    {stop, StopReason, Out} = terminate(frame_error_rcn(Reason), State),
+                    {stop, StopReason, lists:reverse([Out | OutAcc])};
+                _ ->
+                    {error, Reason, lists:reverse(OutAcc)}
+            end;
         {Frame, Rest} ->
             case in(Frame, SessionState, true) of
                 {stop, Reason, Out} ->
@@ -344,6 +379,12 @@ maybe_strip_problem_information(F, PropIndex, RCIndex, false) ->
 
 maybe_reduce_packet_size(F0, _, undefined) ->
     vmq_parser_mqtt5:serialise(F0);
+maybe_reduce_packet_size(#mqtt5_publish{} = F0, _, MaxPacketSize) ->
+    B0 = vmq_parser_mqtt5:serialise(F0),
+    case iolist_size(B0) > MaxPacketSize of
+        true -> [];
+        false -> B0
+    end;
 maybe_reduce_packet_size(F0, PropIndex, MaxPacketSize) ->
     B0 = vmq_parser_mqtt5:serialise(F0),
     case iolist_size(B0) > MaxPacketSize of
@@ -403,7 +444,7 @@ pre_connect_auth(
             )
         end,
     _ = vmq_metrics:incr({?MQTT5_AUTH_RECEIVED, rc2rcn(RC)}),
-    case vmq_plugin:all_till_ok(on_auth_m5, [UserName, SubscriberId, Props]) of
+    case plugin_all_till_ok_auth(on_auth_m5, [UserName, SubscriberId, Props], State) of
         {ok, #{
             reason_code := ?SUCCESS,
             properties := #{?P_AUTHENTICATION_METHOD := AuthMethod} = Res
@@ -492,8 +533,12 @@ connected(
                 dispatch_publish(QoS, MessageId, Msg, State)
         end,
     case Ret of
+        {error, topic_alias_invalid} ->
+            terminate(?TOPIC_ALIAS_INVALID, State);
         {error, recv_max_exceeded} ->
             terminate(?RECEIVE_MAX_EXCEEDED, State);
+        {error, quota_exceeded} ->
+            terminate(?QUOTA_EXCEEDED, State);
         Out when is_list(Out) ->
             case do_throttle(#{}, State) of
                 false ->
@@ -664,13 +709,14 @@ connected(#mqtt5_subscribe{message_id = MessageId, topics = Topics, properties =
                     CAPSettings#cap_settings.allow_subscribe, SubscriberId, MaybeChangedTopics
                 )
             of
-                {ok, _QoSs} ->
-                    vmq_plugin:all(on_subscribe_m5, [User, SubscriberId, MaybeChangedTopics, Props1]);
+                {ok, QoSs} ->
+                    vmq_plugin:all(on_subscribe_m5, [User, SubscriberId, MaybeChangedTopics, Props1]),
+                    {ok, replace_subscribe_qos(MaybeChangedTopics, QoSs)};
                 Res ->
                     Res
             end
         end,
-    case auth_on_subscribe(User, SubscriberId, SubTopics, Props0, OnAuthSuccess) of
+    case auth_on_subscribe(User, SubscriberId, SubTopics, Props0, OnAuthSuccess, State) of
         {ok, Modifiers} ->
             QoSs = topic_to_qos(maps:get(topics, Modifiers, [])),
             Props1 = maps:with(
@@ -763,7 +809,7 @@ connected(
             )
         end,
     _ = vmq_metrics:incr({?MQTT5_AUTH_RECEIVED, rc2rcn(RC)}),
-    case vmq_plugin:all_till_ok(on_auth_m5, [UserName, SubscriberId, Props]) of
+    case plugin_all_till_ok_auth(on_auth_m5, [UserName, SubscriberId, Props], State) of
         {ok, #{
             reason_code := ?SUCCESS,
             properties :=
@@ -857,15 +903,8 @@ connected({'DOWN', _MRef, process, QPid, Reason}, #state{queue_pid = QPid} = Sta
 connected({info_req, {Ref, CallerPid}, InfoItems}, State) ->
     CallerPid ! {Ref, {ok, get_info_items(InfoItems, State)}},
     {State, []};
-connected({Ref, ok}, State) when is_reference(Ref) ->
-    %% Late arrival of ack after enqueueing to a remote
-    %% queue.
-    %%
-    %% TODO: this should be cleaned up for 2.0 as changing this is
-    %% likely backwards incompatible.
-    {State, []};
-connected({Ref, {error, cant_remote_enqueue}}, State) when is_reference(Ref) ->
-    %% Late arrival of negative ack after enqueueing to a remote
+connected({Ref, _Reply}, State) when is_reference(Ref) ->
+    %% Late arrival of a reply after enqueueing to a remote
     %% queue.
     %%
     %% TODO: this should be cleaned up for 2.0 as changing this is
@@ -966,6 +1005,11 @@ terminate(
                 %% MQTT errors and as such we don't tell the client
                 %% about them, we just drop the connection.
                 [];
+            ?DISCONNECT_MIGRATION ->
+                %% Internal reason code: an online queue is only migrated when
+                %% the client connected to another node, so tell it its session
+                %% was taken over.
+                [gen_disconnect(?SESSION_TAKEN_OVER, Props)];
             _ ->
                 [gen_disconnect(Reason, Props)]
         end,
@@ -996,7 +1040,7 @@ check_enhanced_auth(
                 M
             )
         end,
-    case vmq_plugin:all_till_ok(on_auth_m5, [UserName, SubscriberId, Props]) of
+    case plugin_all_till_ok_auth(on_auth_m5, [UserName, SubscriberId, Props], State) of
         {ok, #{
             reason_code := ?SUCCESS,
             properties :=
@@ -1175,6 +1219,7 @@ register_subscriber(
                 User,
                 OutProps0
             ]),
+            reauthorize_resumed_subscriptions(SessionPresent, User, SubscriberId, State),
             OutProps1 = maybe_set_receive_maximum(OutProps0, ReceiveMax),
             check_will(
                 F,
@@ -1189,6 +1234,34 @@ register_subscriber(
             ),
             connack_terminate(?SERVER_UNAVAILABLE, State)
     end.
+
+reauthorize_resumed_subscriptions(true, User, SubscriberId, State) ->
+    case vmq_config:get_env(reauthorize_persistent_subscriptions_on_reconnect, false) of
+        true -> reauthorize_subscriptions(User, SubscriberId, State);
+        false -> ok
+    end;
+reauthorize_resumed_subscriptions(false, _User, _SubscriberId, _State) ->
+    ok.
+
+reauthorize_subscriptions(User, SubscriberId, State) ->
+    AuthorizeFun = fun(Topic, SubInfo) ->
+        case is_tuple(SubInfo) of
+            true ->
+                plugin_all_till_ok_authz(
+                    auth_on_subscribe_m5,
+                    [User, SubscriberId, [{Topic, SubInfo}], #{}],
+                    State
+                );
+            false ->
+                plugin_all_till_ok_authz(
+                    auth_on_subscribe,
+                    [User, SubscriberId, [{Topic, SubInfo}]],
+                    State
+                )
+        end
+    end,
+    _ = vmq_reg:reauthorize_subscriptions(SubscriberId, AuthorizeFun),
+    ok.
 
 check_will(#mqtt5_connect{lwt = undefined}, SessionPresent, OutProps, State) ->
     OutProps0 = maybe_add_topic_alias_max(OutProps, State),
@@ -1255,6 +1328,14 @@ check_will(
     {ok, msg(), session_ctrl(), state()}
     | {error, any()}.
 maybe_apply_topic_alias_in(
+    _User,
+    _SubscriberId,
+    #vmq_msg{properties = #{p_topic_alias := AliasId}},
+    _Fun,
+    #state{topic_alias_max = Max}
+) when AliasId =:= 0; AliasId > Max ->
+    {error, topic_alias_invalid};
+maybe_apply_topic_alias_in(
     User,
     SubscriberId,
     #vmq_msg{
@@ -1271,7 +1352,8 @@ maybe_apply_topic_alias_in(
                     User,
                     SubscriberId,
                     remove_property(p_topic_alias, Msg#vmq_msg{routing_key = AliasedTopic}),
-                    Fun
+                    Fun,
+                    State
                 )
             of
                 {ok, NewMsg, SessCtrl} ->
@@ -1280,9 +1362,7 @@ maybe_apply_topic_alias_in(
                     E
             end;
         error ->
-            %% TODOv5 check the error code and add test case
-            %% for it
-            {error, ?M5_TOPIC_ALIAS_INVALID}
+            {error, topic_alias_invalid}
     end;
 maybe_apply_topic_alias_in(
     User,
@@ -1291,7 +1371,7 @@ maybe_apply_topic_alias_in(
     Fun,
     #state{topic_aliases_in = TA} = State
 ) ->
-    case auth_on_publish(User, SubscriberId, remove_property(p_topic_alias, Msg), Fun) of
+    case auth_on_publish(User, SubscriberId, remove_property(p_topic_alias, Msg), Fun, State) of
         {ok, #vmq_msg{routing_key = MaybeChangedTopic} = NewMsg, SessCtrl} ->
             %% TODOv5: Should we check here that the topic isn't empty?
             {ok, NewMsg, SessCtrl, State#state{
@@ -1319,7 +1399,7 @@ maybe_apply_topic_alias_in(
     State
 ) ->
     %% normal publish
-    case auth_on_publish(User, SubscriberId, remove_property(p_topic_alias, Msg), Fun) of
+    case auth_on_publish(User, SubscriberId, remove_property(p_topic_alias, Msg), Fun, State) of
         {ok, NewMsg, SessCtrl} ->
             {ok, NewMsg, SessCtrl, State};
         {error, _} = E ->
@@ -1363,15 +1443,15 @@ auth_on_register(Password, Props, State) ->
         cap_settings = CAPSettings,
         subscriber_id = SubscriberId,
         username = User,
-        conn_opts = ConnOpts
+        conn_opts = ConnOpts,
+        listener_addr = ListenerAddr,
+        listener_port = ListenerPort,
+        listener_type = ListenerType
     } = State,
     BasicHookArgs = [Peer, SubscriberId, User, Password, CleanStart, Props],
-    HookArgs =
-        case ConnOpts of
-            M when is_map(M) -> lists:flatten([BasicHookArgs | [M]]);
-            _ -> BasicHookArgs
-        end,
-    case vmq_plugin:all_till_ok(auth_on_register_m5, HookArgs) of
+    ConnectionMetadata = connection_metadata(ConnOpts, ListenerAddr, ListenerPort, ListenerType),
+    HookArgs = maybe_append_connection_metadata(BasicHookArgs, ConnectionMetadata),
+    case plugin_all_till_ok_auth(auth_on_register_m5, HookArgs, State) of
         ok ->
             {ok, queue_opts([], Props, State), #{}, State};
         {ok, Args0} ->
@@ -1434,6 +1514,28 @@ auth_on_register(Password, Props, State) ->
 set_sock_opts(Opts) ->
     self() ! {set_sock_opts, Opts}.
 
+connection_metadata(ConnOpts, ListenerAddr, ListenerPort, ListenerType) ->
+    Metadata =
+        case ConnOpts of
+            M when is_map(M) -> M;
+            _ -> #{}
+        end,
+    case ListenerAddr of
+        undefined ->
+            Metadata;
+        _ ->
+            Metadata#{
+                listener_addr => ListenerAddr,
+                listener_port => ListenerPort,
+                listener_type => ListenerType
+            }
+    end.
+
+maybe_append_connection_metadata(Args, Metadata) when map_size(Metadata) =:= 0 ->
+    Args;
+maybe_append_connection_metadata(Args, Metadata) ->
+    Args ++ [Metadata].
+
 -spec auth_on_subscribe(
     username(),
     subscriber_id(),
@@ -1441,29 +1543,77 @@ set_sock_opts(Opts) ->
     mqtt5_properties(),
     fun(
         (username(), subscriber_id(), [{topic(), subinfo()}], mqtt5_properties()) ->
-            {ok, [qos() | not_allowed]} | {error, atom()}
-    )
+            {ok, [subscription()]} | {error, atom()}
+    ),
+    state()
 ) ->
     {ok, auth_on_subscribe_m5_hook:sub_modifiers()}
     | {error, atom()}.
-auth_on_subscribe(User, SubscriberId, Topics, Props0, AuthSuccess) ->
+auth_on_subscribe(User, SubscriberId, Topics, Props0, AuthSuccess, State) ->
     case
-        vmq_plugin:all_till_ok(
+        plugin_all_till_ok_authz(
             auth_on_subscribe_m5,
-            [User, SubscriberId, Topics, Props0]
+            [User, SubscriberId, Topics, Props0],
+            State
         )
     of
         ok ->
-            AuthSuccess(User, SubscriberId, Topics, Props0),
-            {ok, #{topics => Topics}};
+            case AuthSuccess(User, SubscriberId, Topics, Props0) of
+                {ok, NewTopics} -> {ok, #{topics => NewTopics}};
+                Res -> Res
+            end;
         {ok, Modifiers} ->
             NewTopics = maps:get(topics, Modifiers, []),
             NewProps = maps:get(properties, Modifiers, #{}),
-            AuthSuccess(User, SubscriberId, NewTopics, NewProps),
-            {ok, Modifiers};
+            auth_on_subscribe_modifiers(
+                User, SubscriberId, NewTopics, NewProps, AuthSuccess, Modifiers
+            );
         {error, Error} ->
             {error, Error}
     end.
+
+auth_on_subscribe_modifiers(User, SubscriberId, Topics, Props, AuthSuccess, Modifiers) ->
+    {AllowedTopics, ReturnCodes} = split_subscribe_topics(Topics),
+    case AllowedTopics of
+        [] ->
+            {ok, Modifiers#{topics => ReturnCodes}};
+        _ ->
+            case AuthSuccess(User, SubscriberId, AllowedTopics, Props) of
+                {ok, AllowedReturnCodes} ->
+                    {ok, Modifiers#{
+                        topics => merge_subscribe_return_codes(ReturnCodes, AllowedReturnCodes)
+                    }};
+                Res ->
+                    Res
+            end
+    end.
+
+split_subscribe_topics(Topics) ->
+    {AllowedTopicsRev, ReturnCodesRev} =
+        lists:foldl(
+            fun
+                ({_Topic, QoS} = TopicQoS, {AllowedAcc, ReturnCodeAcc}) when
+                    QoS =:= 0; QoS =:= 1; QoS =:= 2
+                ->
+                    {[TopicQoS | AllowedAcc], [allowed | ReturnCodeAcc]};
+                ({_Topic, {QoS, SubOpts}} = TopicQoS, {AllowedAcc, ReturnCodeAcc}) when
+                    (QoS =:= 0 orelse QoS =:= 1 orelse QoS =:= 2) andalso is_map(SubOpts)
+                ->
+                    {[TopicQoS | AllowedAcc], [allowed | ReturnCodeAcc]};
+                ({_Topic, _ReturnCode} = TopicReturnCode, {AllowedAcc, ReturnCodeAcc}) ->
+                    {AllowedAcc, [TopicReturnCode | ReturnCodeAcc]}
+            end,
+            {[], []},
+            Topics
+        ),
+    {lists:reverse(AllowedTopicsRev), lists:reverse(ReturnCodesRev)}.
+
+merge_subscribe_return_codes([allowed | Rest], [ReturnCode | AllowedReturnCodes]) ->
+    [ReturnCode | merge_subscribe_return_codes(Rest, AllowedReturnCodes)];
+merge_subscribe_return_codes([ReturnCode | Rest], AllowedReturnCodes) ->
+    [ReturnCode | merge_subscribe_return_codes(Rest, AllowedReturnCodes)];
+merge_subscribe_return_codes([], []) ->
+    [].
 
 -type unsubsuccessfun() ::
     fun((subscriber_id(), [{topic(), qos()}]) -> ok | {error, not_ready}).
@@ -1501,7 +1651,7 @@ unsubscribe(User, SubscriberId, Topics0, Props0, UnsubFun) ->
             {ok, Props2}
     end.
 
--spec auth_on_publish(username(), subscriber_id(), msg(), aop_success_fun()) ->
+-spec auth_on_publish(username(), subscriber_id(), msg(), aop_success_fun(), state()) ->
     {ok, msg()}
     | {ok, msg(), session_ctrl()}
     | {error, atom() | {reason_code_name(), properties()}}.
@@ -1515,10 +1665,11 @@ auth_on_publish(
         retain = IsRetain,
         properties = Properties
     } = Msg,
-    AuthSuccess
+    AuthSuccess,
+    State
 ) ->
     HookArgs = [User, SubscriberId, QoS, Topic, Payload, unflag(IsRetain), Properties],
-    case vmq_plugin:all_till_ok(auth_on_publish_m5, HookArgs) of
+    case plugin_all_till_ok_authz(auth_on_publish_m5, HookArgs, State) of
         ok ->
             AuthSuccess(Msg, HookArgs, #{});
         {ok, Args0} when is_map(Args0) ->
@@ -1609,7 +1760,7 @@ on_publish_hook(Other, _) ->
     list()
     | {state(), list()}
     | {state(), list(), session_ctrl()}
-    | {error, recv_max_exceeded}.
+    | {error, recv_max_exceeded | quota_exceeded | topic_alias_invalid}.
 dispatch_publish(Qos, MessageId, Msg, State) ->
     dispatch_publish_(Qos, MessageId, Msg, State).
 
@@ -1628,7 +1779,8 @@ dispatch_publish_(2, MessageId, Msg, State) ->
 
 -spec dispatch_publish_qos0(msg_id(), msg(), state()) ->
     list()
-    | {state(), list(), session_ctrl()}.
+    | {state(), list(), session_ctrl()}
+    | {error, quota_exceeded | topic_alias_invalid}.
 dispatch_publish_qos0(_MessageId, Msg, State) ->
     #state{
         username = User,
@@ -1639,6 +1791,10 @@ dispatch_publish_qos0(_MessageId, Msg, State) ->
     case publish(CAPSettings, RegView, User, SubscriberId, Msg, State) of
         {ok, _, SessCtrl, NewState} ->
             {NewState, [], SessCtrl};
+        {error, topic_alias_invalid} ->
+            {error, topic_alias_invalid};
+        {error, {quota_exceeded, _}} ->
+            {error, quota_exceeded};
         {error, {_, _}} ->
             %% TODOv5: reflect reason code in metrics
             _ = vmq_metrics:incr(?MQTT5_PUBLISH_AUTH_ERROR),
@@ -1653,7 +1809,7 @@ dispatch_publish_qos0(_MessageId, Msg, State) ->
     list()
     | {state(), list()}
     | {state(), list(), session_ctrl()}
-    | {error, recv_max_exceeded}.
+    | {error, recv_max_exceeded | topic_alias_invalid}.
 dispatch_publish_qos1(_, _, error, _) ->
     {error, recv_max_exceeded};
 dispatch_publish_qos1(MessageId, Msg, _Cnt, State) ->
@@ -1677,6 +1833,8 @@ dispatch_publish_qos1(MessageId, Msg, _Cnt, State) ->
                     })
                 ],
                 SessCtrl};
+        {error, topic_alias_invalid} ->
+            {error, topic_alias_invalid};
         {error, {RCN, Props}} when is_map(Props) ->
             _ = vmq_metrics:incr({?MQTT5_PUBACK_SENT, RCN}),
             {State, [
@@ -1705,7 +1863,7 @@ dispatch_publish_qos1(MessageId, Msg, _Cnt, State) ->
     list()
     | {state(), list()}
     | {state(), list(), session_ctrl()}
-    | {error, recv_max_exceeded}.
+    | {error, recv_max_exceeded | topic_alias_invalid}.
 dispatch_publish_qos2(_, _, error, _) ->
     {error, recv_max_exceeded};
 dispatch_publish_qos2(MessageId, Msg, Cnt, State) ->
@@ -1732,6 +1890,8 @@ dispatch_publish_qos2(MessageId, Msg, Cnt, State) ->
                         [serialise_frame(Frame)],
                         SessCtrl
                     };
+                {error, topic_alias_invalid} ->
+                    {error, topic_alias_invalid};
                 {error, {RCN, Props0}} when is_map(Props0) ->
                     _ = vmq_metrics:incr({?MQTT5_PUBREC_SENT, RCN}),
                     {State, [
@@ -1816,29 +1976,12 @@ handle_waiting_msgs(#state{waiting_msgs = Msgs, queue_pid = QPid} = State) ->
             {NewState#state{waiting_msgs = Waiting}, HandledMsgs}
     end.
 
-handle_messages([#deliver{qos = 0} = D | Rest], Frames, PubCnt, State, Waiting) ->
-    {Frame, NewState} = prepare_frame(D, State),
-    handle_messages(Rest, [Frame | Frames], PubCnt + 1, NewState, Waiting);
-handle_messages([#deliver{qos = QoS, msg = Msg} = Obj | Rest], Frames, PubCnt, State, Waiting) ->
-    NewQoS = maybe_upgrade_qos(QoS, Msg#vmq_msg.qos, State),
-    case NewQoS of
-        0 ->
-            {Frame, NewState} = prepare_frame(Obj, State),
-            handle_messages(Rest, [Frame | Frames], PubCnt + 1, NewState, Waiting);
-        % only QoS1 / QoS2 count towards the receive_max_client
-        _ ->
-            case
-                fc_incr_cnt(
-                    State#state.fc_send_cnt, State#state.fc_receive_max_client, handle_messages
-                )
-            of
-                error ->
-                    % reached outgoing flow control max, queue up rest of messages
-                    handle_messages(Rest, Frames, PubCnt, State, [Obj | Waiting]);
-                Cnt ->
-                    {Frame, NewState} = prepare_frame(Obj, State#state{fc_send_cnt = Cnt}),
-                    handle_messages(Rest, [Frame | Frames], PubCnt + 1, NewState, Waiting)
-            end
+handle_messages([#deliver{} = D | Rest], Frames, PubCnt, State, Waiting) ->
+    case maybe_expire_msg(D, State) of
+        expired ->
+            handle_messages(Rest, Frames, PubCnt, State, Waiting);
+        NewD ->
+            handle_message(NewD, Rest, Frames, PubCnt, State, Waiting)
     end;
 handle_messages(
     [{deliver_pubrel, {MsgId, #mqtt5_pubrel{} = Frame}} | Rest], Frames, PubCnt, State0, Waiting
@@ -1863,6 +2006,67 @@ handle_messages([], [], _, State, Waiting) ->
 handle_messages([], Frames, PubCnt, State, Waiting) ->
     _ = vmq_metrics:incr(?MQTT5_PUBLISH_SENT, PubCnt),
     {State, Frames, Waiting}.
+
+handle_message(#deliver{qos = 0} = D, Rest, Frames, PubCnt, State, Waiting) ->
+    {Frame, NewState} = prepare_frame(D, State),
+    handle_messages(Rest, [Frame | Frames], PubCnt + 1, NewState, Waiting);
+handle_message(#deliver{qos = QoS, msg = Msg} = Obj, Rest, Frames, PubCnt, State, Waiting) ->
+    NewQoS = maybe_upgrade_qos(QoS, Msg#vmq_msg.qos, State),
+    case NewQoS of
+        0 ->
+            {Frame, NewState} = prepare_frame(Obj, State),
+            handle_messages(Rest, [Frame | Frames], PubCnt + 1, NewState, Waiting);
+        % only QoS1 / QoS2 count towards the receive_max_client
+        _ ->
+            case
+                fc_incr_cnt(
+                    State#state.fc_send_cnt, State#state.fc_receive_max_client, handle_messages
+                )
+            of
+                error ->
+                    % reached outgoing flow control max, queue up rest of messages
+                    handle_messages(Rest, Frames, PubCnt, State, [Obj | Waiting]);
+                Cnt ->
+                    {Frame, NewState0} = prepare_frame(Obj, State#state{fc_send_cnt = Cnt}),
+                    NewState =
+                        case Frame of
+                            [] ->
+                                % A message discarded due to the client's maximum packet size
+                                % was not sent and must not occupy its receive maximum window.
+                                NewState0#state{fc_send_cnt = State#state.fc_send_cnt};
+                            _ ->
+                                NewState0
+                        end,
+                    handle_messages(Rest, [Frame | Frames], PubCnt + 1, NewState, Waiting)
+            end
+    end.
+
+maybe_expire_msg(#deliver{msg = #vmq_msg{expiry_ts = undefined}} = D, _State) ->
+    D;
+maybe_expire_msg(
+    #deliver{msg = #vmq_msg{expiry_ts = {ExpiryTS, _}} = Msg} = D,
+    #state{subscriber_id = SubscriberId}
+) ->
+    case vmq_time:is_past(ExpiryTS) of
+        true ->
+            vmq_plugin:all(on_message_drop, [
+                SubscriberId,
+                fun() ->
+                    #vmq_msg{
+                        routing_key = Topic,
+                        qos = QoS,
+                        payload = Payload,
+                        properties = Props
+                    } = Msg,
+                    {Topic, QoS, Payload, Props}
+                end,
+                expired
+            ]),
+            vmq_metrics:incr_queue_msg_expired(1),
+            expired;
+        Remaining ->
+            D#deliver{msg = Msg#vmq_msg{expiry_ts = {ExpiryTS, Remaining}}}
+    end.
 
 prepare_frame(#deliver{qos = QoS, msg_id = MsgId, msg = Msg}, State0) ->
     #state{username = User, subscriber_id = SubscriberId, waiting_acks = WAcks} = State0,
@@ -1909,7 +2113,9 @@ prepare_frame(#deliver{qos = QoS, msg_id = MsgId, msg = Msg}, State0) ->
                 fun() -> {Topic1, NewQoS, Payload1, Props0} end,
                 Reason
             ]),
-            {[], State2};
+            % The packet was not sent, so do not retain protocol state such as a
+            % newly assigned topic alias or generated packet identifier.
+            {[], State0};
         _ when NewQoS == 0 ->
             {Frame, State2};
         _ ->
@@ -2210,6 +2416,15 @@ gen_disconnect_(RCN, Props) ->
     _ = vmq_metrics:incr({?MQTT5_DISCONNECT_SENT, RCN}),
     serialise_frame(#mqtt5_disconnect{reason_code = rcn2rc(RCN), properties = Props}).
 
+%% Map a parser frame-validation error to the MQTT 5.0 reason code sent in
+%% the DISCONNECT before the connection is closed.
+-spec frame_error_rcn(atom()) -> reason_code_name().
+frame_error_rcn('no_+_allowed_in_word') -> ?TOPIC_FILTER_INVALID;
+frame_error_rcn('no_#_allowed_in_word') -> ?TOPIC_FILTER_INVALID;
+frame_error_rcn('no_+_allowed_in_publish') -> ?TOPIC_NAME_INVALID;
+frame_error_rcn('no_#_allowed_in_publish') -> ?TOPIC_NAME_INVALID;
+frame_error_rcn(_) -> ?MALFORMED_PACKET.
+
 msg_expiration(#{p_message_expiry_interval := ExpireAfter}) ->
     {expire_after, ExpireAfter};
 msg_expiration(_) ->
@@ -2313,18 +2528,38 @@ get_sub_id(_) ->
 topic_to_qos(Topics) ->
     lists:map(
         fun
+            ({_T, not_allowed}) ->
+                rcn2rc(?NOT_AUTHORIZED);
+            ({_T, quota_exceeded}) ->
+                rcn2rc(?QUOTA_EXCEEDED);
             ({_T, QoS}) when is_integer(QoS) ->
                 QoS;
+            ({_T, {not_allowed, _}}) ->
+                rcn2rc(?NOT_AUTHORIZED);
+            ({_T, {quota_exceeded, _}}) ->
+                rcn2rc(?QUOTA_EXCEEDED);
             ({_T, {QoS, _}}) ->
                 QoS
         end,
         Topics
     ).
 
+replace_subscribe_qos(Topics, QoSs) ->
+    [replace_subscribe_qos_(Topic, QoS) || {Topic, QoS} <- lists:zip(Topics, QoSs)].
+
+replace_subscribe_qos_({T, {_OldQoS, SubOpts}}, QoS) when is_map(SubOpts) ->
+    {T, {QoS, SubOpts}};
+replace_subscribe_qos_({T, _OldQoS}, QoS) ->
+    {T, QoS}.
+
 disconnect_rc2rcn(0) ->
     ?NORMAL_DISCONNECT;
 disconnect_rc2rcn(RC) ->
-    rc2rcn(RC).
+    try rc2rcn(RC) of
+        RCN -> RCN
+    catch
+        error:function_clause -> ?PROTOCOL_ERROR
+    end.
 
 -spec rcn2rc(reason_code_name()) -> reason_code().
 rcn2rc(RCN) ->
@@ -2342,5 +2577,49 @@ set_defopt(Key, Default, Map) ->
             maps:put(Key, NonDefault, Map)
     end.
 
+plugin_all_till_ok_auth(Hook, HookArgs, #state{auth_plugins = undefined}) ->
+    vmq_plugin:all_till_ok(Hook, HookArgs);
+plugin_all_till_ok_auth(Hook, HookArgs, #state{auth_plugins = Plugins}) ->
+    vmq_plugin:all_till_ok(Hook, HookArgs, Plugins, {error, plugin_chain_exhausted}).
+
+plugin_all_till_ok_authz(Hook, HookArgs, #state{authz_plugins = undefined}) ->
+    vmq_plugin:all_till_ok(Hook, HookArgs);
+plugin_all_till_ok_authz(Hook, HookArgs, #state{authz_plugins = Plugins}) ->
+    vmq_plugin:all_till_ok(Hook, HookArgs, Plugins, {error, plugin_chain_exhausted}).
+
 peertoa({_IP, _Port} = Peer) ->
     vmq_mqtt_fsm_util:peertoa(Peer).
+
+-ifdef(TEST).
+auth_on_subscribe_modifiers_filters_rejected_topics_test() ->
+    User = <<"user">>,
+    SubscriberId = {[], <<"client">>},
+    Props = #{},
+    Allowed = {[<<"rewritten">>], {1, #{no_local => false}}},
+    Rejected = {[<<"forbidden">>], 135},
+    Modifiers = #{topics => [Allowed, Rejected]},
+    AuthSuccess =
+        fun(User0, SubscriberId0, Topics, Props0) ->
+            ?assertEqual(User, User0),
+            ?assertEqual(SubscriberId, SubscriberId0),
+            ?assertEqual(Props, Props0),
+            ?assertEqual([Allowed], Topics),
+            {ok, [{[<<"rewritten">>], {1, #{no_local => false}}}]}
+        end,
+    ?assertEqual(
+        {ok, #{topics => [{[<<"rewritten">>], {1, #{no_local => false}}}, Rejected]}},
+        auth_on_subscribe_modifiers(
+            User, SubscriberId, [Allowed, Rejected], Props, AuthSuccess, Modifiers
+        )
+    ).
+
+auth_on_subscribe_modifiers_all_rejected_test() ->
+    Rejected = {[<<"forbidden">>], 135},
+    AuthSuccess = fun(_, _, _, _) -> error(should_not_subscribe_rejected_topics) end,
+    ?assertEqual(
+        {ok, #{topics => [Rejected]}},
+        auth_on_subscribe_modifiers(
+            <<"user">>, {[], <<"client">>}, [Rejected], #{}, AuthSuccess, #{topics => [Rejected]}
+        )
+    ).
+-endif.

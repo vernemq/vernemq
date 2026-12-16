@@ -105,10 +105,25 @@
 %% supervisor is probably in the range of 2k-6k, but varies depending
 %% on the hardware used.
 {mapping, "queue_sup_sup_children", "vmq_server.queue_sup_sup_children", [
-                                                                            {default, 50},
-                                                                            {datatype, integer},
-                                                                            hidden
-                                                                           ]}.
+                                                                             {default, 50},
+                                                                             {datatype, integer},
+                                                                             hidden
+                                                                            ]}.
+
+%% @doc Experimental local fanout table shard count.
+{mapping, "fanout.shard_count", "vmq_server.fanout_shard_count", [
+                                                                    {default, 1},
+                                                                    {datatype, integer},
+                                                                    hidden
+                                                                   ]}.
+
+%% @doc Experimental async handoff for local fanout shards. This decouples the
+%% publisher from shard delivery work, but local match counts are not exact.
+{mapping, "fanout.async_handoff", "vmq_server.fanout_async_handoff", [
+                                                                       {default, off},
+                                                                       {datatype, flag},
+                                                                       hidden
+                                                                      ]}.
 
 %% @doc Secret to be used for crendentials obfuscation. Default is "random" which 
 %% generates a random string. 
@@ -165,10 +180,18 @@
 %% @doc Set the maximum size for client IDs. MQTT v3.1 specifies a
 %% limit of 23 characters
 {mapping, "max_client_id_size", "vmq_server.max_client_id_size", [
-                                                               {default, 100},
-                                                               {commented, 100},
-                                                               {datatype, integer}
-                                                              ]}.
+                                                                {default, 100},
+                                                                {commented, 100},
+                                                                {datatype, integer}
+                                                               ]}.
+
+%% @doc Set the maximum number of subscriptions a client can have. Existing subscriptions can
+%% be replaced even after the limit is reached. Defaults to 0, which means no limit applies.
+{mapping, "max_subscriptions_per_client", "vmq_server.max_subscriptions_per_client", [
+                                                                                       {default, 0},
+                                                                                       {commented, 0},
+                                                                                       {datatype, integer}
+                                                                                      ]}.
 
 %% @doc This option allows persistent clients ( = clean session set to
 %% false) to be removed if they do not reconnect within 'persistent_client_expiration'.
@@ -194,7 +217,29 @@
                      Val -> Val
                  end
          end
- end}.
+  end}.
+
+%% @doc Reapply the current subscription authorization hooks when a persistent
+%% session reconnects. Subscriptions that are no longer authorized are removed
+%% from the session before the connection completes. This re-runs the configured
+%% hooks but does not bypass authorization caches maintained by plugins.
+%%
+%% In particular, vmq_webhooks cache entries remain valid across disconnects and
+%% reconnects until their HTTP Cache-Control max-age expires. To make subscription
+%% reauthorization consult the webhook endpoint on reconnect, return Cache-Control:
+%% no-store or no-cache from auth_on_subscribe and auth_on_subscribe_m5 endpoints.
+%% Alternatively, use a short max-age that reflects the acceptable authorization
+%% revocation delay, or run `vmq-admin webhooks cache clear` on every relevant
+%% cluster node after changing ACLs. The same guidance applies to auth_on_publish
+%% and auth_on_publish_m5 when fresh publish authorization is required, although
+%% publish authorization is evaluated when a client publishes rather than as part
+%% of subscription reauthorization.
+{mapping, "reauthorize_persistent_subscriptions_on_reconnect",
+ "vmq_server.reauthorize_persistent_subscriptions_on_reconnect", [
+    {default, off},
+    {commented, off},
+    {datatype, flag}
+ ]}.
 
 %% @doc The maximum delay for a last will message. This setting
 %% applies only to MQTTv5 sessions and can be used to override the
@@ -299,6 +344,22 @@
                                                               {datatype, integer}
                                                              ]}.
 
+%% @doc Maximum number of retained messages stored for one mountpoint.
+%% Setting to 0 disables the limit. Changing between enabled and disabled
+%% requires a restart so retained-message usage can be rebuilt safely.
+{mapping, "max_retained_messages_per_mountpoint", "vmq_server.max_retained_messages_per_mountpoint", [
+                                                              {default, 0},
+                                                              {datatype, integer}
+                                                             ]}.
+
+%% @doc Maximum logical size in bytes of retained messages stored for one mountpoint.
+%% The size includes the topic, payload, and MQTT properties. Setting to 0 disables the limit.
+%% Changing between enabled and disabled requires a restart.
+{mapping, "max_retained_bytes_per_mountpoint", "vmq_server.max_retained_bytes_per_mountpoint", [
+                                                              {default, 0},
+                                                              {datatype, integer}
+                                                             ]}.
+
 %% @doc If a message is published with a QoS lower than the QoS of the subscription it is
 %% delivered to, VerneMQ can upgrade the outgoing QoS. This is a non-standard option.
 {mapping, "upgrade_outgoing_qos", "vmq_server.upgrade_outgoing_qos", [
@@ -309,10 +370,31 @@
 %% @doc specifies how many size in bytes are buffered in case the remote node
 %% is not available.
 {mapping, "outgoing_clustering_buffer_size", "vmq_server.outgoing_clustering_buffer_size", [
-                                                                                            {default, 10000},
-                                                                                            {datatype, integer},
-                                                                                            hidden
-                                                                                           ]}.
+                                                                                             {default, 67108864},
+                                                                                             {datatype, integer},
+                                                                                             hidden
+                                                                                            ]}.
+
+%% @doc specifies how many bytes are buffered while parsing incoming internode traffic.
+{mapping, "incoming_clustering_buffer_size", "vmq_server.incoming_clustering_buffer_size", [
+                                                                                             {default, 67108864},
+                                                                                             {datatype, integer},
+                                                                                             hidden
+                                                                                            ]}.
+
+%% @doc specifies the number of bytes to batch before eagerly flushing internode traffic.
+{mapping, "outgoing_clustering_flush_threshold", "vmq_server.outgoing_clustering_flush_threshold", [
+                                                                                                    {default, 65536},
+                                                                                                    {datatype, integer},
+                                                                                                    hidden
+                                                                                                   ]}.
+
+%% @doc specifies how long to wait for a cluster connect ack before assuming a legacy peer.
+{mapping, "outgoing_cluster_handshake_ack_timeout", "vmq_server.outgoing_cluster_handshake_ack_timeout", [
+                                                                                                          {default, 250},
+                                                                                                          {datatype, integer},
+                                                                                                          hidden
+                                                                                                         ]}.
 
 %% @doc specifies the timeout for enqueuing something in a queue on a remote node.
 {mapping, "remote_enqueue_timeout", "vmq_server.remote_enqueue_timeout", [
@@ -321,21 +403,37 @@
                                                                           hidden
                                                                          ]}.
 
+%% @doc specifies the timeout in milliseconds for the parallel RPC used
+%% during cluster readiness checks. This is a total timeout for all nodes,
+%% not per-node. The previous sequential approach had no timeout (infinity).
+{mapping, "cluster_ready_rpc_timeout", "vmq_server.cluster_ready_rpc_timeout", [
+                                                                                  {default, 5000},
+                                                                                  {datatype, integer},
+                                                                                  hidden
+                                                                                 ]}.
+
+%% @doc specifies the total timeout in milliseconds for moving a subscriber
+%% queue from its old node while registering the subscriber on another node.
+{mapping, "subscriber_migration_timeout", "vmq_server.subscriber_migration_timeout", [
+                                                                                         {default, 5000},
+                                                                                         {datatype, integer},
+                                                                                         hidden
+                                                                                        ]}.
+
 %% @doc specifies the connect timeout.
 {mapping, "mqtt_connect_timeout", "vmq_server.mqtt_connect_timeout", [
-                                                            {default, 5000},
-                                                            {datatype, integer},
-                                                            hidden
-                                                           ]}.
-
+                                                             {default, 5000},
+                                                             {datatype, integer},
+                                                             hidden
+                                                            ]}.
 
 %% @doc specifies the modules to be enabled by the http(s) listeners. Overriding this setting is possible for specific listeners.
+%% To enable the HTTP APIs, add vmq_http_mgmt_api and/or vmq_http_v2_api to http_modules.
 {mapping, "http_modules", "vmq_server.http_modules", [
-                                                      {default, "[vmq_metrics_http,vmq_http_mgmt_api, vmq_status_http, vmq_health_http,
-                                                                vmq_http_v2_api]"},
-                                                      {datatype, string},
-                                                      hidden
-                                                     ]}.
+                                                       {default, "[vmq_metrics_http, vmq_status_http, vmq_health_http]"},
+                                                       {datatype, string},
+                                                       hidden
+                                                      ]}.
 
 {translation, "vmq_server.http_modules",
  fun(Conf) ->
@@ -454,6 +552,34 @@
  [{datatype, string},
   hidden,
   {validators, ["buffer_size_validator"]}
+  ]}.
+
+%% @doc listener.tcp.active_n controls how many active socket messages
+%% may be delivered before the socket switches back to passive mode.
+%% The default value of 1 preserves the previous {active, once} behavior.
+{mapping, "listener.tcp.active_n", "vmq_server.listeners",
+ [{commented, 1},
+  {datatype, integer},
+  {validators, ["active_n_validator"]}
+ ]}.
+
+{mapping, "listener.tcp.$name.active_n", "vmq_server.listeners",
+ [{datatype, integer},
+  hidden,
+  {validators, ["active_n_validator"]}
+ ]}.
+
+{mapping, "listener.ssl.active_n", "vmq_server.listeners",
+ [{commented, 1},
+  {datatype, integer},
+  hidden,
+  {validators, ["active_n_validator"]}
+ ]}.
+
+{mapping, "listener.ssl.$name.active_n", "vmq_server.listeners",
+ [{datatype, integer},
+  hidden,
+  {validators, ["active_n_validator"]}
  ]}.
 
  %% @doc Set the watermark levels for the `vmq_cluster_mon` listener
@@ -488,9 +614,16 @@
              _ ->
                  false
          end;
-    (Val) ->
+     (Val) ->
+          false
+  end}.
+
+{validator, "active_n_validator", "value must be an integer between 1 and 32767",
+ fun(Val) when is_integer(Val), Val >= 1, Val =< 32767 ->
+         true;
+    (_Val) ->
          false
- end}.
+  end}.
 
 %% @doc listener.max_connection_lifetime is an integer defining the maximum lifetime
 %% of MQTT connection in seconds. This option can be overridden on the protocol level by:
@@ -685,6 +818,22 @@
                                                                   {default, {{ max_nr_of_acceptors}} },
                                                                   {datatype, integer}
                                                                  ]}.
+
+%% @doc Maximum time in milliseconds that MQTT connection processes are given
+%% to terminate when their listener is stopped. During a graceful broker stop,
+%% this allows sessions to persist in-flight messages and publish or schedule
+%% Will messages before Ranch forcefully terminates them. This applies to TCP,
+%% TLS, WebSocket and secure WebSocket MQTT listeners.
+{mapping, "listener.shutdown_timeout", "vmq_server.mqtt_listener_shutdown_timeout", [
+                                                                                       {default, 30000},
+                                                                                       {datatype, integer},
+                                                                                       {validators, ["positive-integer"]}
+                                                                                      ]}.
+
+{validator, "positive-integer", "must be a positive integer",
+ fun(Integer) ->
+         Integer > 0
+ end}.
 
 {mapping, "listener.tcp.nr_of_acceptors", "vmq_server.listeners", [
                                                                       {default, -1},
@@ -1007,6 +1156,8 @@
 %%
 %%     - listener.tcp.my_listener.allow_anonymous_override
 %%     - listener.ssl.my_listener.allow_anonymous_override
+%%     - listener.ws.my_listener.allow_anonymous_override
+%%     - listener.wss.my_listener.allow_anonymous_override
 %%
 %% Allowed values are 'on' or 'off'. The default value for an unconfigured listener will be 'off'.
 {mapping, "listener.tcp.$name.allow_anonymous_override", "vmq_server.listeners",
@@ -1019,6 +1170,56 @@
  [
   {default, off},
   {datatype, flag}
+ ]}.
+
+ {mapping, "listener.ws.$name.allow_anonymous_override", "vmq_server.listeners",
+ [
+  {default, off},
+  {datatype, flag}
+ ]}.
+
+ {mapping, "listener.wss.$name.allow_anonymous_override", "vmq_server.listeners",
+ [
+  {default, off},
+  {datatype, flag}
+ ]}.
+
+%% @doc Per-listener authentication plugin chain.
+%% The configured order is preserved and used as plugin chain order.
+{mapping, "listener.tcp.$name.auth_plugins", "vmq_server.listeners", [
+  {datatype, string},
+  hidden
+ ]}.
+{mapping, "listener.ssl.$name.auth_plugins", "vmq_server.listeners", [
+  {datatype, string},
+  hidden
+ ]}.
+{mapping, "listener.ws.$name.auth_plugins", "vmq_server.listeners", [
+  {datatype, string},
+  hidden
+ ]}.
+{mapping, "listener.wss.$name.auth_plugins", "vmq_server.listeners", [
+  {datatype, string},
+  hidden
+ ]}.
+
+%% @doc Per-listener authorization plugin chain.
+%% The configured order is preserved and used as plugin chain order.
+{mapping, "listener.tcp.$name.authz_plugins", "vmq_server.listeners", [
+  {datatype, string},
+  hidden
+ ]}.
+{mapping, "listener.ssl.$name.authz_plugins", "vmq_server.listeners", [
+  {datatype, string},
+  hidden
+ ]}.
+{mapping, "listener.ws.$name.authz_plugins", "vmq_server.listeners", [
+  {datatype, string},
+  hidden
+ ]}.
+{mapping, "listener.wss.$name.authz_plugins", "vmq_server.listeners", [
+  {datatype, string},
+  hidden
  ]}.
 
 %% @doc 'listener.tcp.allowed_protocol_versions' configures which
@@ -1827,18 +2028,33 @@
                                                                                   hidden
                                                                                  ]}.
 
-%% @doc If 'listener.ssl.forward_connection_opts' is enabled, VerneMQ will
-%% forward the full client certificate to the authentication plugin (in the
-%% auth_on_register hooks).
+%% @doc If 'listener.*.forward_connection_opts' is enabled, VerneMQ will
+%% forward listener metadata to the authentication plugin (in the
+%% auth_on_register hooks). SSL and WSS listeners also forward the full client
+%% certificate. SSL listeners additionally forward the TLS SNI (server name
+%% indication) sent by the client, if any.
 %% Configure on protocol level (for all listeners):
 %%
+%%     - listener.tcp.forward_connection_opts
 %%     - listener.ssl.forward_connection_opts
+%%     - listener.ws.forward_connection_opts
 %%     - listener.wss.forward_connection_opts
 %%
 %% or on the listener level:
 %%
+%%     - listener.tcp.my_tcp_listener.forward_connection_opts
 %%     - listener.ssl.my_ssl_listener.forward_connection_opts
+%%     - listener.ws.my_ws_listener.forward_connection_opts
 %%     - listener.wss.my_wss_listener.forward_connection_opts
+{mapping, "listener.tcp.forward_connection_opts", "vmq_server.listeners", [
+                                                                            {default, off},
+                                                                            {datatype, flag},
+                                                                            {commented, off}
+                                                                           ]}.
+{mapping, "listener.tcp.$name.forward_connection_opts", "vmq_server.listeners", [
+                                                                                  {datatype, flag},
+                                                                                  hidden
+                                                                                 ]}.
 {mapping, "listener.ssl.forward_connection_opts", "vmq_server.listeners", [
                                                                             {default, off},
                                                                             {datatype, flag},
@@ -1848,15 +2064,77 @@
                                                                                   {datatype, flag},
                                                                                   hidden
                                                                                  ]}.
+{mapping, "listener.ws.forward_connection_opts", "vmq_server.listeners", [
+                                                                           {default, off},
+                                                                           {datatype, flag},
+                                                                           {commented, off}
+                                                                          ]}.
+{mapping, "listener.ws.$name.forward_connection_opts", "vmq_server.listeners", [
+                                                                                 {datatype, flag},
+                                                                                 hidden
+                                                                                ]}.
 {mapping, "listener.wss.forward_connection_opts", "vmq_server.listeners", [
-                                                                            {default, off},
-                                                                            {datatype, flag},
-                                                                            hidden
-                                                                           ]}.
+                                                                             {default, off},
+                                                                             {datatype, flag},
+                                                                             {commented, off}
+                                                                            ]}.
 {mapping, "listener.wss.$name.forward_connection_opts", "vmq_server.listeners", [
                                                                                   {datatype, flag},
                                                                                   hidden
-                                                                                 ]}.                                       
+                                                                                 ]}.
+
+%% @doc If 'listener.ssl.partial_chain' is enabled, any CA certificate in the
+%% client's chain that is also contained in 'cafile' is accepted as trust
+%% anchor, even if it is not self-signed. This allows trusting only an
+%% intermediate CA (put only that intermediate into 'cafile').
+%% Requires 'cafile'. Changes to the cafile are picked up like changes to
+%% the other PEM files: within two minutes (the PEM cache interval of the
+%% Erlang ssl application) or by 'vmq-admin tls clear-pem-cache'.
+%% Configure on protocol level:
+%%
+%%     - listener.ssl.partial_chain
+%%     - listener.wss.partial_chain
+%%
+%% or on the listener level:
+%%
+%%     - listener.ssl.my_ssl_listener.partial_chain
+%%     - listener.wss.my_wss_listener.partial_chain
+{mapping, "listener.ssl.partial_chain", "vmq_server.listeners", [
+                                                                  {default, off},
+                                                                  {datatype, flag},
+                                                                  {commented, off}
+                                                                 ]}.
+{mapping, "listener.ssl.$name.partial_chain", "vmq_server.listeners", [
+                                                                        {datatype, flag},
+                                                                        hidden
+                                                                       ]}.
+{mapping, "listener.wss.partial_chain", "vmq_server.listeners", [
+                                                                  {default, off},
+                                                                  {datatype, flag},
+                                                                  hidden
+                                                                 ]}.
+{mapping, "listener.wss.$name.partial_chain", "vmq_server.listeners", [
+                                                                        {datatype, flag},
+                                                                        hidden
+                                                                       ]}.
+{mapping, "listener.vmqs.partial_chain", "vmq_server.listeners", [
+                                                                   {default, off},
+                                                                   {datatype, flag},
+                                                                   hidden
+                                                                  ]}.
+{mapping, "listener.vmqs.$name.partial_chain", "vmq_server.listeners", [
+                                                                         {datatype, flag},
+                                                                         hidden
+                                                                        ]}.
+{mapping, "listener.https.partial_chain", "vmq_server.listeners", [
+                                                                    {default, off},
+                                                                    {datatype, flag},
+                                                                    hidden
+                                                                   ]}.
+{mapping, "listener.https.$name.partial_chain", "vmq_server.listeners", [
+                                                                          {datatype, flag},
+                                                                          hidden
+                                                                         ]}.
 
 %% @doc If listener.ssl.pskfile is enabled VerneMQ supports TLS connection based on
 %% pre-shared keys (PSK).
@@ -2225,13 +2503,13 @@
                                   cuttlefish:conf_get("plugins." ++ Name, Conf, false)
                           end,
                           PluginNames),
-         Plugins =
-             [ {cuttlefish:conf_get("plugins." ++ Name ++ ".priority", Conf, Name),
-                #{path => cuttlefish:conf_get("plugins." ++ Name ++ ".path", Conf, undefined),
-                  name => erlang:list_to_atom(Name)}}
-               || Name <- EnabledPlugins ],
-         lists:keysort(1, Plugins)
- end}.
+          Plugins =
+              [ {cuttlefish:conf_get("plugins." ++ Name ++ ".priority", Conf, Name),
+                 #{path => cuttlefish:conf_get("plugins." ++ Name ++ ".path", Conf, undefined),
+                   name => erlang:list_to_atom(Name)}}
+                || Name <- EnabledPlugins ],
+          lists:keysort(1, Plugins)
+  end}.
 
 %% @doc Specifies the maximum incoming topic alias range on the broker for each
 %% client. A value of 0 means topic aliases are not allowed.
@@ -2327,7 +2605,21 @@
 %% when you never overwrite or consume retained messages; usually
 %% expired retained messages are cleaned up at the next delivery attempt.
 {mapping, "expire_retain_cache", "vmq_server.expire_retain_cache", [
-                                                             {default, 60},
-                                                             {commented, 60},
+                                                             {default, 0},
+                                                             {commented, 0},
                                                              {datatype, integer}
+                                                            ]}.
+
+%% @doc Number of retained entries inspected in one expiry cleanup batch.
+{mapping, "retain_expiry_batch_size", "vmq_server.retain_expiry_batch_size", [
+                                                             {default, 1000},
+                                                             {datatype, integer},
+                                                             hidden
+                                                            ]}.
+
+%% @doc Maximum number of dirty retained entries persisted in one batch.
+{mapping, "retain_persist_batch_size", "vmq_server.retain_persist_batch_size", [
+                                                             {default, 100},
+                                                             {datatype, integer},
+                                                             hidden
                                                             ]}.

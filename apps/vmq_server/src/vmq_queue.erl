@@ -24,6 +24,8 @@
 
 -ifdef(nowarn_gen_fsm).
 -compile([
+    nowarn_deprecated_function,
+    nowarn_deprecated_callback,
     {nowarn_deprecated_function, [
         {gen_fsm, start_link, 3},
         {gen_fsm, reply, 2},
@@ -44,9 +46,11 @@
     notify/1,
     notify_recv/1,
     enqueue/2,
+    enqueue_deliver/3,
     front/2,
     status/1,
     info/1,
+    info/2,
     add_session/3,
     get_sessions/1,
     set_opts/2,
@@ -80,8 +84,8 @@
 ]).
 
 -record(queue, {
-    queue = queue:new(),
-    backup = queue:new(),
+    queue = queue:new() :: queue:queue(),
+    backup = queue:new() :: queue:queue(),
     type = fifo,
     max,
     ignore_max = false,
@@ -106,7 +110,7 @@
     expiry_timer :: undefined | reference(),
     drain_time,
     drain_over_timer,
-    drain_pending_batch :: undefined | {reference(), reference(), queue:new()},
+    drain_pending_batch :: undefined | {reference(), reference(), queue:queue()},
     max_msgs_per_drain_step,
     waiting_call,
     opts,
@@ -141,6 +145,13 @@ notify_recv(Queue) when is_pid(Queue) ->
 
 enqueue(Queue, Msg) when is_pid(Queue) ->
     gen_fsm:send_event(Queue, {enqueue, to_internal(Msg)}).
+
+enqueue_deliver(Queue, 0, Msg) when is_pid(Queue) ->
+    Queue ! {'$gen_event', {enqueue_qos0, Msg}},
+    ok;
+enqueue_deliver(Queue, QoS, Msg) when is_pid(Queue) ->
+    Queue ! {'$gen_event', {enqueue, #deliver{qos = QoS, msg = Msg}}},
+    ok.
 
 front(Queue, Msg) when is_pid(Queue) ->
     gen_fsm:send_event(Queue, {front, to_internal(Msg)}).
@@ -195,6 +206,18 @@ status(Queue) ->
 
 info(Queue) ->
     save_sync_send_all_state_event(Queue, info).
+
+info(Queue, Timeout) ->
+    case catch gen_fsm:sync_send_all_state_event(Queue, info, Timeout) of
+        {'EXIT', {normal, _}} ->
+            {error, noproc};
+        {'EXIT', {noproc, _}} ->
+            {error, noproc};
+        {'EXIT', Reason} ->
+            {error, Reason};
+        Ret ->
+            Ret
+    end.
 
 save_sync_send_event(Queue, Event) ->
     case catch gen_fsm:sync_send_event(Queue, Event, infinity) of
@@ -251,6 +274,9 @@ online({notify_recv, SessionPid}, #state{id = SId, sessions = Sessions} = State)
 online({enqueue, Msg}, State) ->
     _ = vmq_metrics:incr_queue_in(),
     {next_state, online, insert(Msg, State)};
+online({enqueue_qos0, Msg}, State) ->
+    _ = vmq_metrics:incr_queue_in(),
+    {next_state, online, insert(#deliver{qos = 0, msg = Msg}, State)};
 online({front, Msg}, State) ->
     _ = vmq_metrics:incr_queue_in(),
     State0 = State#state{insert_fun = front},
@@ -309,9 +335,28 @@ online(Event, _From, State) ->
     ?LOG_ERROR("got unknown sync event in online state ~p", [Event]),
     {reply, {error, online}, State}.
 
+%% A session we are draining can report a state change ({change_state, ...} via
+%% active/1 or notify/1) instead of going 'DOWN'; handle it here so the catch-all
+%% doesn't swallow it and wedge the takeover in wait_for_offline (#571, #1369).
+%% Re-disconnect a tracked session; ignore an untracked pid (the pending
+%% replacement in waiting_call) so we don't disconnect the newcomer.
+wait_for_offline({change_state, _NewSessionState, SessionPid}, State) ->
+    case maps:is_key(SessionPid, State#state.sessions) of
+        true ->
+            vmq_mqtt_fsm_util:send(
+                SessionPid,
+                {disconnect, disconnect_reason(State#state.waiting_call)}
+            ),
+            {next_state, wait_for_offline, State};
+        false ->
+            {next_state, wait_for_offline, State}
+    end;
 wait_for_offline({enqueue, Msg}, State) ->
     _ = vmq_metrics:incr_queue_in(),
     {next_state, wait_for_offline, insert(Msg, State)};
+wait_for_offline({enqueue_qos0, Msg}, State) ->
+    _ = vmq_metrics:incr_queue_in(),
+    {next_state, wait_for_offline, insert(#deliver{qos = 0, msg = Msg}, State)};
 wait_for_offline(Event, State) ->
     ?LOG_ERROR("got unknown event in wait_for_offline state ~p", [Event]),
     {next_state, wait_for_offline, State}.
@@ -438,6 +483,14 @@ drain({enqueue, Msg}, #state{drain_over_timer = TRef} = State) ->
     gen_fsm:send_event(self(), drain_start),
     _ = vmq_metrics:incr_queue_in(),
     {next_state, drain, insert(Msg, State)};
+drain({enqueue_qos0, Msg}, #state{drain_over_timer = TRef} = State) ->
+    %% even in drain state it is possible that an enqueue message
+    %% reaches this process, so we've to queue this message otherwise
+    %% it would be lost.
+    gen_fsm:cancel_timer(TRef),
+    gen_fsm:send_event(self(), drain_start),
+    _ = vmq_metrics:incr_queue_in(),
+    {next_state, drain, insert(#deliver{qos = 0, msg = Msg}, State)};
 drain(
     drain_over,
     #state{waiting_call = {migrate, _, From}} =
@@ -505,6 +558,9 @@ offline({enqueue, Enq}, #state{id = SId} = State) ->
     %% storing the message in the offline queue
     _ = vmq_metrics:incr_queue_in(),
     {next_state, offline, insert(Enq, State)};
+offline({enqueue_qos0, Msg}, State) ->
+    _ = vmq_metrics:incr_queue_in(),
+    {next_state, offline, insert(#deliver{qos = 0, msg = Msg}, State)};
 offline(expire_session, #state{id = SId, offline = #queue{queue = Q}} = State) ->
     %% session has expired cleanup and go down
     vmq_plugin:all(on_topic_unsubscribed, [SId, all_topics]),
@@ -880,7 +936,7 @@ handle_session_down(
                     _ = vmq_plugin:all(on_client_offline, [SId])
             end,
             {next_state, state_change({'DOWN', add_session}, wait_for_offline, online),
-                add_session_(NewSessionPid, Opts, NewState#state{waiting_call = undefined}, false)};
+                add_session_(NewSessionPid, Opts, NewState#state{waiting_call = undefined}, true)};
         {0, wait_for_offline, {migrate, _, From}} when
             DeletedSession#session.cleanup_on_disconnect
         ->
@@ -936,7 +992,8 @@ handle_session_down(
 handle_waiting_acks_and_msgs(
     WAcks,
     NextMsgId,
-    #state{id = SId, sessions = Sessions, offline = Offline, insert_fun = QFun} = State
+    #state{id = SId, sessions = Sessions, offline = Offline, insert_fun = QFun, opts = Opts} =
+        State
 ) ->
     %% we can only handle the last waiting acks and msgs if this is
     %% the last session active for this queue.
@@ -952,10 +1009,18 @@ handle_waiting_acks_and_msgs(
                                 QFun,
                                 D#deliver{msg = Msg#vmq_msg{persisted = false}},
                                 AccOffline,
-                                SId
+                                SId,
+                                maps:get(upgrade_qos, Opts, false)
                             );
                         (Msg, AccOffline) ->
-                            queue_insert(true, QFun, Msg, AccOffline, SId)
+                            queue_insert(
+                                true,
+                                QFun,
+                                Msg,
+                                AccOffline,
+                                SId,
+                                maps:get(upgrade_qos, Opts, false)
+                            )
                     end,
                     Offline,
                     WAcks
@@ -985,6 +1050,20 @@ disconnect_sessions(Reason, #state{sessions = Sessions}) ->
         ok,
         Sessions
     ).
+
+%% Maps the queue's pending waiting_call to the disconnect reason that was
+%% originally used to disconnect the currently attached sessions, so that a session
+%% which re-activated mid-takeover (see wait_for_offline/2) is re-disconnected with
+%% a consistent reason. In wait_for_offline the waiting_call is always set; the
+%% undefined clause is a defensive default and never expected in practice.
+disconnect_reason({add_session, _SessionPid, _Opts, _From}) ->
+    ?SESSION_TAKEN_OVER;
+disconnect_reason({migrate, _OtherQueue, _From}) ->
+    ?DISCONNECT_MIGRATION;
+disconnect_reason({{cleanup, Reason}, _From}) ->
+    Reason;
+disconnect_reason(undefined) ->
+    ?SESSION_TAKEN_OVER.
 
 change_session_state(NewState, SessionPid, #state{id = SId, sessions = Sessions} = State) ->
     #session{queue = #queue{backup = Backup} = Queue} = Session = maps:get(SessionPid, Sessions),
@@ -1094,57 +1173,115 @@ insert(
     _ = vmq_metrics:incr_queue_unhandled(1),
     State;
 insert(
-    MsgOrRef, #state{id = SId, offline = Offline, sessions = Sessions, insert_fun = QFun} = State
+    MsgOrRef,
+    #state{id = SId, offline = Offline, sessions = Sessions, insert_fun = QFun, opts = Opts} =
+        State
 ) when
     Sessions == #{}
 ->
     %% no session online, insert in offline queue
-    State#state{offline = queue_insert(true, QFun, maybe_set_expiry_ts(MsgOrRef), Offline, SId)};
+    State#state{
+        offline = queue_insert(
+            true,
+            QFun,
+            maybe_set_expiry_ts(MsgOrRef),
+            Offline,
+            SId,
+            maps:get(upgrade_qos, Opts, false)
+        )
+    };
 %% Online Queue
 insert(
     MsgOrRef,
-    #state{id = SId, deliver_mode = fanout, sessions = Sessions, insert_fun = QFun} = State
+    #state{
+        id = SId,
+        deliver_mode = fanout,
+        sessions = Sessions,
+        insert_fun = QFun,
+        opts = Opts
+    } = State
 ) ->
+    UpgradeQoS = maps:get(upgrade_qos, Opts, false),
     {NewSessions, _} = session_fold(
-        SId, QFun, fun session_insert/4, maybe_set_expiry_ts(MsgOrRef), Sessions
+        SId,
+        QFun,
+        fun(SId0, QFun0, Session, MsgOrRef0) ->
+            session_insert(SId0, QFun0, Session, MsgOrRef0, UpgradeQoS)
+        end,
+        maybe_set_expiry_ts(MsgOrRef),
+        Sessions
     ),
     State#state{sessions = NewSessions};
 insert(
     MsgOrRef,
-    #state{id = SId, deliver_mode = balance, sessions = Sessions, insert_fun = QFun} = State
+    #state{
+        id = SId,
+        deliver_mode = balance,
+        sessions = Sessions,
+        insert_fun = QFun,
+        opts = Opts
+    } = State
 ) ->
     Pids = maps:keys(Sessions),
     RandomPid = lists:nth(rand:uniform(maps:size(Sessions)), Pids),
     RandomSession = maps:get(RandomPid, Sessions),
-    {UpdatedSession, _} = session_insert(SId, QFun, RandomSession, maybe_set_expiry_ts(MsgOrRef)),
+    {UpdatedSession, _} = session_insert(
+        SId,
+        QFun,
+        RandomSession,
+        maybe_set_expiry_ts(MsgOrRef),
+        maps:get(upgrade_qos, Opts, false)
+    ),
     State#state{sessions = maps:update(RandomPid, UpdatedSession, Sessions)}.
 
-session_insert(SId, QFun, #session{status = active, queue = Q} = Session, MsgOrRef) ->
+session_insert(SId, QFun, #session{status = active, queue = Q} = Session, MsgOrRef, UpgradeQoS) ->
     {
-        send(SId, Session#session{queue = queue_insert(false, QFun, MsgOrRef, Q, SId)}),
+        send(SId, Session#session{
+            queue = queue_insert(false, QFun, MsgOrRef, Q, SId, UpgradeQoS)
+        }),
         MsgOrRef
     };
-session_insert(SId, QFun, #session{status = passive, queue = Q} = Session, MsgOrRef) ->
+session_insert(SId, QFun, #session{status = passive, queue = Q} = Session, MsgOrRef, UpgradeQoS) ->
     {
-        Session#session{queue = queue_insert(false, QFun, MsgOrRef, Q, SId)},
+        Session#session{queue = queue_insert(false, QFun, MsgOrRef, Q, SId, UpgradeQoS)},
         MsgOrRef
     };
-session_insert(SId, QFun, #session{status = notify, queue = Q} = Session, MsgOrRef) ->
+session_insert(SId, QFun, #session{status = notify, queue = Q} = Session, MsgOrRef, UpgradeQoS) ->
     {
-        send_notification(Session#session{queue = queue_insert(false, QFun, MsgOrRef, Q, SId)}),
+        send_notification(Session#session{
+            queue = queue_insert(false, QFun, MsgOrRef, Q, SId, UpgradeQoS)
+        }),
         MsgOrRef
     }.
 
 %% unlimited messages accepted
-queue_insert(Offline, enqueue, MsgOrRef, #queue{max = -1, size = Size, queue = Queue} = Q, SId) ->
-    Q#queue{queue = queue:in(maybe_offline_store(Offline, SId, MsgOrRef), Queue), size = Size + 1};
 queue_insert(
-    Offline, enqueue, MsgOrRef, #queue{ignore_max = true, size = Size, queue = Queue} = Q, SId
+    Offline, enqueue, MsgOrRef, #queue{max = -1, size = Size, queue = Queue} = Q, SId, UpgradeQoS
 ) ->
-    Q#queue{queue = queue:in(maybe_offline_store(Offline, SId, MsgOrRef), Queue), size = Size + 1};
+    Q#queue{
+        queue = queue:in(maybe_offline_store(Offline, SId, MsgOrRef, UpgradeQoS), Queue),
+        size = Size + 1
+    };
+queue_insert(
+    Offline,
+    enqueue,
+    MsgOrRef,
+    #queue{ignore_max = true, size = Size, queue = Queue} = Q,
+    SId,
+    UpgradeQoS
+) ->
+    Q#queue{
+        queue = queue:in(maybe_offline_store(Offline, SId, MsgOrRef, UpgradeQoS), Queue),
+        size = Size + 1
+    };
 %% tail drop in case of fifo
 queue_insert(
-    _Offline, _QFun, MsgOrRef, #queue{type = fifo, max = Max, size = Size, drop = Drop} = Q, SId
+    _Offline,
+    _QFun,
+    MsgOrRef,
+    #queue{type = fifo, max = Max, size = Size, drop = Drop} = Q,
+    SId,
+    _UpgradeQoS
 ) when
     Size >= Max
 ->
@@ -1158,7 +1295,8 @@ queue_insert(
     enqueue,
     MsgOrRef,
     #queue{type = lifo, max = Max, size = Size, queue = Queue, drop = Drop} = Q,
-    SId
+    SId,
+    UpgradeQoS
 ) when
     Size >= Max
 ->
@@ -1167,15 +1305,24 @@ queue_insert(
     vmq_metrics:incr_queue_drop(),
     maybe_offline_delete(SId, OldMsgOrRef),
     Q#queue{
-        queue = queue:in(maybe_offline_store(Offline, SId, MsgOrRef), NewQueue), drop = Drop + 1
+        queue = queue:in(
+            maybe_offline_store(Offline, SId, MsgOrRef, UpgradeQoS), NewQueue
+        ),
+        drop = Drop + 1
     };
 %% normal enqueue
-queue_insert(Offline, front, MsgOrRef, #queue{queue = Queue, size = Size} = Q, SId) ->
+queue_insert(Offline, front, MsgOrRef, #queue{queue = Queue, size = Size} = Q, SId, UpgradeQoS) ->
     Q#queue{
-        queue = queue:in_r(maybe_offline_store(Offline, SId, MsgOrRef), Queue), size = Size + 1
+        queue = queue:in_r(maybe_offline_store(Offline, SId, MsgOrRef, UpgradeQoS), Queue),
+        size = Size + 1
     };
-queue_insert(Offline, enqueue, MsgOrRef, #queue{queue = Queue, size = Size} = Q, SId) ->
-    Q#queue{queue = queue:in(maybe_offline_store(Offline, SId, MsgOrRef), Queue), size = Size + 1}.
+queue_insert(
+    Offline, enqueue, MsgOrRef, #queue{queue = Queue, size = Size} = Q, SId, UpgradeQoS
+) ->
+    Q#queue{
+        queue = queue:in(maybe_offline_store(Offline, SId, MsgOrRef, UpgradeQoS), Queue),
+        size = Size + 1
+    }.
 
 send(
     SId,
@@ -1238,8 +1385,11 @@ cleanup_session(SubscriberId, #session{queue = #queue{queue = Q, backup = BQ}}) 
     cleanup_queue(SubscriberId, queue:join(Q, BQ)).
 
 %% optimization
-cleanup_queue(_, {[], []}) -> ok;
-cleanup_queue(SId, Queue) -> cleanup_queue_(SId, queue:out(Queue)).
+cleanup_queue(SId, Queue) ->
+    case queue:is_empty(Queue) of
+        true -> ok;
+        false -> cleanup_queue_(SId, queue:out(Queue))
+    end.
 
 cleanup_queue_(SId, {{value, #deliver{} = Msg}, NewQueue}) ->
     maybe_offline_delete(SId, Msg),
@@ -1299,14 +1449,20 @@ publish_last_will(#state{delayed_will = undefined} = State) ->
 publish_last_will(#state{delayed_will = {_, Fun}} = State) ->
     Fun(),
     unset_will_timer(State#state{delayed_will = undefined}).
-maybe_offline_store(_, _, #deliver{msg = #vmq_msg{qos = 0, persisted = false} = _Msg} = D) ->
+maybe_offline_store(
+    _,
+    _,
+    #deliver{msg = #vmq_msg{qos = 0, persisted = false} = _Msg} = D,
+    false
+) ->
     % Don't store QoS 0 messages in the message store
     D;
 maybe_offline_store(
     Offline,
     SubscriberId,
     #deliver{qos = QoS, msg = #vmq_msg{dup = IsDup, persisted = false, expiry_ts = ExpiryTs} = Msg} =
-        D
+        D,
+    UpgradeQoS
 ) when QoS > 0 ->
     %% this function writes the message to the message store, in case the queue
     %% has no online session attached anymore (Offline = true) the queue can
@@ -1319,7 +1475,8 @@ maybe_offline_store(
     %% - Message ID (required when storing a message with the DUP flag)
     %% - Expiry Timestamp (required when storing a message that should expire)
     PMsg = Msg#vmq_msg{persisted = true},
-    case vmq_message_store:write(SubscriberId, PMsg) of
+    EffectiveQoS = effective_qos(QoS, Msg#vmq_msg.qos, UpgradeQoS),
+    case vmq_message_store:write(SubscriberId, PMsg#vmq_msg{qos = EffectiveQoS}) of
         ok when Offline and IsDup ->
             % No compress
             D#deliver{msg = PMsg};
@@ -1337,19 +1494,24 @@ maybe_offline_store(
             %% full message structure around
             D
     end;
-maybe_offline_store(true, _, #deliver{msg = #vmq_msg{persisted = true, dup = true}} = D) ->
+maybe_offline_store(true, _, #deliver{msg = #vmq_msg{persisted = true, dup = true}} = D, _) ->
     % we can't compress a DUP message as we'd lose the message id when compressing
     D;
 maybe_offline_store(
-    true, _, #deliver{msg = #vmq_msg{persisted = true, expiry_ts = ExpiryTs}} = D
+    true, _, #deliver{msg = #vmq_msg{persisted = true, expiry_ts = ExpiryTs}} = D, _
 ) when ExpiryTs =/= undefined ->
     % we can't compress a message that has the expiry_ts set as we'd lose the expiry ts when compressing
     D;
-maybe_offline_store(true, _, #deliver{msg = #vmq_msg{persisted = true} = Msg}) ->
+maybe_offline_store(true, _, #deliver{msg = #vmq_msg{persisted = true} = Msg}, _) ->
     % Compress
     Msg#vmq_msg.msg_ref;
-maybe_offline_store(_, _, MsgOrRef) ->
+maybe_offline_store(_, _, MsgOrRef, _) ->
     MsgOrRef.
+
+effective_qos(SubQoS, _PubQoS, true) ->
+    SubQoS;
+effective_qos(SubQoS, PubQoS, false) ->
+    min(SubQoS, PubQoS).
 
 maybe_offline_delete(SubscriberId, #deliver{msg = #vmq_msg{persisted = true, msg_ref = MsgRef}}) ->
     _ = vmq_message_store:delete(SubscriberId, MsgRef),
@@ -1365,10 +1527,10 @@ unset_timers(State) ->
     unset_will_timer(S1).
 
 unset_will_timer(#state{delayed_will_timer = undefined} = State) ->
-    State;
+    State#state{delayed_will = undefined};
 unset_will_timer(#state{delayed_will_timer = Ref} = State) ->
     gen_fsm:cancel_timer(Ref),
-    State#state{delayed_will_timer = undefined}.
+    State#state{delayed_will = undefined, delayed_will_timer = undefined}.
 
 unset_expiry_timer(#state{expiry_timer = undefined} = State) ->
     State;
@@ -1424,7 +1586,8 @@ compress_queue(SId, #queue{queue = Q} = Queue) ->
 compress_queue(_, [], Acc) ->
     queue:from_list(lists:reverse(Acc));
 compress_queue(SId, [Msg | Rest], Acc) ->
-    compress_queue(SId, Rest, [maybe_offline_store(true, SId, Msg) | Acc]).
+    %% Persisted messages already contain their effective QoS in the message store.
+    compress_queue(SId, Rest, [maybe_offline_store(true, SId, Msg, false) | Acc]).
 
 decompress_queue(SId, #queue{queue = Q} = Queue) ->
     NewQueue = decompress_queue(SId, queue:to_list(Q), []),

@@ -20,6 +20,7 @@
 
 -ifdef(nowarn_gen_fsm).
 -compile([
+    nowarn_deprecated_callback,
     {nowarn_deprecated_function, [
         {gen_fsm, start, 3},
         {gen_fsm, start, 4},
@@ -28,6 +29,7 @@
         {gen_fsm, send_event, 2},
         {gen_fsm, send_all_state_event, 2},
         {gen_fsm, sync_send_all_state_event, 2},
+        {gen_fsm, sync_send_all_state_event, 3},
         {gen_fsm, send_event_after, 2},
         {gen_fsm, cancel_timer, 1}
     ]}
@@ -150,7 +152,7 @@
     pubrel_queue = #queue{} :: queue(),
     waiting_acks = maps:new() :: map(),
     unacked_msgs = maps:new() :: map(),
-    ping_tref :: timer:ref() | undefined,
+    ping_tref :: reference() | undefined,
     reconnect_timeout,
     keepalive_interval = 60000,
     retry_interval = 10000,
@@ -709,7 +711,7 @@ handle_frame(
                 MessageId, NextAck, NewWaiting
             ]),
             NewKey = {pubrel, MessageId},
-            PubRelFrame = #mqtt5_pubrel{message_id = MessageId},
+            PubRelFrame = #mqtt5_pubrel{message_id = MessageId, reason_code = ?M5_SUCCESS},
             {NewPubrelQQ, NewPubrelWaiting} = queue_pubrel(PubRelFrame, PubRelQQ, PubRelWaiting),
             NewPubrelQ = PubRelQ#queue{
                 out_waiting = NewPubrelWaiting,
@@ -917,8 +919,8 @@ send_connect(
         username = Username,
         password = Password,
         clean_start = CleanSession,
-        keep_alive = Int,
-        client_id = ClientId,
+        keep_alive = Int div 1000,
+        client_id = iolist_to_binary(ClientId),
         lwt = undefined,
         properties = #{p_session_expiry_interval => 120}
     },
@@ -960,7 +962,7 @@ send_publish(MsgId, Topic, Payload, QoS, Retain, Dup, Prop, State) ->
     end.
 
 send_disconnect(Transport, Sock) ->
-    send_frame(Transport, Sock, #mqtt5_disconnect{}).
+    send_frame(Transport, Sock, #mqtt5_disconnect{reason_code = ?M5_NORMAL_DISCONNECT}).
 
 send_ping(Transport, Sock) ->
     send_frame(Transport, Sock, #mqtt5_pingreq{}).

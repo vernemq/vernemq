@@ -39,6 +39,7 @@ init_per_testcase(Case, Config) ->
     vmq_server_cmd:set_config(max_client_id_size, 100),
     vmq_server_cmd:set_config(topic_alias_max_client, 0),
     vmq_server_cmd:set_config(topic_alias_max_broker, 0),
+    vmq_server_cmd:set_config(upgrade_outgoing_qos, false),
     case lists:member(Case, [shared_subscription_offline,
                              shared_subscription_online_first]) of
         true ->
@@ -71,9 +72,12 @@ groups() ->
          publish_c2b_qos2_duplicate_test,
          publish_b2c_disconnect_qos1_test,
          publish_b2c_disconnect_qos2_test,
+         queued_publish_uses_effective_qos_test,
          publish_c2b_disconnect_qos2_test,
          publish_b2c_ensure_valid_msg_ids_test,
          pattern_matching_test,
+         prefix_filter_removal_keeps_longer_filter_routable_test,
+         prefix_filter_removal_keeps_longer_filter_routable_ordered_trie_test,
          drop_dollar_topic_publish,
          message_size_exceeded_close,
          shared_subscription_offline,
@@ -104,11 +108,14 @@ groups() ->
                    not_allowed_publish_qos1_mqtt_5,
                    not_allowed_publish_qos2_mqtt_5,
                    message_expiry_interval,
+                   message_expiry_while_waiting_for_receive_maximum,
                    publish_c2b_topic_alias,
+                   publish_c2b_invalid_topic_alias,
                    publish_b2c_topic_alias,
                    forward_properties,
                    not_allowed_properties,
-                   max_packet_size
+                   max_packet_size,
+                   max_packet_size_does_not_consume_receive_max
                    | V4V5Tests] }
     ].
 
@@ -355,6 +362,56 @@ publish_b2c_disconnect_qos2_test(Config) ->
     disable_on_subscribe(),
     ok = expect_alive(Socket2),
     ok = gen_tcp:close(Socket2).
+
+queued_publish_uses_effective_qos_test(Config) ->
+    ClientId = vmq_cth:ustr(Config) ++ "queued-effective-qos-test",
+    Topic = "queued/effective/qos/" ++ ClientId,
+    Connect = mqtt5_v4compat:gen_connect(
+                ClientId, [{keepalive, 60}, {clean_session, false}], Config),
+    Connack1 = mqtt5_v4compat:gen_connack(success, Config),
+    Connack2 = mqtt5_v4compat:gen_connack(true, success, Config),
+    Subscribe = mqtt5_v4compat:gen_subscribe(3265, Topic, 1, Config),
+    Suback = mqtt5_v4compat:gen_suback(3265, 1, Config),
+    Published = mqtt5_v4compat:gen_publish(
+                  Topic, 2, <<"queued-effective-qos">>, [{mid, 7}], Config),
+    Expected = mqtt5_v4compat:gen_publish(
+                 Topic, 1, <<"queued-effective-qos">>, [{mid, 1}], Config),
+    Puback = mqtt5_v4compat:gen_puback(1, Config),
+
+    enable_on_publish(),
+    enable_on_subscribe(),
+    {ok, Socket} = mqtt5_v4compat:do_client_connect(Connect, Connack1, [], Config),
+    ok = gen_tcp:send(Socket, Subscribe),
+    ok = mqtt5_v4compat:expect_packet(Socket, "suback", Suback, Config),
+    ok = gen_tcp:close(Socket),
+    SubscriberId = {"", list_to_binary(ClientId)},
+    ok = wait_for_queue_offline(SubscriberId, 50),
+
+    helper_pub_qos2("queued-effective-qos-publisher", 7, Published, Config),
+
+    {ok, Socket1} = mqtt5_v4compat:do_client_connect(Connect, Connack2, [], Config),
+    ok = mqtt5_v4compat:expect_packet(Socket1, "queued publish", Expected, Config),
+    ok = gen_tcp:send(Socket1, Puback),
+    disable_on_publish(),
+    disable_on_subscribe(),
+    ok = gen_tcp:close(Socket1).
+
+wait_for_queue_offline(_SubscriberId, 0) ->
+    {error, queue_not_offline};
+wait_for_queue_offline(SubscriberId, Retries) ->
+    case vmq_reg:get_queue_pid(SubscriberId) of
+        QPid when is_pid(QPid) ->
+            case vmq_queue:status(QPid) of
+                {offline, _, _, _, _} ->
+                    ok;
+                _ ->
+                    timer:sleep(20),
+                    wait_for_queue_offline(SubscriberId, Retries - 1)
+            end;
+        _ ->
+            timer:sleep(20),
+            wait_for_queue_offline(SubscriberId, Retries - 1)
+    end.
 
 publish_b2c_retry_qos1_test(Config) ->
     Connect = packet:gen_connect("pub-qos1-timeout-test", [{keepalive, 60}]),
@@ -609,6 +666,81 @@ pattern_test(SubTopic, PubTopic, Config) ->
     disable_on_publish(),
     disable_on_subscribe(),
     ok = gen_tcp:close(Socket).
+
+%% Removing a wildcard filter that is a strict prefix of another live
+%% filter (here "prefix/+" vs "prefix/+/+") must not break routing for the
+%% longer filter, regardless of the order in which they were added.
+prefix_filter_removal_keeps_longer_filter_routable_test(Config) ->
+    prefix_filter_removal(Config).
+
+%% Same scenario, routed through the vmq_reg_ordered_trie reg view.
+prefix_filter_removal_keeps_longer_filter_routable_ordered_trie_test(Config) ->
+    case vmq_reg_sup:start_reg_view(vmq_reg_ordered_trie) of
+        {ok, _} -> ok;
+        {error, {already_started, _}} -> ok
+    end,
+    ok = wait_until_reg_view_ready(vmq_reg_ordered_trie, 50),
+    vmq_config:set_env(default_reg_view, vmq_reg_ordered_trie, false),
+    try
+        prefix_filter_removal(Config)
+    after
+        vmq_config:set_env(default_reg_view, vmq_reg_trie, false),
+        vmq_reg_sup:stop_reg_view(vmq_reg_ordered_trie),
+        %% Reset the readiness flag as vmq_server_sup does at boot, so a
+        %% later test does not see a stopped ordered trie as ready.
+        persistent_term:put({subscribe_trie_ready, vmq_reg_ordered_trie}, 0)
+    end.
+
+wait_until_reg_view_ready(RegView, 0) ->
+    {error, {not_ready, RegView}};
+wait_until_reg_view_ready(RegView, N) ->
+    case persistent_term:get({subscribe_trie_ready, RegView}, 0) of
+        1 ->
+            ok;
+        _ ->
+            timer:sleep(100),
+            wait_until_reg_view_ready(RegView, N - 1)
+    end.
+
+prefix_filter_removal(Config) ->
+    enable_on_publish(),
+    enable_on_subscribe(),
+    vmq_test_utils:reset_tables(),
+    LongFilter = "prefix/+/+",
+    ShortFilter = "prefix/+",
+    PubTopic = "prefix/a/b",
+    Connack = mqtt5_v4compat:gen_connack(success, Config),
+    ConnectLong = mqtt5_v4compat:gen_connect("prefix-long", [{keepalive, 60}], Config),
+    {ok, LongSocket} = mqtt5_v4compat:do_client_connect(ConnectLong, Connack, [], Config),
+    ok = gen_tcp:send(LongSocket, mqtt5_v4compat:gen_subscribe(1, LongFilter, 0, Config)),
+    ok = mqtt5_v4compat:expect_packet(LongSocket, "suback", mqtt5_v4compat:gen_suback(1, 0, Config), Config),
+    %% A second client adds the shorter filter, then removes it, once by
+    %% unsubscribing and once by disconnecting.
+    ConnectShort = mqtt5_v4compat:gen_connect("prefix-short", [{keepalive, 60}], Config),
+    {ok, ShortSocket} = mqtt5_v4compat:do_client_connect(ConnectShort, Connack, [], Config),
+    ok = gen_tcp:send(ShortSocket, mqtt5_v4compat:gen_subscribe(2, ShortFilter, 0, Config)),
+    ok = mqtt5_v4compat:expect_packet(ShortSocket, "suback", mqtt5_v4compat:gen_suback(2, 0, Config), Config),
+    ok = gen_tcp:send(ShortSocket, mqtt5_v4compat:gen_unsubscribe(3, ShortFilter, Config)),
+    ok = mqtt5_v4compat:expect_packet(ShortSocket, "unsuback", mqtt5_v4compat:gen_unsuback(3, Config), Config),
+    ok = publish_and_expect(LongSocket, PubTopic, Config),
+    ok = gen_tcp:send(ShortSocket, mqtt5_v4compat:gen_subscribe(4, ShortFilter, 0, Config)),
+    ok = mqtt5_v4compat:expect_packet(ShortSocket, "suback", mqtt5_v4compat:gen_suback(4, 0, Config), Config),
+    ok = gen_tcp:send(ShortSocket, mqtt5_v4compat:gen_disconnect(Config)),
+    ok = gen_tcp:close(ShortSocket),
+    ok = publish_and_expect(LongSocket, PubTopic, Config),
+    disable_on_publish(),
+    disable_on_subscribe(),
+    ok = gen_tcp:close(LongSocket).
+
+publish_and_expect(SubSocket, PubTopic, Config) ->
+    Publish = mqtt5_v4compat:gen_publish(PubTopic, 0, <<"message">>, [], Config),
+    Connect = mqtt5_v4compat:gen_connect("prefix-pub", [{keepalive, 60}], Config),
+    Connack = mqtt5_v4compat:gen_connack(success, Config),
+    {ok, PubSocket} = mqtt5_v4compat:do_client_connect(Connect, Connack, [], Config),
+    ok = gen_tcp:send(PubSocket, Publish),
+    ok = gen_tcp:send(PubSocket, mqtt5_v4compat:gen_disconnect(Config)),
+    ok = gen_tcp:close(PubSocket),
+    mqtt5_v4compat:expect_packet(SubSocket, "publish", Publish, Config).
 
 not_allowed_publish_close_qos0_mqtt_3_1(_) ->
     Connect = packet:gen_connect("pattern-sub-test", [{keepalive, 60}]),
@@ -896,6 +1028,7 @@ message_expiry_interval(_) ->
     enable_on_publish(),
     enable_on_subscribe(),
     enable_on_message_drop(),
+    ExpiredBefore = vmq_metrics:counter_val(queue_message_expired),
 
     %% set up subscriber
     SubConnect = packetv5:gen_connect("message-expiry-sub", [{keepalive, 60},
@@ -954,13 +1087,71 @@ message_expiry_interval(_) ->
     {error, timeout} = gen_tcp:recv(SubSocket1, 0, 500),
 
     %% check that a message was really expired:
-    1 = vmq_metrics:counter_val(queue_message_expired),
+    ExpiredAfter = vmq_metrics:counter_val(queue_message_expired),
+    true = ExpiredAfter =:= ExpiredBefore + 1,
 
     ok = gen_tcp:close(SubSocket1),
 
     disable_on_publish(),
     disable_on_subscribe(),
     disable_on_message_drop().
+
+message_expiry_while_waiting_for_receive_maximum(_) ->
+    enable_on_publish(),
+    enable_on_subscribe(),
+    enable_on_message_drop(),
+
+    Topic = <<"message/expiry/receive-maximum">>,
+    Connack = packetv5:gen_connack(?M5_CONNACK_ACCEPT),
+    SubConnect = packetv5:gen_connect("message-expiry-receive-max-sub",
+                                      [{keepalive, 60},
+                                       {properties, #{p_receive_max => 1}}]),
+    {ok, SubSocket} = packetv5:do_client_connect(SubConnect, Connack, []),
+    Subscribe = packetv5:gen_subscribe(1, [packetv5:gen_subtopic(Topic, 1)], #{}),
+    ok = gen_tcp:send(SubSocket, Subscribe),
+    ok = packetv5:expect_frame(SubSocket, packetv5:gen_suback(1, [1], #{})),
+
+    PubConnect = packetv5:gen_connect("message-expiry-receive-max-pub", [{keepalive, 60}]),
+    {ok, PubSocket} = packetv5:do_client_connect(PubConnect, Connack, []),
+
+    %% Leave the first message unacknowledged so that the expiring message
+    %% waits in the session FSM behind the client's Receive Maximum.
+    ok = publish_qos1(PubSocket, Topic, <<"blocking-expired">>, 1, #{}),
+    {ok, #mqtt5_publish{message_id = BlockingExpired}, <<>>} =
+        packetv5:receive_frame(SubSocket),
+    ok = publish_qos1(PubSocket, Topic, <<"expired">>, 2,
+                      #{p_message_expiry_interval => 1}),
+    timer:sleep(1100),
+    ok = gen_tcp:send(SubSocket, packetv5:gen_puback(BlockingExpired)),
+    {error, timeout} = gen_tcp:recv(SubSocket, 0, 500),
+
+    %% A message which has not expired must carry its remaining lifetime,
+    %% including the time spent waiting in the session FSM.
+    ok = publish_qos1(PubSocket, Topic, <<"blocking-decrement">>, 3, #{}),
+    {ok, #mqtt5_publish{message_id = BlockingDecrement}, <<>>} =
+        packetv5:receive_frame(SubSocket),
+    ok = publish_qos1(PubSocket, Topic, <<"decremented">>, 4,
+                      #{p_message_expiry_interval => 60}),
+    timer:sleep(1100),
+    ok = gen_tcp:send(SubSocket, packetv5:gen_puback(BlockingDecrement)),
+    {ok, #mqtt5_publish{message_id = DecrementedMid,
+                        payload = <<"decremented">>,
+                        properties = #{p_message_expiry_interval := Remaining}}, <<>>} =
+        packetv5:receive_frame(SubSocket),
+    true = Remaining < 60,
+    ok = gen_tcp:send(SubSocket, packetv5:gen_puback(DecrementedMid)),
+
+    ok = gen_tcp:close(PubSocket),
+    ok = gen_tcp:close(SubSocket),
+    disable_on_publish(),
+    disable_on_subscribe(),
+    disable_on_message_drop().
+
+publish_qos1(Socket, Topic, Payload, Mid, Properties) ->
+    Publish = packetv5:gen_publish(Topic, 1, Payload,
+                                   [{mid, Mid}, {properties, Properties}]),
+    ok = gen_tcp:send(Socket, Publish),
+    packetv5:expect_frame(Socket, packetv5:gen_puback(Mid)).
 
 publish_c2b_topic_alias(_Config) ->
     enable_on_publish(),
@@ -1003,6 +1194,38 @@ publish_c2b_topic_alias(_Config) ->
     disable_on_publish(),
     disable_on_subscribe(),
     ok.
+
+publish_c2b_invalid_topic_alias(_Config) ->
+    Cases = [
+        {0, 1, "disabled"},
+        {3, 0, "zero"},
+        {3, 4, "over-maximum"}
+    ],
+    lists:foreach(
+        fun({Max, AliasId, Suffix}) ->
+            {ok, _} = vmq_server_cmd:set_config(topic_alias_max_client, Max),
+            Connect = packetv5:gen_connect("publish-c2b-invalid-topic-alias-" ++ Suffix, [
+                {keepalive, 60}
+            ]),
+            ConnackProps =
+                case Max of
+                    0 -> #{};
+                    _ -> #{p_topic_alias_max => Max}
+                end,
+            Connack = packetv5:gen_connack(0, ?M5_CONNACK_ACCEPT, ConnackProps),
+            {ok, Socket} = packetv5:do_client_connect(Connect, Connack, []),
+            Publish = packetv5:gen_publish("alias/topic", 1, <<"invalid alias">>, [
+                {mid, 1}, {properties, #{p_topic_alias => AliasId}}
+            ]),
+
+            ok = gen_tcp:send(Socket, Publish),
+            {ok, #mqtt5_disconnect{
+                reason_code = ?M5_TOPIC_ALIAS_INVALID, properties = #{}
+            }, <<>>} = packetv5:receive_frame(Socket),
+            {error, closed} = gen_tcp:recv(Socket, 0, 1000)
+        end,
+        Cases
+    ).
 
 publish_b2c_topic_alias(Config) ->
     enable_on_publish(),
@@ -1123,6 +1346,8 @@ not_allowed_properties(_Config) ->
  
     Pub = packetv5:gen_publish(<<"bla">>, 0, <<"message">>, [{properties, #{p_server_ref => [1]}}]),
     ok = gen_tcp:send(PubSocket, Pub),
+    Disconnect = packetv5:gen_disconnect(?M5_MALFORMED_PACKET, #{}),
+    ok = packetv5:expect_frame(PubSocket, Disconnect),
     {error, closed} = gen_tcp:recv(PubSocket, 0, 1000).
   
 
@@ -1149,11 +1374,10 @@ max_packet_size(Config) ->
     PubConnack = packetv5:gen_connack(0, ?M5_CONNACK_ACCEPT, #{}),
     {ok, PubSocket} = packetv5:do_client_connect(PubConnect, PubConnack, []),
 
-    % checks that the user property of a publish message is stripped in
-    % case the message would be larger than specified maximum packet
-    % size [MQTT-3.4.2-3]
+    % checks that the complete application message is discarded rather
+    % than stripping its user property [MQTT-3.1.2-25, MQTT-3.3.2-17]
     ok = gen_tcp:send(PubSocket, Pub),
-    ok = packetv5:expect_frame(SubSocket, ReducedPub),
+    {error, timeout} = gen_tcp:recv(SubSocket, 0, 1000),
 
     % checks that the message is discarded in case the message would be
     % larger than specified maximum packet size [MQTT-3.1.2-25]
@@ -1165,6 +1389,61 @@ max_packet_size(Config) ->
     disable_on_publish(),
     disable_on_subscribe(),
     disable_on_message_drop(),
+    ok.
+
+max_packet_size_does_not_consume_receive_max(Config) ->
+    enable_on_publish(),
+    enable_on_subscribe(),
+    {ok, _} = vmq_server_cmd:set_config(topic_alias_max_broker, 1),
+    SubClientId = vmq_cth:ustr(Config) ++ "-sub",
+    PubClientId = vmq_cth:ustr(Config) ++ "-pub",
+    Topic = list_to_binary(vmq_cth:utopic(Config)),
+    SmallPubIn = packetv5:gen_publish(Topic, 1, <<"ok">>, [{mid, 3}]),
+    SmallPubOut = packetv5:gen_publish(
+        Topic, 1, <<"ok">>, [{mid, 1}, {properties, #{p_topic_alias => 1}}]
+    ),
+    MaxPacketSize = iolist_size(SmallPubOut),
+    SubConnect = packetv5:gen_connect(
+        SubClientId,
+        [
+            {keepalive, 60},
+            {properties, #{
+                p_receive_max => 2,
+                p_max_packet_size => MaxPacketSize,
+                p_topic_alias_max => 1
+            }}
+        ]
+    ),
+    Connack = packetv5:gen_connack(0, ?M5_CONNACK_ACCEPT, #{}),
+    {ok, SubSocket} = packetv5:do_client_connect(SubConnect, Connack, []),
+    Subscribe = packetv5:gen_subscribe(77, [packetv5:gen_subtopic(Topic, 1)], #{}),
+    ok = gen_tcp:send(SubSocket, Subscribe),
+    ok = packetv5:expect_frame(SubSocket, packetv5:gen_suback(77, [1], #{})),
+
+    PubConnect = packetv5:gen_connect(PubClientId, [{keepalive, 60}]),
+    {ok, PubSocket} = packetv5:do_client_connect(PubConnect, Connack, []),
+    LargePayload = binary:copy(<<"x">>, MaxPacketSize),
+    lists:foreach(
+        fun(MsgId) ->
+            LargePub = packetv5:gen_publish(Topic, 1, LargePayload, [{mid, MsgId}]),
+            ok = gen_tcp:send(PubSocket, LargePub),
+            ok = packetv5:expect_frame(PubSocket, packetv5:gen_puback(MsgId))
+        end,
+        [1, 2]
+    ),
+    {error, timeout} = gen_tcp:recv(SubSocket, 0, 1000),
+
+    % The discarded messages must not fill the subscriber's receive maximum window.
+    ok = gen_tcp:send(PubSocket, SmallPubIn),
+    ok = packetv5:expect_frame(PubSocket, packetv5:gen_puback(3)),
+    % The dropped messages must not establish a topic alias the client never received.
+    ok = packetv5:expect_frame(SubSocket, SmallPubOut),
+    ok = gen_tcp:send(SubSocket, packetv5:gen_puback(1)),
+
+    ok = gen_tcp:close(PubSocket),
+    ok = gen_tcp:close(SubSocket),
+    disable_on_publish(),
+    disable_on_subscribe(),
     ok.
 
 direct_plugin_exports_test_subinfo(Cfg) ->
@@ -1189,7 +1468,16 @@ direct_plugin_exports_test_subinfo(Cfg) ->
         fun(T, MustBePresent) ->
                 Subscribers = vmq_reg_trie:fold({"", ClientId(self())},
                                                 T, fun(E,_From,Acc) -> [E|Acc] end, []),
-                IsPresent = lists:member({{"", ClientId(self())}, 0}, Subscribers),
+                IsPresent = lists:any(
+                    fun
+                        ({{"", ClientIdBin}, 0}) -> ClientIdBin =:= ClientId(self());
+                        ({{"", ClientIdBin}, {0, _Opts}}) -> ClientIdBin =:= ClientId(self());
+                        ({{"", ClientIdBin}, 0, _QPid}) -> ClientIdBin =:= ClientId(self());
+                        ({{"", ClientIdBin}, {0, _Opts}, _QPid}) -> ClientIdBin =:= ClientId(self());
+                        (_) -> false
+                    end,
+                    Subscribers
+                ),
                 MustBePresent =:= IsPresent
         end,
     vmq_cluster_test_utils:wait_until(fun() -> TestSub(WTopic, true) end, 100, 10),
@@ -1232,7 +1520,14 @@ direct_plugin_exports_test(Cfg) ->
         fun(T, MustBePresent) ->
                 Subscribers = vmq_reg_trie:fold({"", ClientId(self())},
                                                 T, fun(E,_From,Acc) -> [E|Acc] end, []),
-                IsPresent = lists:member({{"", ClientId(self())}, 0}, Subscribers),
+                IsPresent = lists:any(
+                    fun
+                        ({{"", ClientIdBin}, 0}) -> ClientIdBin =:= ClientId(self());
+                        ({{"", ClientIdBin}, 0, _QPid}) -> ClientIdBin =:= ClientId(self());
+                        (_) -> false
+                    end,
+                    Subscribers
+                ),
                 MustBePresent =:= IsPresent
         end,
     vmq_cluster_test_utils:wait_until(fun() -> TestSub(WTopic, true) end, 100, 10),
@@ -1269,9 +1564,11 @@ direct_plugin_exports_test(Cfg) ->
 hook_auth_on_subscribe(_, _, _) -> ok.
 hook_auth_on_publish(_, _, _, _, _, _) -> ok.
 hook_on_message_drop(_, Promise, max_packet_size_exceeded) ->
-    {_QoS, _Topic, <<"large enough to be discarded publish">> = _Payload, _Props} = Promise(),
+    {_QoS, _Topic, Payload, _Props} = Promise(),
+    true = lists:member(Payload, [<<"publish">>, <<"large enough to be discarded publish">>]),
     ok;
-hook_on_message_drop({"", <<"message-expiry-sub">>}, _, expired) -> ok.
+hook_on_message_drop({"", <<"message-expiry-sub">>}, _, expired) -> ok;
+hook_on_message_drop({"", <<"message-expiry-receive-max-sub">>}, _, expired) -> ok.
 
 hook_on_client_offline(SubscriberId) ->
     ?CLIENT_OFFLINE_EVENT_SRV ! {on_client_offline, SubscriberId}.

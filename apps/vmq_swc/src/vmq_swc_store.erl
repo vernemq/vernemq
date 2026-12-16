@@ -27,11 +27,12 @@
     read/2,
     fold_values/4,
     subscribe/3,
+    subscribe/4,
     dump/1,
 
     process_batch/2,
 
-    lock/1,
+    lock/2,
 
     remote_sync_missing/3,
     rpc_sync_missing/3,
@@ -49,6 +50,8 @@
     watermark/1,
     remote_watermark/2,
     rpc_watermark/1,
+    remote_init_sync/2,
+    rpc_init_sync/1,
 
     update_watermark/3,
     jump_old_clocks/2,
@@ -69,8 +72,14 @@
     set_nodeclock/2,
     init_and_reset_dkm/1,
     set_init_sync_by_groupname/2,
+    prepare_snapshot_bootstrap/1,
+    prepare_snapshot_bootstrap/2,
+    prepare_snapshot_repair/2,
+    get_bootstrap_peer/1,
+    get_snapshot_kind/1,
     set_broadcast_by_groupname/2,
     get_init_sync/1,
+    get_init_sync_state/1,
     reset_iterator_by_groupname/1
 ]).
 
@@ -101,15 +110,27 @@
     sync_lock,
     auto_gc :: boolean(),
     periodic_gc :: boolean(),
-    subscriptions = #{},
+    subscriptions = #{} :: map(),
     broadcast_enabled :: boolean(),
     init_sync :: boolean(),
-    iterator = undefined
+    bootstrap_clock = undefined :: undefined | nodeclock(),
+    bootstrap_peer = undefined :: undefined | peer(),
+    snapshot_kind = undefined :: undefined | initial_sync | stale_repair,
+    iterator = undefined,
+    restart_snapshot_on_unlock = false,
+    pending_db_write = undefined,
+    deferred_calls = [],
+    db_write_seq = 0
 }).
 
 %-define(DBG_OP(Str, Format), io:format(Str, Format)).
 -define(DBG_OP(_Str, _Format), ok).
 -define(RETAIN_DB, {vmq, retain}).
+-define(SUBSCRIBER_DB, {vmq, subscriber}).
+-define(INIT_SYNC_KEY, <<"ISY">>).
+-define(BOOTSTRAP_KEY, <<"IBS">>).
+-define(BOOTSTRAP_PEER_KEY, <<"IBP">>).
+-define(SNAPSHOT_KIND_KEY, <<"IBK">>).
 
 start_link(#swc_config{store = StoreName} = Config) ->
     gen_server:start_link({local, StoreName}, ?MODULE, [Config], []).
@@ -175,44 +196,128 @@ fold_values(Config, Fun, Acc, FullPrefix) ->
         ) -> any()
     )
 ) -> ok.
-subscribe(#swc_config{store = StoreName}, FullPrefix, ConvertFun) ->
-    gen_server:call(StoreName, {subscribe, FullPrefix, ConvertFun, self()}, infinity).
+subscribe(#swc_config{} = Config, FullPrefix, ConvertFun) ->
+    subscribe(Config, FullPrefix, ConvertFun, []).
+
+-spec subscribe(
+    config(),
+    key_prefix(),
+    fun(
+        (
+            {updated, key_prefix(), key_suffix(), [value()], [value()]}
+            | {deleted, key_prefix(), key_suffix(), [value()]}
+        ) -> any()
+    ),
+    list()
+) -> ok.
+subscribe(#swc_config{store = StoreName}, FullPrefix, ConvertFun, Opts) ->
+    Pid = self(),
+    subs_reg_upsert(StoreName, FullPrefix, Pid, ConvertFun, Opts),
+    case whereis(StoreName) of
+        undefined ->
+            %% Store isn't running yet, need to retry.
+            catch gen_server:cast(StoreName, {subscribe, FullPrefix, ConvertFun, Pid, Opts}),
+            _ = spawn(fun() -> retry_subscribe(StoreName, FullPrefix, ConvertFun, Pid, Opts) end),
+            ok;
+        _ ->
+            Res =
+                catch gen_server:call(
+                    StoreName, {subscribe, FullPrefix, ConvertFun, Pid, Opts}, 200
+                ),
+            case Res of
+                ok ->
+                    ok;
+                _ ->
+                    catch gen_server:cast(
+                        StoreName, {subscribe, FullPrefix, ConvertFun, Pid, Opts}
+                    ),
+                    ok
+            end
+    end.
+
+retry_subscribe(StoreName, FullPrefix, ConvertFun, Pid, Opts) ->
+    retry_subscribe(StoreName, FullPrefix, ConvertFun, Pid, Opts, 40).
+
+retry_subscribe(_StoreName, _FullPrefix, _ConvertFun, _Pid, _Opts, 0) ->
+    ok;
+retry_subscribe(StoreName, FullPrefix, ConvertFun, Pid, Opts, N) ->
+    case whereis(StoreName) of
+        undefined ->
+            timer:sleep(50),
+            retry_subscribe(StoreName, FullPrefix, ConvertFun, Pid, Opts, N - 1);
+        _ ->
+            Res =
+                catch gen_server:call(
+                    StoreName, {subscribe, FullPrefix, ConvertFun, Pid, Opts}, 200
+                ),
+            case Res of
+                ok ->
+                    ok;
+                _ ->
+                    catch gen_server:cast(
+                        StoreName, {subscribe, FullPrefix, ConvertFun, Pid, Opts}
+                    ),
+                    ok
+            end
+    end.
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %%% Sync API, used by vmq_swc_exchange_fsm
 
--spec lock(config()) -> ok | {error, atom()}.
-lock(#swc_config{store = StoreName}) ->
-    gen_server:call(StoreName, {lock, self()}, infinity).
+-spec lock(config(), pid()) -> ok | {error, atom()}.
+lock(#swc_config{store = StoreName}, OwnerPid) ->
+    gen_server:call(StoreName, {lock, OwnerPid}, fast_call_timeout()).
 
--spec remote_sync_missing(config(), peer(), [dot()]) -> [{db_key(), object()}].
+-spec remote_sync_missing(config(), peer(), [dot()]) -> [{db_key(), object()}] | {error, timeout}.
 remote_sync_missing(
     #swc_config{group = SwcGroup, transport = TMod, peer = {OriginPeer, _Actor}}, RemotePeer, Dots
 ) ->
-    TMod:rpc(SwcGroup, RemotePeer, ?MODULE, rpc_sync_missing, [OriginPeer, Dots]).
+    TMod:rpc(
+        SwcGroup, RemotePeer, ?MODULE, rpc_sync_missing, [OriginPeer, Dots], sync_call_timeout()
+    ).
 
 -spec rpc_sync_missing(peer(), [dot()], config()) -> [{db_key(), object()}].
 rpc_sync_missing(OriginPeer, Dots, #swc_config{store = StoreName}) ->
-    gen_server:call(StoreName, {sync_missing, OriginPeer, Dots}, infinity).
+    gen_server:call(StoreName, {sync_missing, OriginPeer, Dots}, sync_call_timeout()).
 
 -spec remote_sync_missing_init(config(), peer(), integer(), db_key() | 'first') ->
     {'first', list()}
     | {'last', integer(), [object()]}
-    | {db_key(), object()}.
+    | {db_key(), object()}
+    | {error, timeout}.
 remote_sync_missing_init(
     #swc_config{group = SwcGroup, transport = TMod, peer = {OriginPeer, _Actor}},
     RemotePeer,
     BatchSize,
     FirstKey
 ) ->
-    TMod:rpc(SwcGroup, RemotePeer, ?MODULE, rpc_sync_missing_init, [OriginPeer, BatchSize, FirstKey]).
+    TMod:rpc(
+        SwcGroup,
+        RemotePeer,
+        ?MODULE,
+        rpc_sync_missing_init,
+        [OriginPeer, BatchSize, FirstKey],
+        sync_call_timeout()
+    ).
+
+remote_init_sync(
+    #swc_config{group = SwcGroup, transport = TMod}, RemotePeer
+) ->
+    TMod:rpc(
+        SwcGroup, RemotePeer, ?MODULE, rpc_init_sync, [], fast_call_timeout()
+    ).
+
+rpc_init_sync(#swc_config{} = Config) ->
+    get_init_sync(Config).
 
 -spec rpc_sync_missing_init(peer(), integer(), db_key() | 'first', config()) ->
     {'first', list()}
     | {'last', integer(), [object()]}
     | {db_key(), object()}.
 rpc_sync_missing_init(OriginPeer, BatchSize, FirstKey, #swc_config{store = StoreName}) ->
-    gen_server:call(StoreName, {sync_missing_init, OriginPeer, BatchSize, FirstKey}, infinity).
+    gen_server:call(
+        StoreName, {sync_missing_init, OriginPeer, BatchSize, FirstKey}, sync_call_timeout()
+    ).
 
 -spec sync_repair(
     config(), [{db_key(), object()}], peer(), nodeclock(), false | {true, watermark()}
@@ -227,7 +332,7 @@ sync_repair(
     gen_server:call(
         StoreName,
         {sync_repair, LocalNodeId, RemotePeer, RemoteClock, MissingObjects, LastBatch},
-        infinity
+        sync_call_timeout()
     ).
 
 sync_repair_init(
@@ -240,22 +345,22 @@ sync_repair_init(
     gen_server:call(
         StoreName,
         {sync_repair_init, LocalNodeId, RemotePeer, RemoteClock, MissingObjects, LastBatch},
-        30000
+        sync_call_timeout()
     ).
 
 -spec node_clock(config()) -> nodeclock().
 node_clock(#swc_config{store = StoreName}) ->
-    gen_server:call(StoreName, get_node_clock, infinity).
+    gen_server:call(StoreName, get_node_clock, fast_call_timeout()).
 node_clock_by_storename(StoreName) ->
-    gen_server:call(StoreName, get_node_clock, infinity).
+    gen_server:call(StoreName, get_node_clock, fast_call_timeout()).
 watermark_by_storename(StoreName) ->
-    gen_server:call(StoreName, get_watermark, infinity).
+    gen_server:call(StoreName, get_watermark, fast_call_timeout()).
 set_nodeclock(StoreName, NodeClock) ->
     gen_server:call(StoreName, {set_node_clock, NodeClock}, infinity).
 
--spec remote_node_clock(config(), peer()) -> nodeclock().
+-spec remote_node_clock(config(), peer()) -> nodeclock() | {error, timeout}.
 remote_node_clock(#swc_config{group = SwcGroup, transport = TMod}, RemotePeer) ->
-    TMod:rpc(SwcGroup, RemotePeer, ?MODULE, rpc_node_clock, []).
+    TMod:rpc(SwcGroup, RemotePeer, ?MODULE, rpc_node_clock, [], sync_call_timeout()).
 
 -spec rpc_node_clock(config()) -> nodeclock().
 rpc_node_clock(#swc_config{} = Config) ->
@@ -266,9 +371,9 @@ watermark(Config) ->
     Watermark = get_watermark(Config),
     Watermark.
 
--spec remote_watermark(config(), peer()) -> watermark().
+-spec remote_watermark(config(), peer()) -> watermark() | {error, timeout}.
 remote_watermark(#swc_config{group = SwcGroup, transport = TMod}, RemotePeer) ->
-    TMod:rpc(SwcGroup, RemotePeer, ?MODULE, rpc_watermark, []).
+    TMod:rpc(SwcGroup, RemotePeer, ?MODULE, rpc_watermark, [], sync_call_timeout()).
 
 -spec rpc_watermark(config()) -> watermark().
 rpc_watermark(#swc_config{} = Config) ->
@@ -276,7 +381,9 @@ rpc_watermark(#swc_config{} = Config) ->
 
 -spec update_watermark(config(), peer(), nodeclock()) -> ok.
 update_watermark(#swc_config{store = StoreName, peer = Peer}, RemotePeer, RemoteNodeClock) ->
-    gen_server:call(StoreName, {update_watermark, Peer, RemotePeer, RemoteNodeClock}, infinity).
+    gen_server:call(
+        StoreName, {update_watermark, Peer, RemotePeer, RemoteNodeClock}, sync_call_timeout()
+    ).
 
 -spec rpc_broadcast(peer(), any(), config()) -> ok.
 rpc_broadcast(FromPeer, Msg, #swc_config{store = StoreName} = _Config) ->
@@ -314,12 +421,35 @@ sanitize_old_local_entries_by_storename(StoreName) ->
 init_and_reset_dkm(#swc_config{store = StoreName} = _Config) ->
     gen_server:cast(StoreName, init_dkm).
 
-get_init_sync(#swc_config{store = StoreName} = _Config) ->
-    gen_server:call(StoreName, get_init_sync).
+get_init_sync(#swc_config{group = Group} = _Config) ->
+    persistent_term:get(init_sync_key(Group), true).
+
+get_init_sync_state(#swc_config{group = Group} = _Config) ->
+    {
+        persistent_term:get(init_sync_key(Group), true),
+        persistent_term:get(snapshot_kind_key(Group), undefined)
+    }.
 
 set_init_sync_by_groupname(Group, InitSync) when is_boolean(InitSync) ->
     StoreName = list_to_atom("vmq_swc_store_" ++ atom_to_list(Group)),
-    gen_server:call(StoreName, {set_init_sync, InitSync}).
+    Res = gen_server:call(StoreName, {set_init_sync, InitSync}, fast_call_timeout()),
+    persistent_term:put(init_sync_key(Group), InitSync),
+    Res.
+
+prepare_snapshot_bootstrap(Config) ->
+    prepare_snapshot_bootstrap(Config, undefined).
+
+prepare_snapshot_bootstrap(#swc_config{store = StoreName}, Peer) ->
+    gen_server:call(StoreName, {prepare_snapshot_bootstrap, Peer}, fast_call_timeout()).
+
+prepare_snapshot_repair(#swc_config{store = StoreName}, Peer) ->
+    gen_server:call(StoreName, {prepare_snapshot_repair, Peer}, fast_call_timeout()).
+
+get_bootstrap_peer(#swc_config{store = StoreName}) ->
+    gen_server:call(StoreName, get_bootstrap_peer, fast_call_timeout()).
+
+get_snapshot_kind(#swc_config{group = Group}) ->
+    persistent_term:get(snapshot_kind_key(Group), undefined).
 
 set_broadcast_by_groupname(Group, IsBroadcastEnabled) when
     is_boolean(IsBroadcastEnabled)
@@ -372,13 +502,43 @@ init([
     %  IsBroadcastEnabled = application:get_env(vmq_swc, enable_broadcast, true),
     IsAutoGc = application:get_env(vmq_swc, auto_gc, true),
     IsPeriodicGc = application:get_env(vmq_swc, periodic_gc, true),
-    Init = vmq_swc_db:get(Config, default, <<"ISY">>, []),
-    Init1 =
-        case Init of
+    BootstrapInProgress =
+        case vmq_swc_db:get(Config, default, ?BOOTSTRAP_KEY, []) of
             not_found -> false;
-            {ok, Res} -> binary_to_term(Res)
+            {ok, BootstrapRes} -> binary_to_term(BootstrapRes)
+        end,
+    SnapshotKind =
+        case {BootstrapInProgress, vmq_swc_db:get(Config, default, ?SNAPSHOT_KIND_KEY, [])} of
+            {true, not_found} -> initial_sync;
+            {true, {ok, SnapshotKindRes}} -> snapshot_kind(binary_to_term(SnapshotKindRes));
+            _ -> undefined
+        end,
+    BootstrapPeer =
+        case vmq_swc_db:get(Config, default, ?BOOTSTRAP_PEER_KEY, []) of
+            not_found -> undefined;
+            {ok, BootstrapPeerRes} -> binary_to_term(BootstrapPeerRes)
+        end,
+    Init1 =
+        case BootstrapInProgress of
+            true ->
+                %% A partially imported snapshot must always be resumed. In
+                %% particular, changing init_sync_procedure to false must not
+                %% expose the partial store as initialized after a restart.
+                false;
+            false ->
+                case application:get_env(vmq_swc, init_sync_procedure, false) of
+                    false ->
+                        true;
+                    true ->
+                        case vmq_swc_db:get(Config, default, ?INIT_SYNC_KEY, []) of
+                            not_found -> false;
+                            {ok, InitRes} -> binary_to_term(InitRes)
+                        end
+                end
         end,
     vmq_swc_group_coordinator:group_initialized(Group, Init1),
+    persistent_term:put(init_sync_key(Group), Init1),
+    persistent_term:put(snapshot_kind_key(Group), SnapshotKind),
     IsBroadcastEnabled =
         case Init1 of
             false -> false;
@@ -432,7 +592,7 @@ init([
             [] -> {node(), <<"initial">>};
             [{old_actor, OLD_SWC_Actor}] -> {node(), OLD_SWC_Actor}
         end,
-    State = set_peers(Members2, #state{
+    State0 = set_peers(Members2, #state{
         id = SWC_ID,
         old_id = OLD_SWC_ID,
         peers = [],
@@ -444,10 +604,87 @@ init([
         auto_gc = IsAutoGc,
         periodic_gc = IsPeriodicGc,
         broadcast_enabled = IsBroadcastEnabled,
-        init_sync = Init1
+        init_sync = Init1,
+        bootstrap_peer = BootstrapPeer,
+        snapshot_kind = SnapshotKind
     }),
-    {ok, State}.
+    State1 = restore_subscriptions(StoreName, State0),
+    case {Init1, BootstrapPeer} of
+        {false, Peer} when is_atom(Peer), Peer =/= undefined ->
+            self() ! resume_snapshot_bootstrap;
+        _ ->
+            ok
+    end,
+    {ok, State1}.
 
+handle_call({lock, OwnerPid}, _From, #state{id = Id, sync_lock = SyncLock} = State0) ->
+    {Peer, _Actor} = Id,
+    case node(OwnerPid) == Peer of
+        true when SyncLock == undefined ->
+            MRef = monitor(process, OwnerPid),
+            Lock = {OwnerPid, MRef},
+            {reply, ok, State0#state{sync_lock = Lock}};
+        true ->
+            {reply, {error, already_locked}, State0};
+        false ->
+            {reply, {error, invalid_lock_request}, State0}
+    end;
+handle_call(get_node_clock, _From, #state{nodeclock = NodeClock} = State) ->
+    {reply, NodeClock, State};
+handle_call(get_watermark, _From, #state{watermark = Watermark} = State) ->
+    {reply, Watermark, State};
+handle_call(get_init_sync, _From, State) ->
+    {reply, State#state.init_sync, State};
+handle_call(get_bootstrap_peer, _From, State) ->
+    {reply, State#state.bootstrap_peer, State};
+handle_call(
+    Request, From, #state{pending_db_write = Pending, deferred_calls = Deferred} = State
+) when
+    Pending =/= undefined
+->
+    {noreply, State#state{deferred_calls = Deferred ++ [{call, Request, From}]}};
+handle_call(
+    {prepare_snapshot_bootstrap, Peer},
+    _From,
+    #state{id = Id, group = Group, config = Config, nodeclock = NodeClock} = State
+) ->
+    case (map_size(NodeClock) =:= 1) andalso (swc_node:get(Id, NodeClock) =:= {1, 0}) of
+        true ->
+            %% This is persisted before cluster membership changes, ensuring
+            %% that broadcasts cannot expose an empty joining store as ready.
+            ok = db_write(
+                Config,
+                snapshot_in_progress_db_ops(initial_sync) ++
+                    [
+                        {?DB_DEFAULT, ?BOOTSTRAP_PEER_KEY, term_to_binary(Peer)},
+                        {?DB_DEFAULT, ?INIT_SYNC_KEY, term_to_binary(false)}
+                    ]
+            ),
+            persistent_term:put(init_sync_key(Group), false),
+            persistent_term:put(snapshot_kind_key(Group), initial_sync),
+            vmq_swc_group_coordinator:group_initialized(Group, false),
+            {reply, ok, State#state{
+                init_sync = false,
+                broadcast_enabled = false,
+                bootstrap_clock = undefined,
+                bootstrap_peer = Peer,
+                snapshot_kind = initial_sync,
+                iterator = undefined
+            }};
+        false ->
+            {reply, {error, non_empty_store}, State}
+    end;
+handle_call(
+    {prepare_snapshot_repair, Peer},
+    _From,
+    #state{peers = Peers} = State0
+) ->
+    case proplists:is_defined(Peer, Peers) of
+        true ->
+            {reply, ok, activate_snapshot_repair(Peer, State0)};
+        false ->
+            {reply, {error, not_member}, State0}
+    end;
 handle_call(
     {batch, Batch},
     _From,
@@ -495,24 +732,12 @@ handle_call(
     db_write(Config, [UpdateNodeClock_DBOp | DbOps]),
     r_o_w_cache_clear(Config),
     {reply, ok, cache_node_clock(State1)};
-handle_call(
-    {subscribe, FullPrefix, ConvertFun, Pid}, _From, #state{subscriptions = Subs0} = State0
-) ->
-    SubsForPrefix = maps:get(FullPrefix, Subs0, []),
-    Subs1 = maps:put(FullPrefix, [{Pid, ConvertFun} | SubsForPrefix], Subs0),
-    {reply, ok, State0#state{subscriptions = Subs1}};
-handle_call({lock, OwnerPid}, _From, #state{id = Id, sync_lock = SyncLock} = State0) ->
-    {Peer, _Actor} = Id,
-    case node(OwnerPid) == Peer of
-        true when SyncLock == undefined ->
-            MRef = monitor(process, OwnerPid),
-            Lock = {OwnerPid, MRef},
-            {reply, ok, State0#state{sync_lock = Lock}};
-        true ->
-            {reply, {error, already_locked}, State0};
-        false ->
-            {reply, {error, invalid_lock_request}, State0}
-    end;
+handle_call({subscribe, FullPrefix, ConvertFun, Pid}, _From, State0) ->
+    State1 = upsert_subscription(FullPrefix, Pid, ConvertFun, [], State0),
+    {reply, ok, State1};
+handle_call({subscribe, FullPrefix, ConvertFun, Pid, Opts}, _From, State0) ->
+    State1 = upsert_subscription(FullPrefix, Pid, ConvertFun, Opts, State0),
+    {reply, ok, State1};
 handle_call({sync_missing, _OriginPeer, Dots}, From, #state{config = Config} = State0) ->
     spawn_link(
         fun() ->
@@ -585,13 +810,9 @@ handle_call(
     {noreply, State0};
 handle_call(get_dkm, _From, #state{dotkeymap = DKM} = State) ->
     {reply, DKM, State};
-handle_call(get_node_clock, _From, #state{nodeclock = NodeClock} = State) ->
-    {reply, NodeClock, State};
 handle_call({set_node_clock, NodeClock}, _From, #state{config = Config} = State) ->
     vmq_swc_db:put(Config, ?DB_DEFAULT, <<"BVV">>, term_to_binary(NodeClock)),
     {reply, ok, State#state{nodeclock = NodeClock}};
-handle_call(get_watermark, _From, #state{watermark = Watermark} = State) ->
-    {reply, Watermark, State};
 handle_call(reset_itr, _From, State) ->
     {reply, ok, State#state{iterator = undefined}};
 handle_call(
@@ -606,72 +827,23 @@ handle_call(
     {reply, ok, State0#state{watermark = Watermark}};
 handle_call(
     {sync_repair, _OriginPeer, RemotePeer, RemoteNodeClock, MissingObjects, LastBatch},
-    _From,
+    From,
     #state{config = Config} = State0
 ) ->
-    RemoteActor = vmq_swc_peer_service_manager:get_actor_for_peer(RemotePeer),
-    {DbOps, State1} = fill_strip_save_batch(MissingObjects, RemoteNodeClock, State0),
-    State2 =
-        case LastBatch of
-            false ->
-                UpdateNodeClock_DBop = update_nodeclock_db_op(State1#state.nodeclock),
-                db_write(Config, lists:reverse([UpdateNodeClock_DBop | DbOps])),
-                State1;
-            {true, RemoteWatermark} ->
-                NodeClock0 = sync_clocks(
-                    {RemotePeer, RemoteActor}, RemoteNodeClock, State1#state.nodeclock
-                ),
-                Watermark = update_watermark_after_sync(
-                    State1#state.watermark,
-                    RemoteWatermark,
-                    State1#state.id,
-                    {RemotePeer, RemoteActor},
-                    NodeClock0,
-                    RemoteNodeClock
-                ),
-                UpdateNodeClock_DBop = update_nodeclock_db_op(NodeClock0),
-                UpdateWatermark_DBop = update_watermark_db_op(Watermark),
-                db_write(
-                    Config, lists:reverse([UpdateNodeClock_DBop, UpdateWatermark_DBop | DbOps])
-                ),
-                incremental_gc(State1#state{watermark = Watermark, nodeclock = NodeClock0})
-        end,
-    {reply, ok, cache_node_clock(State2)};
+    {DbOps, State1} = sync_repair_db_ops(
+        repair, RemotePeer, RemoteNodeClock, MissingObjects, LastBatch, State0
+    ),
+    {noreply, start_async_db_write(Config, DbOps, From, ok, cache_node_clock(State1))};
 handle_call(
     {sync_repair_init, _OriginPeer, RemotePeer, RemoteNodeClock, MissingObjects, LastBatch},
-    _From,
+    From,
     #state{config = Config, dotkeymap = _DKM} = State0
 ) ->
     ?LOG_DEBUG("Initial SYNC REPAIR running from RemotePeer ~p~n", [RemotePeer]),
-    RemoteActor = vmq_swc_peer_service_manager:get_actor_for_peer(RemotePeer),
-    {DbOps, State1} = fill_strip_save_batch(MissingObjects, RemoteNodeClock, State0),
-
-    State2 =
-        case LastBatch of
-            false ->
-                UpdateNodeClock_DBop = update_nodeclock_db_op(State1#state.nodeclock),
-                db_write(Config, [UpdateNodeClock_DBop | DbOps]),
-                State1;
-            {true, RemoteWatermark} ->
-                NodeClock0 = sync_clocks(
-                    {RemotePeer, RemoteActor}, RemoteNodeClock, State1#state.nodeclock
-                ),
-                Watermark = update_watermark_after_sync(
-                    State1#state.watermark,
-                    RemoteWatermark,
-                    State1#state.id,
-                    {RemotePeer, RemoteActor},
-                    NodeClock0,
-                    RemoteNodeClock
-                ),
-                UpdateNodeClock_DBop = update_nodeclock_db_op(NodeClock0),
-                UpdateWatermark_DBop = update_watermark_db_op(Watermark),
-                db_write(
-                    Config, [UpdateNodeClock_DBop, UpdateWatermark_DBop | DbOps]
-                ),
-                incremental_gc(State1#state{watermark = Watermark, nodeclock = NodeClock0})
-        end,
-    {reply, ok, cache_node_clock(State2)};
+    {DbOps, State1} = sync_repair_db_ops(
+        init_repair, RemotePeer, RemoteNodeClock, MissingObjects, LastBatch, State0
+    ),
+    {noreply, start_async_db_write(Config, DbOps, From, ok, cache_node_clock(State1))};
 handle_call(nodeclock, _, #state{nodeclock = NodeClock} = State) ->
     {reply, NodeClock, State};
 handle_call(do_gc, _, #state{id = Id, nodeclock = NodeClock, config = Config} = State0) ->
@@ -685,14 +857,17 @@ handle_call(dump_dotkeymap, _, #state{dotkeymap = DKM} = State) ->
     {reply, vmq_swc_dkm:dump(DKM), State};
 handle_call({set_broadcast, IsBroadcastEnabled}, _From, State) ->
     {reply, ok, State#state{broadcast_enabled = IsBroadcastEnabled}};
-handle_call({set_init_sync, Synced}, _From, State) ->
+handle_call({set_init_sync, Synced}, _From, #state{group = Group} = State) ->
+    persistent_term:put(init_sync_key(Group), Synced),
     {reply, ok, State#state{init_sync = Synced}};
-handle_call(get_init_sync, _From, State) ->
-    {reply, State#state.init_sync, State};
 handle_call(Request, From, State) ->
     ?LOG_ERROR("Replica ~p: Received invalid call ~p from ~p", [State#state.group, Request, From]),
     {reply, {error, wrong_request}, State}.
 
+handle_cast(Request, #state{pending_db_write = Pending, deferred_calls = Deferred} = State) when
+    Pending =/= undefined
+->
+    {noreply, State#state{deferred_calls = Deferred ++ [{cast, Request}]}};
 handle_cast({set_group_members, UpdatedPeerList}, State) ->
     {noreply, set_peers(UpdatedPeerList, State)};
 handle_cast(
@@ -706,17 +881,29 @@ handle_cast(
                 false ->
                     {noreply, State0};
                 true ->
-                    {DbOps, #state{nodeclock = NodeClock} = State1} =
-                        lists:foldl(
-                            fun(Object, Acc) ->
-                                process_replicate_op(Object, Acc)
-                            end,
-                            {[], State0},
-                            Objects
-                        ),
-                    UpdateNodeClock_DBOp = update_nodeclock_db_op(NodeClock),
-                    db_write(Config, [UpdateNodeClock_DBOp | DbOps]),
-                    {noreply, cache_node_clock(State1)}
+                    case objects_exceed_clock_gap(Objects, State0#state.nodeclock) of
+                        true ->
+                            ?LOG_WARNING(
+                                "Replica ~p: broadcast from ~p exceeds the safe clock gap; "
+                                "starting stale snapshot repair",
+                                [State0#state.group, FromPeer]
+                            ),
+                            State1 = activate_snapshot_repair(FromPeer, State0),
+                            State2 = restart_exchange_for_snapshot(State1),
+                            {noreply, State2};
+                        false ->
+                            {DbOps, #state{nodeclock = NodeClock} = State1} =
+                                lists:foldl(
+                                    fun(Object, Acc) ->
+                                        process_replicate_op(Object, Acc)
+                                    end,
+                                    {[], State0},
+                                    Objects
+                                ),
+                            UpdateNodeClock_DBOp = update_nodeclock_db_op(NodeClock),
+                            db_write(Config, [UpdateNodeClock_DBOp | DbOps]),
+                            {noreply, cache_node_clock(State1)}
+                    end
             end;
         false ->
             % drop broadcast
@@ -769,10 +956,54 @@ handle_cast(
 handle_cast(init_dkm, #state{config = Config} = State) ->
     DKM = init_dotkeymap(Config),
     {noreply, State#state{dotkeymap = DKM}};
+handle_cast({subscribe, FullPrefix, ConvertFun, Pid}, State0) ->
+    State1 = upsert_subscription(FullPrefix, Pid, ConvertFun, [], State0),
+    {noreply, State1};
+handle_cast({subscribe, FullPrefix, ConvertFun, Pid, Opts}, State0) ->
+    State1 = upsert_subscription(FullPrefix, Pid, ConvertFun, Opts, State0),
+    {noreply, State1};
 handle_cast(Request, State) ->
     ?LOG_ERROR("Replica ~p: Received invalid cast ~p", [State#state.group, Request]),
     {noreply, State}.
 
+handle_info(
+    {async_db_write_done, Seq, Result},
+    #state{pending_db_write = {Seq, MRef, _Pid, From, Reply}} = State
+) ->
+    demonitor(MRef, [flush]),
+    case Result of
+        ok ->
+            gen_server:reply(From, Reply),
+            {noreply, drain_deferred_calls(State#state{pending_db_write = undefined})};
+        {error, Reason} ->
+            ?LOG_ERROR("Replica ~p: async SWC store DB write failed due to ~p", [
+                State#state.group, Reason
+            ]),
+            {stop, Reason, State#state{pending_db_write = undefined}}
+    end;
+handle_info(
+    {'DOWN', MRef, process, Pid, Reason},
+    #state{pending_db_write = {_Seq, MRef, Pid, From, _Reply}} = State
+) ->
+    gen_server:reply(From, {error, Reason}),
+    ?LOG_ERROR("Replica ~p: async SWC store DB write worker exited due to ~p", [
+        State#state.group, Reason
+    ]),
+    {stop, Reason, State#state{pending_db_write = undefined}};
+handle_info(
+    {'DOWN', MRef, process, Pid, _Info},
+    #state{sync_lock = {Pid, MRef}, restart_snapshot_on_unlock = Restart} = State
+) ->
+    State1 = State#state{sync_lock = undefined, restart_snapshot_on_unlock = false},
+    case Restart of
+        true -> self() ! resume_snapshot_bootstrap;
+        false -> ok
+    end,
+    {noreply, State1};
+handle_info(Info, #state{pending_db_write = Pending, deferred_calls = Deferred} = State) when
+    Pending =/= undefined
+->
+    {noreply, State#state{deferred_calls = Deferred ++ [{info, Info}]}};
 handle_info({prune_leaving, Leaving}, #state{dotkeymap = DKM} = State) ->
     lists:map(fun(L) -> vmq_swc_dkm:enforce_prune_for_peer(DKM, L) end, Leaving),
     {noreply, State};
@@ -783,11 +1014,65 @@ handle_info(do_gc, #state{id = Id, nodeclock = NodeClock, config = Config} = Sta
     State1 = incremental_gc(State0#state{watermark = Watermark}),
     erlang:send_after(application:get_env(vmq_swc, gc_interval, 15000), self(), do_gc),
     {noreply, State1};
+handle_info(
+    {sync_with, Peer},
+    #state{init_sync = false, bootstrap_peer = BootstrapPeer} = State
+) when BootstrapPeer =/= undefined, Peer =/= BootstrapPeer ->
+    %% A snapshot bootstrap must never mix batches from different peers.
+    {noreply, State};
 handle_info({sync_with, Peer}, #state{config = Config} = State) ->
     %% only used for testing purposes
     vmq_swc_exchange_sup:start_exchange(
         Config, Peer, application:get_env(vmq_swc, sync_timeout, 60000)
     ),
+    {noreply, State};
+handle_info(
+    {start_snapshot_bootstrap, Members},
+    #state{config = Config, init_sync = false, bootstrap_peer = Peer} = State
+) when is_atom(Peer), Peer =/= undefined ->
+    case lists:member(Peer, Members) of
+        true ->
+            vmq_swc_exchange_sup:start_exchange(
+                Config, Peer, application:get_env(vmq_swc, sync_timeout, 60000)
+            );
+        false ->
+            ignore
+    end,
+    {noreply, State};
+handle_info({start_snapshot_bootstrap, _Members}, State) ->
+    {noreply, State};
+handle_info(
+    resume_snapshot_bootstrap,
+    #state{config = Config, bootstrap_peer = Peer, peers = Peers} = State
+) when is_atom(Peer), Peer =/= undefined ->
+    case proplists:is_defined(Peer, Peers) of
+        true ->
+            vmq_swc_exchange_sup:start_exchange(
+                Config, Peer, application:get_env(vmq_swc, sync_timeout, 60000)
+            );
+        false ->
+            ignore
+    end,
+    {noreply, State};
+handle_info(
+    sync,
+    #state{
+        config = Config,
+        init_sync = false,
+        sync_lock = undefined,
+        bootstrap_peer = Peer,
+        peers = Peers
+    } = State
+) when is_atom(Peer), Peer =/= undefined ->
+    case proplists:is_defined(Peer, Peers) andalso lists:member(Peer, nodes()) of
+        true ->
+            vmq_swc_exchange_sup:start_exchange(
+                Config, Peer, application:get_env(vmq_swc, sync_timeout, 60000)
+            );
+        false ->
+            ignore
+    end,
+    maybe_schedule_sync(),
     {noreply, State};
 handle_info(sync, #state{config = Config, sync_lock = undefined, peers = Peers} = State) ->
     case random_peer(proplists:get_keys(Peers), fun(N) -> lists:member(N, nodes()) end) of
@@ -806,8 +1091,6 @@ handle_info(sync, #state{config = Config, sync_lock = undefined, peers = Peers} 
 handle_info(sync, State) ->
     maybe_schedule_sync(),
     {noreply, State};
-handle_info({'DOWN', MRef, process, Pid, _Info}, #state{sync_lock = {Pid, MRef}} = State) ->
-    {noreply, State#state{sync_lock = undefined}};
 handle_info(Info, State) ->
     ?LOG_ERROR("Replica ~p: Received invalid info ~p", [State#state.group, Info]),
     {noreply, State}.
@@ -822,6 +1105,230 @@ code_change(_, _, State) ->
     {ok, State}.
 
 %% INTERNAL
+
+sync_call_timeout() ->
+    application:get_env(vmq_swc, sync_timeout, 60000).
+
+fast_call_timeout() ->
+    application:get_env(vmq_swc, fast_call_timeout, 5000).
+
+init_sync_key(Group) ->
+    {?MODULE, init_sync, Group}.
+
+snapshot_kind_key(Group) ->
+    {?MODULE, snapshot_kind, Group}.
+
+start_async_db_write(Config, DbOps, From, Reply, #state{db_write_seq = Seq0} = State) ->
+    Seq = Seq0 + 1,
+    StorePid = self(),
+    {Pid, MRef} = spawn_monitor(fun() ->
+        Result =
+            try
+                db_write_batches(Config, DbOps)
+            catch
+                Class:Reason:Stack ->
+                    {error, {Class, Reason, Stack}}
+            end,
+        StorePid ! {async_db_write_done, Seq, Result}
+    end),
+    State#state{pending_db_write = {Seq, MRef, Pid, From, Reply}, db_write_seq = Seq}.
+
+drain_deferred_calls(#state{deferred_calls = []} = State) ->
+    State;
+drain_deferred_calls(#state{deferred_calls = [{call, Request, From} | Rest]} = State0) ->
+    State1 = State0#state{deferred_calls = Rest},
+    case handle_call(Request, From, State1) of
+        {reply, Reply, State2} ->
+            gen_server:reply(From, Reply),
+            drain_deferred_calls(State2);
+        {noreply, State2} ->
+            State2
+    end;
+drain_deferred_calls(#state{deferred_calls = [{cast, Request} | Rest]} = State0) ->
+    State1 = State0#state{deferred_calls = Rest},
+    case handle_cast(Request, State1) of
+        {noreply, State2} ->
+            drain_deferred_calls(State2)
+    end;
+drain_deferred_calls(#state{deferred_calls = [{info, Info} | Rest]} = State0) ->
+    State1 = State0#state{deferred_calls = Rest},
+    case handle_info(Info, State1) of
+        {noreply, State2} ->
+            drain_deferred_calls(State2);
+        {stop, Reason, State2} ->
+            exit({async_db_write_deferred_info_failed, Reason, State2})
+    end.
+
+sync_repair_db_ops(RepairType, RemotePeer, RemoteNodeClock, MissingObjects, LastBatch, State0) ->
+    RemoteActor = vmq_swc_peer_service_manager:get_actor_for_peer(RemotePeer),
+    {DbOps, State1} =
+        case RepairType of
+            repair -> fill_strip_save_batch(MissingObjects, RemoteNodeClock, State0);
+            init_repair -> fill_strip_save_batch_init(MissingObjects, RemoteNodeClock, State0)
+        end,
+    case LastBatch of
+        false ->
+            case RepairType of
+                repair ->
+                    UpdateNodeClock_DBop = update_nodeclock_db_op(State1#state.nodeclock),
+                    {[sync_repair_db_ops(RepairType, [UpdateNodeClock_DBop | DbOps])], State1};
+                init_repair ->
+                    %% Snapshot objects are durable after every batch, but the
+                    %% imported clock must not become durable until the complete
+                    %% snapshot has been applied. Otherwise a restart could
+                    %% claim knowledge of objects which were never imported.
+                    SnapshotDbOps = snapshot_in_progress_db_ops(
+                        snapshot_kind(State1#state.snapshot_kind)
+                    ),
+                    {[SnapshotDbOps, DbOps], State1}
+            end;
+        {true, RemoteWatermark} ->
+            RepairNodeClock = repair_nodeclock(RepairType, State1),
+            NodeClock0 = sync_clocks(
+                {RemotePeer, RemoteActor}, RemoteNodeClock, RepairNodeClock
+            ),
+            Watermark = update_watermark_after_sync(
+                State1#state.watermark,
+                RemoteWatermark,
+                State1#state.id,
+                {RemotePeer, RemoteActor},
+                NodeClock0,
+                RemoteNodeClock
+            ),
+            UpdateNodeClock_DBop = update_nodeclock_db_op(NodeClock0),
+            UpdateWatermark_DBop = update_watermark_db_op(Watermark),
+            persistent_term:put(snapshot_kind_key(State1#state.group), undefined),
+            State2 = State1#state{
+                watermark = Watermark,
+                nodeclock = NodeClock0,
+                bootstrap_clock = undefined,
+                bootstrap_peer = undefined,
+                snapshot_kind = undefined
+            },
+            CompletionDbOps = bootstrap_completion_db_ops(RepairType),
+            RepairDbOps = sync_repair_db_ops(RepairType, [
+                UpdateNodeClock_DBop, UpdateWatermark_DBop | CompletionDbOps ++ DbOps
+            ]),
+            {GcDbOps, State3} = incremental_gc_db_ops(State2),
+            {
+                repair_db_batches(
+                    RepairType,
+                    snapshot_kind(State1#state.snapshot_kind),
+                    RepairDbOps,
+                    GcDbOps
+                ),
+                State3
+            }
+    end.
+
+sync_repair_db_ops(repair, DbOps) ->
+    lists:reverse(DbOps);
+sync_repair_db_ops(init_repair, DbOps) ->
+    DbOps.
+
+repair_nodeclock(repair, #state{nodeclock = NodeClock}) ->
+    NodeClock;
+repair_nodeclock(init_repair, #state{bootstrap_clock = BootstrapClock}) ->
+    BootstrapClock.
+
+snapshot_in_progress_db_ops(Kind) ->
+    [
+        {?DB_DEFAULT, ?BOOTSTRAP_KEY, term_to_binary(true)},
+        {?DB_DEFAULT, ?SNAPSHOT_KIND_KEY, term_to_binary(Kind)}
+    ].
+
+bootstrap_completion_db_ops(repair) ->
+    [];
+bootstrap_completion_db_ops(init_repair) ->
+    [
+        {?DB_DEFAULT, ?INIT_SYNC_KEY, term_to_binary(true)},
+        {?DB_DEFAULT, ?BOOTSTRAP_KEY, ?DELETED},
+        {?DB_DEFAULT, ?BOOTSTRAP_PEER_KEY, ?DELETED},
+        {?DB_DEFAULT, ?SNAPSHOT_KIND_KEY, ?DELETED}
+    ].
+
+activate_snapshot_repair(
+    Peer,
+    #state{group = Group, config = Config} = State0
+) ->
+    %% Persist the source before starting the exchange. If the node or store
+    %% restarts, the same partition resumes from the same current member.
+    ok = db_write(
+        Config,
+        snapshot_in_progress_db_ops(stale_repair) ++
+            [
+                {?DB_DEFAULT, ?BOOTSTRAP_PEER_KEY, term_to_binary(Peer)},
+                {?DB_DEFAULT, ?INIT_SYNC_KEY, term_to_binary(false)}
+            ]
+    ),
+    persistent_term:put(init_sync_key(Group), false),
+    persistent_term:put(snapshot_kind_key(Group), stale_repair),
+    vmq_swc_group_coordinator:group_initialized(Group, false),
+    State0#state{
+        init_sync = false,
+        broadcast_enabled = false,
+        bootstrap_clock = undefined,
+        bootstrap_peer = Peer,
+        snapshot_kind = stale_repair,
+        iterator = undefined
+    }.
+
+restart_exchange_for_snapshot(#state{sync_lock = undefined} = State) ->
+    self() ! resume_snapshot_bootstrap,
+    State;
+restart_exchange_for_snapshot(#state{sync_lock = {ExchangePid, _MRef}} = State) ->
+    %% The running exchange captured the pre-repair initialization state and
+    %% must not persist an ordinary repair batch after this transition.
+    exit(ExchangePid, stale_snapshot_repair),
+    State#state{restart_snapshot_on_unlock = true}.
+
+objects_exceed_clock_gap(Objects, NodeClock) ->
+    MaxGap = application:get_env(vmq_swc, max_clock_gap, 1_000_000),
+    lists:any(
+        fun({_SKey, {Values, _Context}}) ->
+            maps:fold(
+                fun({Id, Counter}, _Value, Exceeds) ->
+                    Exceeds orelse dot_exceeds_clock_gap(Id, Counter, NodeClock, MaxGap)
+                end,
+                false,
+                Values
+            )
+        end,
+        Objects
+    ).
+
+dot_exceeds_clock_gap(Id, Counter, NodeClock, MaxGap) ->
+    {Base, Bitmap} = swc_node:get(Id, NodeClock),
+    (not dot_is_known(Counter, Base, Bitmap)) andalso Counter - Base > MaxGap.
+
+dot_is_known(Counter, Base, _Bitmap) when Counter =< Base ->
+    true;
+dot_is_known(Counter, Base, Bitmap) ->
+    Offset = Counter - Base - 1,
+    BitmapWidth = byte_size(binary:encode_unsigned(Bitmap)) * 8,
+    case Offset >= BitmapWidth of
+        true -> false;
+        false -> ((Bitmap bsr Offset) band 1) =:= 1
+    end.
+
+snapshot_kind(undefined) ->
+    initial_sync;
+snapshot_kind(Kind) when Kind =:= initial_sync; Kind =:= stale_repair ->
+    Kind.
+
+repair_db_batches(repair, _SnapshotKind, RepairDbOps, GcDbOps) ->
+    [RepairDbOps, GcDbOps];
+repair_db_batches(init_repair, SnapshotKind, RepairDbOps, GcDbOps) ->
+    %% DKM and object data can use different backends, so write the durable
+    %% marker first rather than relying on one cross-backend atomic batch.
+    [snapshot_in_progress_db_ops(SnapshotKind), RepairDbOps, GcDbOps].
+
+db_write_batches(_Config, []) ->
+    ok;
+db_write_batches(Config, [DbOps | Rest]) ->
+    ok = db_write(Config, DbOps),
+    db_write_batches(Config, Rest).
+
 set_peers(
     NewPeers,
     #state{id = Id, config = Config, nodeclock = LocalClock0, watermark = WM0} =
@@ -830,13 +1337,14 @@ set_peers(
     OldPeers = swc_node:ids(LocalClock0),
     AddedPeers = NewPeers -- OldPeers,
     LeftPeers = OldPeers -- NewPeers,
+    MissingWatermarkPeers = NewPeers -- swc_watermark:peers(WM0),
 
     ?LOG_DEBUG("vmq_swc_store:set_peers/2: AddedPeers ~p~n", [AddedPeers]),
     ?LOG_DEBUG("vmq_swc_store:set_peers/2: LeftPeers ~p~n", [LeftPeers]),
 
     {NodeClock, Watermark} =
-        case {AddedPeers, LeftPeers} of
-            {[], []} ->
+        case {AddedPeers, LeftPeers, MissingWatermarkPeers} of
+            {[], [], []} ->
                 {LocalClock0, WM0};
             _ ->
                 %% Ensure the node clock contains all required peers
@@ -973,13 +1481,22 @@ fill_strip_save_batch(
     RemoteNodeClock,
     #state{config = #swc_config{store = _StoreName} = Config, nodeclock = NodeClock0} = State0
 ) ->
+    {NodeClock1, RealMissing} = fill_sync_batch(
+        MissingObjects, RemoteNodeClock, NodeClock0, NodeClock0, Config
+    ),
+    % save the synced objects and strip their causal history
+    State1 = State0#state{nodeclock = NodeClock1},
+    FinalDBOps = strip_save_batch(RealMissing, [], State1, sync_resp, nil),
+    {FinalDBOps, State1}.
+
+fill_sync_batch(MissingObjects, RemoteNodeClock, LocalFillClock, NodeClock0, Config) ->
     {NodeClock1, RealMissing} =
         lists:foldl(
             fun({SKey, Obj}, {NodeClockAcc0, AccRealMissing0} = Acc) ->
                 % fill the object with the sending node clock
                 FilledObj = swc_kv:fill(Obj, RemoteNodeClock),
                 % get the local object corresponding to the received object and fill the causal history
-                {D1, _} = Local = swc_kv:fill(get_obj_for_key(Config, SKey), NodeClock0),
+                {D1, _} = Local = swc_kv:fill(get_obj_for_key(Config, SKey), LocalFillClock),
                 % synchronize / merge the remote and local object
                 {D2, _} = Synced = swc_kv:sync(FilledObj, Local),
                 % filter out the object that is not missing after all
@@ -996,10 +1513,29 @@ fill_strip_save_batch(
             {NodeClock0, []},
             MissingObjects
         ),
-    % save the synced objects and strip their causal history
-    State1 = State0#state{nodeclock = NodeClock1},
-    FinalDBOps = strip_save_batch(RealMissing, [], State1, sync_resp, nil),
-    {FinalDBOps, State1}.
+    {NodeClock1, RealMissing}.
+
+fill_strip_save_batch_init(
+    MissingObjects,
+    RemoteNodeClock,
+    #state{nodeclock = LocalNodeClock, bootstrap_clock = BootstrapClock0} = State0
+) ->
+    %% A snapshot represents all causal knowledge in RemoteNodeClock, including
+    %% objects which have already been deleted and whose DKM entries no longer
+    %% exist. Use that clock as the in-memory basis while importing the snapshot
+    %% so an arbitrarily high first object does not create a sparse bitmap.
+    BootstrapClock1 =
+        case BootstrapClock0 of
+            undefined -> LocalNodeClock;
+            _ -> swc_node:merge(BootstrapClock0, LocalNodeClock)
+        end,
+    BootstrapClock2 = swc_node:merge(BootstrapClock1, RemoteNodeClock),
+    {BootstrapClock3, RealMissing} = fill_sync_batch(
+        MissingObjects, RemoteNodeClock, LocalNodeClock, BootstrapClock2, State0#state.config
+    ),
+    WorkState = State0#state{nodeclock = BootstrapClock3},
+    DbOps = strip_save_batch(RealMissing, [], WorkState, sync_resp, nil),
+    {DbOps, State0#state{bootstrap_clock = BootstrapClock3}}.
 
 strip_save_batch([], DBOps, _State, _DbgCategory, _OriginPid) ->
     DBOps;
@@ -1042,21 +1578,145 @@ strip_save_batch(
 event(Type, SKey, NewObj, OldObj, #state{subscriptions = Subscriptions}, OriginPid) ->
     {FullPrefix, Key} = sext:decode(SKey),
     OldValues = swc_kv:values(OldObj),
-    SubsForPrefix = maps:get(FullPrefix, Subscriptions, []),
-    lists:foreach(
+    SubsForPrefix = maps:get(FullPrefix, Subscriptions, #{}),
+    maps:foreach(
         fun
-            ({Pid, _}) when (FullPrefix == ?RETAIN_DB) andalso (Pid == OriginPid) ->
-                % When originator is vmq_retain_srv of this node, then the
-                % RETAIN_DB is already up-to-date. In this case we must skip the feedback notification event
-                % to prevent corrupting the RETAIN_DB. (= avoid overwriting possible newer updates)
-                skip;
-            ({Pid, ConvertFun}) when Type == deleted ->
-                Pid ! ConvertFun({deleted, FullPrefix, Key, OldValues});
-            ({Pid, ConvertFun}) when Type == updated ->
-                Pid ! ConvertFun({updated, FullPrefix, Key, OldValues, swc_kv:values(NewObj)})
+            (Pid, _) when (FullPrefix == ?RETAIN_DB) andalso (Pid == OriginPid) ->
+                %% When originator is vmq_retain_srv of this node, then the
+                %% RETAIN_DB is already up-to-date. In this case we must skip the feedback notification event
+                %% to prevent corrupting the RETAIN_DB. (= avoid overwriting possible newer updates)
+                ok;
+            (Pid, {ConvertFun, Opts}) when FullPrefix == ?SUBSCRIBER_DB, Type == deleted ->
+                case skip_local_feedback(OriginPid, Opts) of
+                    true ->
+                        ok;
+                    false ->
+                        safe_deliver_event(Pid, ConvertFun, {deleted, FullPrefix, Key, OldValues})
+                end;
+            (Pid, {ConvertFun, Opts}) when FullPrefix == ?SUBSCRIBER_DB, Type == updated ->
+                case skip_local_feedback(OriginPid, Opts) of
+                    true ->
+                        ok;
+                    false ->
+                        safe_deliver_event(
+                            Pid,
+                            ConvertFun,
+                            {updated, FullPrefix, Key, OldValues, swc_kv:values(NewObj)}
+                        )
+                end;
+            (Pid, {ConvertFun, _Opts}) when Type == deleted ->
+                safe_deliver_event(Pid, ConvertFun, {deleted, FullPrefix, Key, OldValues});
+            (Pid, {ConvertFun, _Opts}) when Type == updated ->
+                safe_deliver_event(
+                    Pid,
+                    ConvertFun,
+                    {updated, FullPrefix, Key, OldValues, swc_kv:values(NewObj)}
+                );
+            (Pid, ConvertFun) when Type == deleted ->
+                safe_deliver_event(Pid, ConvertFun, {deleted, FullPrefix, Key, OldValues});
+            (Pid, ConvertFun) when Type == updated ->
+                safe_deliver_event(
+                    Pid,
+                    ConvertFun,
+                    {updated, FullPrefix, Key, OldValues, swc_kv:values(NewObj)}
+                )
         end,
         SubsForPrefix
     ).
+
+skip_local_feedback(OriginPid, Opts) ->
+    OriginPid =/= nil andalso proplists:get_value(skip_local_feedback, Opts, false) == true.
+
+safe_deliver_event(Pid, ConvertFun, Event) ->
+    try
+        %% so that ConvertFun does not crash the store
+        Pid ! ConvertFun(Event)
+    catch
+        Class:Reason:Stack ->
+            ?LOG_WARNING(
+                "swc_store event subscriber ~p failed with ~p:~p. dropping event", [
+                    Pid, Class, Reason
+                ]
+            ),
+            ?LOG_DEBUG("swc_store event subscriber ~p stacktrace: ~p", [Pid, Stack]),
+            ok
+    end.
+
+subs_reg_key(StoreName, FullPrefix, Pid) ->
+    {StoreName, FullPrefix, Pid}.
+
+subs_reg_upsert(StoreName, FullPrefix, Pid, ConvertFun, Opts) ->
+    try
+        ets:insert(?SUBS_REGISTRY, {subs_reg_key(StoreName, FullPrefix, Pid), {ConvertFun, Opts}})
+    catch
+        Class:Reason ->
+            ?LOG_WARNING(
+                "swc_store failed to insert internal subscriber to ETS (~p/~p): store=~p prefix=~p pid=~p",
+                [Class, Reason, StoreName, FullPrefix, Pid]
+            ),
+            ok
+    end.
+
+subs_reg_delete(StoreName, FullPrefix, Pid) ->
+    try
+        ets:delete(?SUBS_REGISTRY, subs_reg_key(StoreName, FullPrefix, Pid))
+    catch
+        Class:Reason ->
+            ?LOG_WARNING(
+                "swc_store failed to delete internal subscriber from ETS (~p/~p): store=~p prefix=~p pid=~p",
+                [Class, Reason, StoreName, FullPrefix, Pid]
+            ),
+            ok
+    end.
+
+subs_reg_match_store(StoreName) ->
+    try
+        ets:match_object(?SUBS_REGISTRY, {{StoreName, '_', '_'}, '_'})
+    catch
+        Class:Reason ->
+            ?LOG_WARNING(
+                "swc_store failed to read internal subscriber from ETS (~p/~p): store=~p",
+                [Class, Reason, StoreName]
+            ),
+            []
+    end.
+
+restore_subscriptions(StoreName, State0) ->
+    Entries = subs_reg_match_store(StoreName),
+    {Reg1, Dead} =
+        lists:foldl(
+            fun({{_Store, FullPrefix, Pid}, Subscription}, {Acc, DeadAcc}) ->
+                case is_process_alive(Pid) of
+                    true ->
+                        PrefixMap0 = maps:get(FullPrefix, Acc, #{}),
+                        PrefixMap1 = maps:put(
+                            Pid, normalize_subscription(Subscription), PrefixMap0
+                        ),
+                        {maps:put(FullPrefix, PrefixMap1, Acc), DeadAcc};
+                    false ->
+                        {Acc, [{FullPrefix, Pid} | DeadAcc]}
+                end
+            end,
+            {#{}, []},
+            Entries
+        ),
+    lists:foreach(fun({FullPrefix, Pid}) -> subs_reg_delete(StoreName, FullPrefix, Pid) end, Dead),
+    State0#state{subscriptions = Reg1}.
+
+upsert_subscription(
+    FullPrefix, Pid, ConvertFun, Opts, #state{config = #swc_config{store = StoreName}} = State0
+) ->
+    subs_reg_upsert(StoreName, FullPrefix, Pid, ConvertFun, Opts),
+    Subs0 = State0#state.subscriptions,
+    PrefixMap0 = maps:get(FullPrefix, Subs0, #{}),
+    PrefixMap1 = maps:put(Pid, {ConvertFun, Opts}, PrefixMap0),
+    Subs1 = maps:put(FullPrefix, PrefixMap1, Subs0),
+    State0#state{subscriptions = Subs1}.
+
+normalize_subscription({ConvertFun, Opts}) when is_function(ConvertFun), is_list(Opts) ->
+    {ConvertFun, Opts};
+normalize_subscription(ConvertFun) when is_function(ConvertFun) ->
+    {ConvertFun, []}.
 
 process_write_op(
     OriginPid,
@@ -1141,11 +1801,16 @@ get_obj_for_key(Config, SKey) ->
     end.
 
 incremental_gc(
-    #state{config = Config, watermark = Watermark, dotkeymap = DKM, nodeclock = NodeClock} = State
+    #state{config = Config} = State0
 ) ->
-    DBOps = vmq_swc_dkm:prune(DKM, Watermark, [], NodeClock),
+    {DBOps, State} = incremental_gc_db_ops(State0),
     db_write(Config, DBOps),
     State.
+
+incremental_gc_db_ops(
+    #state{watermark = Watermark, dotkeymap = DKM, nodeclock = NodeClock} = State
+) ->
+    {vmq_swc_dkm:prune(DKM, Watermark, [], NodeClock), State}.
 
 % -spec remove_logs_for_peer(config(), dotkeymap(), peer()) -> ok.
 % remove_logs_for_peer(Config, DKM, Peer) ->

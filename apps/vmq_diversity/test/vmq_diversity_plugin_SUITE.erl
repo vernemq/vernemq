@@ -38,6 +38,8 @@ end_per_testcase(_, Config) ->
 
 all() ->
     [auth_on_register_test,
+      auth_on_register_opts_test,
+      auth_on_register_null_opts_test,
      auth_on_register_obf_test,
      auth_on_publish_test,
      auth_on_subscribe_test,
@@ -51,10 +53,12 @@ all() ->
      on_client_offline_test,
      on_client_gone_test,
      on_session_expired_test,
-     auth_on_register_undefined_creds_test,
-     invalid_modifiers_test,
+      auth_hooks_continue_on_script_error_test,
+      auth_on_register_undefined_creds_test,
+      invalid_modifiers_test,
 
      auth_on_register_m5_test,
+      auth_on_register_m5_opts_test,
      auth_on_register_m5_modify_props_test,
      on_register_m5_test,
      on_publish_m5_test,
@@ -82,6 +86,28 @@ auth_on_register_test(_) ->
         [peer(), change_modifiers_id(), username(), password(), true]),
     {ok, [{username, <<"override-username">>}]} = vmq_plugin:all_till_ok(auth_on_register,
                       [peer(), changed_username(), username(), password(), true]).
+
+auth_on_register_opts_test(_) ->
+    ok = vmq_plugin:all_till_ok(auth_on_register, [
+        peer(),
+        {"", <<"listener-info">>},
+        username(),
+        password(),
+        true,
+        #{listener_addr => {127, 0, 0, 1}, listener_port => 1883, listener_type => mqtt,
+          tls_sni => <<"mqtt.example.com">>}
+    ]).
+
+auth_on_register_null_opts_test(_) ->
+    ok = vmq_plugin:all_till_ok(auth_on_register, [
+        peer(),
+        {"", <<"listener-info-nulls">>},
+        username(),
+        password(),
+        true,
+        #{listener_addr => {127, 0, 0, 1}, listener_port => 8883, listener_type => mqtts,
+          tls_sni => undefined}
+    ]).
 
 auth_on_register_obf_test(_) ->
     {encrypted, Password} = credentials_obfuscation:encrypt(<<"test-password">>),
@@ -166,6 +192,39 @@ on_client_gone_test(_) ->
 on_session_expired_test(_) ->
     [next] = vmq_plugin:all(on_session_expired, [allowed_subscriber_id()]).
 
+auth_hooks_continue_on_script_error_test(_) ->
+    Script = code:lib_dir(vmq_diversity) ++ "/test/auth_hooks_offline_db_test.lua",
+    {ok, _} = vmq_diversity:load_script(Script),
+    try
+        next = vmq_diversity_plugin:auth_on_register(
+            peer(), ignored_subscriber_id(), username(), password(), true
+        ),
+        next = vmq_diversity_plugin:auth_on_publish(
+            username(), ignored_subscriber_id(), 1, topic(), payload(), false
+        ),
+        next = vmq_diversity_plugin:auth_on_subscribe(
+            username(), ignored_subscriber_id(), [{topic(), 1}]
+        ),
+        next = vmq_diversity_plugin:auth_on_register_m5(
+            peer(), ignored_subscriber_id(), username(), password(), true, props()
+        ),
+        next = vmq_diversity_plugin:auth_on_publish_m5(
+            username(), ignored_subscriber_id(), 1, topic(), payload(), false, props()
+        ),
+        next = vmq_diversity_plugin:auth_on_subscribe_m5(
+            username(), ignored_subscriber_id(), [{topic(), {1, subopts()}}], props()
+        ),
+        next = vmq_diversity_plugin:on_auth_m5(
+            username(), ignored_subscriber_id(),
+            #{
+                ?P_AUTHENTICATION_METHOD => <<"AUTH_METHOD">>,
+                ?P_AUTHENTICATION_DATA => <<"AUTH_DATA0">>
+            }
+        )
+    after
+        ok = vmq_diversity:unload_script(Script)
+    end.
+
 auth_on_register_undefined_creds_test(_) ->
     Username = undefined,
     Password = undefined,
@@ -192,7 +251,19 @@ auth_on_register_m5_test(_) ->
     {ok, #{subscriber_id := {"override-mountpoint", <<"override-client-id">>}}} = vmq_plugin:all_till_ok(auth_on_register_m5,
                       [peer(), changed_subscriber_id(), username(), password(), true, #{}]),
     {ok, #{username := <<"override-username">>}} = vmq_plugin:all_till_ok(auth_on_register_m5,
-                      [peer(), changed_username(), username(), password(), true, #{}]).
+                       [peer(), changed_username(), username(), password(), true, #{}]).
+
+auth_on_register_m5_opts_test(_) ->
+    ok = vmq_plugin:all_till_ok(auth_on_register_m5, [
+        peer(),
+        {"", <<"listener-info-m5">>},
+        username(),
+        password(),
+        true,
+        #{},
+        #{listener_addr => {127, 0, 0, 1}, listener_port => 1883, listener_type => mqtt,
+          tls_sni => <<"mqtt.example.com">>}
+    ]).
 
 auth_on_register_m5_modify_props_test(_) ->
     WantUserProps = [{<<"k1">>, <<"v1">>},
@@ -228,16 +299,19 @@ auth_on_publish_m5_modify_props_test(_) ->
     Args = [username(), {"", <<"modify_props">>}, 1, topic(), payload(), false,
             #{?P_USER_PROPERTY =>
                   [{<<"k1">>, <<"v1">>},
-                   {<<"k2">>, <<"v2">>}],
+                   {<<"k1">>, <<"v2">>},
+                   {<<"k2">>, <<"v2">>},
+                   {<<"k4">>, <<"v4">>}],
               ?P_CORRELATION_DATA => <<"correlation_data">>,
               ?P_RESPONSE_TOPIC => [<<"response">>,<<"topic">>],
               ?P_PAYLOAD_FORMAT_INDICATOR => utf8,
               ?P_CONTENT_TYPE => <<"content_type">>}],
     ExpProps =
         #{?P_USER_PROPERTY =>
-              [{<<"k1">>, <<"v1">>},
-               {<<"k2">>, <<"v2">>},
-               {<<"k3">>, <<"v3">>}],
+               [{<<"k2">>, <<"v2">>},
+                {<<"k4">>, <<"v4">>},
+                {<<"k1">>, <<"v3">>},
+                {<<"k3">>, <<"v3">>}],
           ?P_CORRELATION_DATA => <<"modified_correlation_data">>,
           ?P_RESPONSE_TOPIC => [<<"modified">>, <<"response">>, <<"topic">>],
           ?P_PAYLOAD_FORMAT_INDICATOR => undefined,
@@ -259,19 +333,22 @@ on_deliver_m5_test(_) ->
     Args = [username(), allowed_subscriber_id(), 1, topic(), payload(), false,
             #{?P_USER_PROPERTY =>
                   [{<<"k1">>, <<"v1">>},
-                   {<<"k2">>, <<"v2">>}],
+                   {<<"k1">>, <<"v2">>},
+                   {<<"k2">>, <<"v2">>},
+                   {<<"k4">>, <<"v4">>}],
               ?P_CORRELATION_DATA => <<"correlation_data">>,
               ?P_RESPONSE_TOPIC => [<<"response">>,<<"topic">>],
               ?P_PAYLOAD_FORMAT_INDICATOR => utf8,
               ?P_CONTENT_TYPE => <<"content_type">>}],
     {ok, #{properties :=
-          #{?P_USER_PROPERTY :=
-                [{<<"k1">>, <<"v1">>},
-                 {<<"k2">>, <<"v2">>},
-                 {<<"k3">>, <<"v3">>}],
-            ?P_CORRELATION_DATA := <<"modified_correlation_data">>,
-            ?P_RESPONSE_TOPIC := [<<"modified">>, <<"response">>,<<"topic">>],
-            ?P_PAYLOAD_FORMAT_INDICATOR := undefined,
+           #{?P_USER_PROPERTY :=
+                 [{<<"k2">>, <<"v2">>},
+                  {<<"k4">>, <<"v4">>},
+                  {<<"k1">>, <<"v3">>},
+                  {<<"k3">>, <<"v3">>}],
+             ?P_CORRELATION_DATA := <<"modified_correlation_data">>,
+             ?P_RESPONSE_TOPIC := [<<"modified">>, <<"response">>,<<"topic">>],
+             ?P_PAYLOAD_FORMAT_INDICATOR := undefined,
             ?P_CONTENT_TYPE := <<"modified_content_type">>}}}
         = vmq_plugin:all_till_ok(on_deliver_m5, Args).
 

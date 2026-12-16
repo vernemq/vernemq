@@ -9,7 +9,8 @@
     properties :: any(),
     expiry_ts ::
         undefined
-        | msg_expiry_ts()
+        | msg_expiry_ts(),
+    qos = 0 :: qos()
 }).
 -type retain_msg() :: #retain_msg{}.
 
@@ -52,7 +53,7 @@
     (msg(), list(), session_ctrl()) ->
         {ok, msg()}
         | {ok, msg(), session_ctrl()}
-        | {error, atom()}
+        | {error, atom() | {atom(), map()}}
 ).
 
 -type reg_view_fold_fun() :: fun(

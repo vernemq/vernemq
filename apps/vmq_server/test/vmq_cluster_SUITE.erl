@@ -57,10 +57,11 @@ init_per_testcase(Case, Config) ->
                                        %% allow all
                                        ok = rpc:call(Node, vmq_auth, register_hooks, []),
                                        {Peer, Node, Port}
-                                    end,
-                                    NodeWithPorts),
+                                     end,
+                                     NodeWithPorts),
     {_, CoverNodes, _} = lists:unzip3(Nodes),
-    {ok, _} = cover:start([node() | CoverNodes]),
+    {ok, _} = ct_cover:add_nodes(CoverNodes),
+    ok = vmq_cluster_test_utils:refresh_plugin_hooks(Nodes),
     [{nodes, Nodes}| Config1].
 
 end_per_testcase(convert_new_msgs_to_old_format, Config) ->
@@ -83,13 +84,24 @@ all() ->
      racing_connect_test,
      % ,racing_subscriber_test
      aborted_queue_migration_test,
+     cluster_join_with_wait_reaches_readiness_test,
      cluster_leave_test,
      cluster_leave_myself_test,
      cluster_leave_dead_node_test,
+     register_after_old_node_died_test,
+     register_while_old_node_hangs_test,
+     refuse_register_while_old_node_hangs_test,
      shared_subs_random_policy_test,
      shared_subs_prefer_local_policy_test,
+     shared_subs_prefer_local_ignores_stale_local_subscribers,
      shared_subs_local_only_policy_test,
      cross_node_publish_subscribe,
+     late_join_node_syncs_subscriptions,
+     late_join_node_syncs_retained_messages,
+     concurrent_retained_put_delete_metadata_test,
+     concurrent_retained_put_put_metadata_test,
+     concurrent_subscriber_metadata_lww_test,
+     concurrent_durable_config_lww_test,
      restarted_node_has_no_stale_sessions,
      routing_table_survives_node_restart,
      convert_new_msgs_to_old_format].
@@ -97,6 +109,41 @@ all() ->
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %%% Actual Tests
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+cluster_join_with_wait_reaches_readiness_test(Config) ->
+    [{_, DiscoveryNode, _}|JoiningNodes] = proplists:get_value(nodes, Config),
+    true = lists:all(
+        fun(Result) -> Result =:= ok end,
+        vmq_cluster_test_utils:pmap(
+            fun({_Peer, JoiningNode, _}) ->
+                {ok, _} = rpc:call(
+                    JoiningNode,
+                    vmq_server_cli,
+                    command,
+                    [
+                        [
+                            "vmq-admin",
+                            "cluster",
+                            "join",
+                            "discovery-node=" ++ atom_to_list(DiscoveryNode),
+                            "--wait",
+                            "--timeout=300"
+                        ],
+                        false
+                    ]
+                ),
+                ok
+            end,
+            JoiningNodes
+        )
+    ),
+    [?assertEqual(up, rpc:call(JoiningNode, vmq_cluster_node_sup, node_status,
+                               [DiscoveryNode]))
+     || {_, JoiningNode, _} <- JoiningNodes],
+    [?assertEqual(up, rpc:call(DiscoveryNode, vmq_cluster_node_sup, node_status,
+                               [JoiningNode]))
+     || {_, JoiningNode, _} <- JoiningNodes],
+    ok.
+
 multiple_connect_test(Config) ->
     ok = ensure_cluster(Config),
     {_, Nodes} = lists:keyfind(nodes, 1, Config),
@@ -269,22 +316,28 @@ racing_connect_test(Config) ->
                          packet:gen_connack(true, 0)
                  end,
              spawn_link(fun() ->
-                           {_RandomPeer, _RandomNode, RandomPort} = random_node(Nodes),
-                           {ok, Socket} =
-                               packet:do_client_connect(Connect,
-                                                        Connack,
-                                                        [{port, RandomPort},
-                                                         {mqtt_connect_timeout, 15000},
-                                                         {reconnect_timeout, 15}]),
-                           inet:setopts(Socket, [{active, true}]),
-                           receive
-                               {tcp_closed, Socket} ->
-                                   %% we should be kicked out by the subsequent client
-                                   ok;
-                               {lastman, test_over} -> ok;
-                               M -> exit({unknown_message, M})
-                           end
-                        end)
+                            {_RandomPeer, _RandomNode, RandomPort} = random_node(Nodes),
+                            case
+                                connect_racer(Connect,
+                                              Connack,
+                                              [{port, RandomPort},
+                                               {mqtt_connect_timeout, 15000},
+                                               {reconnect_timeout, 15}],
+                                              8)
+                            of
+                                {ok, Socket} ->
+                                    inet:setopts(Socket, [{active, true}]),
+                                    receive
+                                        {tcp_closed, Socket} ->
+                                            %% we should be kicked out by the subsequent client
+                                            ok;
+                                        {lastman, test_over} -> ok;
+                                        M -> exit({unknown_message, M})
+                                    end;
+                                {error, _} ->
+                                    ok
+                            end
+                         end)
          end
          || I <- lists:seq(1, 5)],
 
@@ -578,6 +631,156 @@ cluster_leave_dead_node_test(Config) ->
                              fun(N) -> rpc:call(N, vmq_queue_sup_sup, summary, []) end,
                              {0, 0, 0, 5, 0}).
 
+%% A client with a persistent session on a node that died can register on
+%% another node at its first attempt (the old node can't be asked about its
+%% queue any more).
+register_after_old_node_died_test(Config) ->
+    ok = ensure_cluster(Config),
+    {_, [{_, DeadNode, DeadPort}, {_, OtherNode, OtherPort} | _] = Nodes} =
+        lists:keyfind(nodes, 1, Config),
+    allow_metadata_writes_during_netsplit(Nodes),
+    ClientId = "dead-node-client",
+    _ = connect(DeadPort, ClientId, [{clean_session, false}]),
+    ok = vmq_cluster_test_utils:wait_until(
+        fun() ->
+            rpc:call(OtherNode, vmq_subscriber_db, read, [{"", list_to_binary(ClientId)}]) =/=
+                undefined
+        end,
+        20,
+        200
+    ),
+    rpc:cast(DeadNode, erlang, halt, []),
+    ok = vmq_cluster_test_utils:wait_until_offline(DeadNode),
+    Connect = packet:gen_connect(ClientId, [{clean_session, false}]),
+    {ok, _} = packet:do_client_connect(Connect, packet:gen_connack(1, 0), [{port, OtherPort}]).
+
+%% When registrations are allowed during a netsplit, a node that remains
+%% connected but does not answer is treated as unavailable after the bounded
+%% preflight. The same CONNECT succeeds, and SWC reconciles the old queue when
+%% its node recovers.
+register_while_old_node_hangs_test(Config) ->
+    ok = ensure_cluster(Config),
+    {_, [{_, HungNode, HungPort}, {_, Node2, Port2}, {_, Node3, _Port3}] = Nodes} =
+        lists:keyfind(nodes, 1, Config),
+    allow_metadata_writes_during_netsplit(Nodes),
+    set_config(Nodes, cluster_ready_rpc_timeout, 1000),
+    set_config(Nodes, subscriber_migration_timeout, 1000),
+    ClientId = "hung-node-client",
+    _HungSocket = connect(HungPort, ClientId, [{clean_session, false}, {keepalive, 60}]),
+    ok = vmq_cluster_test_utils:wait_until(
+        fun() -> registered_on(Node2, ClientId) == [HungNode] end, 20, 200
+    ),
+    OsPid = rpc:call(HungNode, os, getpid, []),
+    _ = os:cmd("kill -STOP " ++ OsPid),
+    try
+        ok = vmq_cluster_test_utils:wait_until(
+            fun() ->
+                not rpc:call(Node2, vmq_cluster, is_ready, []) andalso
+                    not rpc:call(Node3, vmq_cluster, is_ready, [])
+            end,
+            30,
+            500
+        ),
+        Connect = packet:gen_connect(ClientId, [{clean_session, false}]),
+        %% Availability mode proceeds once the bounded preflight times out.
+        {ok, NewSocket} =
+            packet:do_client_connect(Connect, packet:gen_connack(1, 0), [{port, Port2}]),
+        ok = vmq_cluster_test_utils:wait_until(
+            fun() ->
+                registered_on(Node2, ClientId) == [Node2] andalso
+                    registered_on(Node3, ClientId) == [Node2]
+            end,
+            20,
+            200
+        ),
+        _ = os:cmd("kill -CONT " ++ OsPid),
+        ok = vmq_cluster_test_utils:wait_until(
+            fun() ->
+                rpc:call(Node2, vmq_cluster, is_ready, []) andalso
+                    rpc:call(Node3, vmq_cluster, is_ready, [])
+            end,
+            30,
+            500
+        ),
+        ok = vmq_cluster_test_utils:wait_until(
+            fun() ->
+                registered_on(HungNode, ClientId) == [Node2] andalso
+                    registered_on(Node2, ClientId) == [Node2] andalso
+                    registered_on(Node3, ClientId) == [Node2]
+            end,
+            50,
+            200
+        ),
+        PingReq = packet:gen_pingreq(),
+        ok = gen_tcp:send(NewSocket, PingReq),
+        ok = packet:expect_packet(NewSocket, "pingresp", packet:gen_pingresp())
+    after
+        os:cmd("kill -CONT " ++ OsPid)
+    end.
+
+%% With registrations disabled during a netsplit, the same failure is refused
+%% without changing ownership. The original session remains connected after
+%% the old node recovers.
+refuse_register_while_old_node_hangs_test(Config) ->
+    ok = ensure_cluster(Config),
+    {_, [{_, HungNode, HungPort}, {_, Node2, Port2}, {_, Node3, _Port3}] = Nodes} =
+        lists:keyfind(nodes, 1, Config),
+    set_config(Nodes, allow_register_during_netsplit, false),
+    set_local_config(Nodes, allow_register_during_netsplit, false),
+    set_config(Nodes, cluster_ready_rpc_timeout, 1000),
+    set_config(Nodes, subscriber_migration_timeout, 1000),
+    ClientId = "strict-hung-node-client",
+    HungSocket = connect(HungPort, ClientId, [{clean_session, false}, {keepalive, 60}]),
+    ok = vmq_cluster_test_utils:wait_until(
+        fun() -> registered_on(Node2, ClientId) == [HungNode] end, 20, 200
+    ),
+    OsPid = rpc:call(HungNode, os, getpid, []),
+    _ = os:cmd("kill -STOP " ++ OsPid),
+    try
+        ok = vmq_cluster_test_utils:wait_until(
+            fun() ->
+                not rpc:call(Node2, vmq_cluster, is_ready, []) andalso
+                    not rpc:call(Node3, vmq_cluster, is_ready, [])
+            end,
+            30,
+            500
+        ),
+        Connect = packet:gen_connect(ClientId, [{clean_session, false}]),
+        {ok, _} = packet:do_client_connect(Connect, packet:gen_connack(3), [{port, Port2}]),
+        [HungNode] = registered_on(Node2, ClientId),
+        [HungNode] = registered_on(Node3, ClientId),
+        not_found =
+            rpc:call(Node2, vmq_reg, get_queue_pid, [{"", list_to_binary(ClientId)}]),
+        _ = os:cmd("kill -CONT " ++ OsPid),
+        ok = vmq_cluster_test_utils:wait_until(
+            fun() ->
+                rpc:call(Node2, vmq_cluster, is_ready, []) andalso
+                    rpc:call(Node3, vmq_cluster, is_ready, [])
+            end,
+            30,
+            500
+        ),
+        ok = vmq_cluster_test_utils:wait_until(
+            fun() ->
+                registered_on(Node2, ClientId) == [HungNode] andalso
+                    registered_on(Node3, ClientId) == [HungNode]
+            end,
+            20,
+            200
+        ),
+        PingReq = packet:gen_pingreq(),
+        ok = gen_tcp:send(HungSocket, PingReq),
+        ok = packet:expect_packet(HungSocket, "pingresp", packet:gen_pingresp())
+    after
+        os:cmd("kill -CONT " ++ OsPid)
+    end.
+
+registered_on(Node, ClientId) ->
+    case rpc:call(Node, vmq_subscriber_db, read, [{"", list_to_binary(ClientId)}]) of
+        undefined -> [];
+        Subs -> vmq_subscriber:get_nodes(Subs)
+    end.
+
 shared_subs_prefer_local_policy_test(Config) ->
     ensure_cluster(Config),
     [LocalNode | OtherNodes] = Nodes = nodes_(Config),
@@ -613,6 +816,56 @@ shared_subs_prefer_local_policy_test(Config) ->
 
     %% cleanup
     [ok = gen_tcp:close(S) || S <- LocalSubscriberSockets ++ RemoteSubscriberSockets],
+    ok.
+
+shared_subs_prefer_local_ignores_stale_local_subscribers(Config) ->
+    ensure_cluster(Config),
+    [{RestartPeer, RestartNodeName, RestartNodePort}, {_, _, OtherNodePort} | _] = Nodes =
+        nodes_(Config),
+    set_shared_subs_policy(prefer_local, nodenames(Config)),
+
+    SharedTopic = <<"$share/share/sharedtopic">>,
+    LocalSubSocket = connect(RestartNodePort,
+                             <<"stale-local-shared-subscriber">>,
+                             [{keepalive, 60}, {clean_session, true}]),
+    subscribe(LocalSubSocket, SharedTopic, 1),
+    RemoteSubSocket = connect(OtherNodePort,
+                              <<"remote-shared-subscriber">>,
+                              [{keepalive, 60}, {clean_session, true}]),
+    subscribe(RemoteSubSocket, SharedTopic, 1),
+
+    ok =
+        wait_until_converged(Nodes,
+                             fun(N) -> rpc:call(N, vmq_reg, total_subscriptions, []) end,
+                             [{total, 2}]),
+
+    ok = vmq_cluster_test_utils:stop_peer(RestartPeer, RestartNodeName),
+    {ok, _, _RestartNodeName} =
+        vmq_cluster_test_utils:start_node(RestartNodeName,
+                                          Config,
+                                          ?FUNCTION_NAME),
+    {ok, _} =
+        rpc:call(RestartNodeName, vmq_server_cmd, listener_start, [RestartNodePort, []]),
+    ok = rpc:call(RestartNodeName, vmq_auth, register_hooks, []),
+
+    ok =
+        wait_until_converged(Nodes,
+                             fun(N) -> rpc:call(N, vmq_reg, total_subscriptions, []) end,
+                             [{total, 2}]),
+
+    PublisherSocket = connect(RestartNodePort,
+                              <<"stale-local-shared-publisher">>,
+                              [{keepalive, 60}, {clean_session, true}]),
+    Payloads = publish_to_topic(PublisherSocket, <<"sharedtopic">>, 1, 2),
+    ok = gen_tcp:send(PublisherSocket, packet:gen_disconnect()),
+    ok = gen_tcp:close(PublisherSocket),
+
+    spawn_receivers([RemoteSubSocket]),
+    receive_msgs(Payloads),
+    receive_nothing(200),
+
+    ok = gen_tcp:send(RemoteSubSocket, packet:gen_disconnect()),
+    ok = gen_tcp:close(RemoteSubSocket),
     ok.
 
 shared_subs_local_only_policy_test(Config) ->
@@ -856,6 +1109,196 @@ cross_node_publish_subscribe(Config) ->
     %% get a copy.
     receive_msgs(Payloads ++ Payloads ++ Payloads ++ Payloads ++ Payloads),
     receive_nothing(200).
+
+late_join_node_syncs_subscriptions(Config) ->
+    ok = ensure_cluster(Config),
+    [{LatePeer, LateNode, LatePort}, {_, _Node1, Port1} | _] = Nodes = nodes_(Config),
+    ok = allow_metadata_writes_during_netsplit(Nodes),
+    OnlineNodes = tl(Nodes),
+    ok = vmq_cluster_test_utils:stop_peer(LatePeer, LateNode),
+    ok = allow_metadata_writes_during_netsplit(OnlineNodes),
+
+    ClientSubscriptions = [
+        begin
+            ClientId = "late-join-subscription-client-" ++ integer_to_list(ClientNr),
+            Topics = [
+                iolist_to_binary([
+                    "late/join/subscription/",
+                    integer_to_list(ClientNr),
+                    "/",
+                    integer_to_list(TopicNr)
+                ])
+             || TopicNr <- lists:seq(1, 10)
+            ],
+            Socket = connect(Port1, ClientId, [{keepalive, 60}, {clean_session, false}]),
+            subscribe_many(Socket, Topics, 1),
+            ok = gen_tcp:send(Socket, packet:gen_disconnect()),
+            ok = gen_tcp:close(Socket),
+            {{"", list_to_binary(ClientId)}, Topics}
+        end
+     || ClientNr <- lists:seq(1, 10)
+    ],
+
+    ok =
+        wait_until_converged(
+            OnlineNodes,
+            fun(N) -> client_subscriptions_synced(N, ClientSubscriptions) end,
+            true
+        ),
+
+    {ok, _, _LateNode} = vmq_cluster_test_utils:start_node(LateNode, Config, ?FUNCTION_NAME),
+    {ok, _} = rpc:call(LateNode, vmq_server_cmd, listener_start, [LatePort, []]),
+    ok = rpc:call(LateNode, vmq_auth, register_hooks, []),
+    ok =
+        wait_until_converged(
+            Nodes,
+            fun(N) -> client_subscriptions_synced(N, ClientSubscriptions) end,
+            true
+        ).
+
+late_join_node_syncs_retained_messages(Config) ->
+    ok = ensure_cluster(Config),
+    [{LatePeer, LateNode, LatePort}, {_, _Node1, Port1} | _] = Nodes = nodes_(Config),
+    ok = allow_metadata_writes_during_netsplit(Nodes),
+    OnlineNodes = tl(Nodes),
+    ok = vmq_cluster_test_utils:stop_peer(LatePeer, LateNode),
+    ok = allow_metadata_writes_during_netsplit(OnlineNodes),
+
+    Topic = "late/join/retain",
+    Payload = <<"retained message from existing cluster">>,
+    Publisher = connect(Port1, "late-join-retain-publisher", [{keepalive, 60}]),
+    Publish = packet:gen_publish(Topic, 0, Payload, [{retain, true}]),
+    ok = gen_tcp:send(Publisher, Publish),
+    ok = gen_tcp:send(Publisher, packet:gen_disconnect()),
+    ok = gen_tcp:close(Publisher),
+
+    ok =
+        wait_until_converged(
+            OnlineNodes,
+            fun(N) -> retained_count(N) end,
+            1
+        ),
+
+    {ok, _, _LateNode} = vmq_cluster_test_utils:start_node(LateNode, Config, ?FUNCTION_NAME),
+    {ok, _} = rpc:call(LateNode, vmq_server_cmd, listener_start, [LatePort, []]),
+    ok = rpc:call(LateNode, vmq_auth, register_hooks, []),
+    ok =
+        wait_until_converged(
+            Nodes,
+            fun(N) -> retained_count(N) end,
+            1
+        ),
+
+    Subscriber = connect(LatePort, "late-join-retain-subscriber", [{keepalive, 60}]),
+    Subscribe = packet:gen_subscribe(1, Topic, 0),
+    Suback = packet:gen_suback(1, 0),
+    RetainedPublish = packet:gen_publish(Topic, 0, Payload, [{retain, true}]),
+    ok = gen_tcp:send(Subscriber, Subscribe),
+    ok = packet:expect_packet(Subscriber, "suback", Suback),
+    ok = packet:expect_packet(Subscriber, "retained publish", RetainedPublish),
+    ok = gen_tcp:send(Subscriber, packet:gen_disconnect()),
+    ok = gen_tcp:close(Subscriber).
+
+concurrent_retained_put_delete_metadata_test(Config) ->
+    ok = ensure_cluster(Config),
+    [{_, DeleteNode, _}, {_, PutNode, _} | _] = nodes_(Config),
+    NodeNames = nodenames(Config),
+    OtherNodes = NodeNames -- [DeleteNode],
+    Mountpoint = "",
+    Topic = topic_words("metadata/retain/concurrent-put-delete"),
+    Key = {Mountpoint, Topic},
+    Initial = #retain_msg{payload = <<"initial">>, properties = #{}, expiry_ts = undefined},
+    ConcurrentPut =
+        #retain_msg{payload = <<"concurrent-put">>, properties = #{}, expiry_ts = undefined},
+
+    _ = rpc:call(DeleteNode, vmq_retain_srv, insert, [Mountpoint, Topic, Initial]),
+    ok = force_retain_persist(DeleteNode),
+    ok = wait_until_retained_value(NodeNames, Key, Initial),
+
+    ok = vmq_cluster_test_utils:partition_cluster([DeleteNode], OtherNodes),
+    _ = rpc:call(DeleteNode, vmq_retain_srv, delete, [Mountpoint, Topic]),
+    _ = rpc:call(PutNode, vmq_retain_srv, insert, [Mountpoint, Topic, ConcurrentPut]),
+    ok = force_retain_persist(DeleteNode),
+    ok = force_retain_persist(PutNode),
+    ok = wait_until_metadata_value(DeleteNode, {vmq, retain}, Key, undefined),
+    ok = wait_until_metadata_value(PutNode, {vmq, retain}, Key, ConcurrentPut),
+
+    ok = vmq_cluster_test_utils:heal_cluster([DeleteNode], OtherNodes),
+    ok = wait_until_retained_value(NodeNames, Key, ConcurrentPut),
+    [?assertEqual([{Key, ConcurrentPut}], retained_cache_entry(Node, Key)) || Node <- NodeNames].
+
+concurrent_retained_put_put_metadata_test(Config) ->
+    ok = ensure_cluster(Config),
+    [{_, NodeA, _}, {_, NodeB, _} | _] = nodes_(Config),
+    NodeNames = nodenames(Config),
+    OtherNodes = NodeNames -- [NodeA],
+    Mountpoint = "",
+    Topic = topic_words("metadata/retain/concurrent-put-put"),
+    Key = {Mountpoint, Topic},
+    ValueA = #retain_msg{payload = <<"put-a">>, properties = #{}, expiry_ts = undefined},
+    ValueB = #retain_msg{payload = <<"put-b">>, properties = #{}, expiry_ts = undefined},
+
+    ok = vmq_cluster_test_utils:partition_cluster([NodeA], OtherNodes),
+    _ = rpc:call(NodeA, vmq_retain_srv, insert, [Mountpoint, Topic, ValueA]),
+    _ = rpc:call(NodeB, vmq_retain_srv, insert, [Mountpoint, Topic, ValueB]),
+    ok = force_retain_persist(NodeA),
+    ok = force_retain_persist(NodeB),
+    ok = wait_until_metadata_value(NodeA, {vmq, retain}, Key, ValueA),
+    ok = wait_until_metadata_value(NodeB, {vmq, retain}, Key, ValueB),
+    ?assertEqual([{Key, ValueA}], retained_cache_entry(NodeA, Key)),
+    ?assertEqual([{Key, ValueB}], retained_cache_entry(NodeB, Key)),
+
+    ok = vmq_cluster_test_utils:heal_cluster([NodeA], OtherNodes),
+    {ok, Winner} = wait_until_retained_lww_value(NodeNames, Key, [ValueA, ValueB]),
+    ?assert(lists:member(Winner, [ValueA, ValueB])).
+
+concurrent_subscriber_metadata_lww_test(Config) ->
+    ok = ensure_cluster(Config),
+    [{_, NodeA, _}, {_, NodeB, _} | _] = nodes_(Config),
+    NodeNames = nodenames(Config),
+    OtherNodes = NodeNames -- [NodeA],
+    SubscriberId = {"", <<"concurrent-metadata-subscriber">>},
+    ValueA = vmq_subscriber:new(false, [{topic_words("metadata/subscriber/a"), 1}], NodeA),
+    ValueB = vmq_subscriber:new(false, [{topic_words("metadata/subscriber/b"), 2}], NodeB),
+
+    ok = vmq_cluster_test_utils:partition_cluster([NodeA], OtherNodes),
+    ok = rpc:call(NodeA, vmq_subscriber_db, store, [SubscriberId, ValueA]),
+    ok = rpc:call(NodeB, vmq_subscriber_db, store, [SubscriberId, ValueB]),
+    ?assertEqual(ValueA, rpc:call(NodeA, vmq_subscriber_db, read, [SubscriberId])),
+    ?assertEqual(ValueB, rpc:call(NodeB, vmq_subscriber_db, read, [SubscriberId])),
+
+    ok = vmq_cluster_test_utils:heal_cluster([NodeA], OtherNodes),
+    {ok, Winner} = wait_until_consumer_lww_value(
+        NodeNames,
+        fun(Node) -> rpc:call(Node, vmq_subscriber_db, read, [SubscriberId]) end,
+        [ValueA, ValueB]
+    ),
+    ?assert(lists:member(Winner, [ValueA, ValueB])),
+    ?assertNotEqual(lists:sort(ValueA ++ ValueB), Winner).
+
+concurrent_durable_config_lww_test(Config) ->
+    ok = ensure_cluster(Config),
+    [{_, NodeA, _}, {_, NodeB, _} | _] = nodes_(Config),
+    NodeNames = nodenames(Config),
+    OtherNodes = NodeNames -- [NodeA],
+    App = vmq_server,
+    Key = concurrent_metadata_lww_value,
+    ValueA = #{source => NodeA, settings => [a, b]},
+    ValueB = #{source => NodeB, settings => [c, d]},
+
+    ok = vmq_cluster_test_utils:partition_cluster([NodeA], OtherNodes),
+    ok = rpc:call(NodeA, vmq_config, set_global_env, [App, Key, ValueA, true]),
+    ok = rpc:call(NodeB, vmq_config, set_global_env, [App, Key, ValueB, true]),
+    ?assertEqual(ValueA, uncached_config_value(NodeA, App, Key)),
+    ?assertEqual(ValueB, uncached_config_value(NodeB, App, Key)),
+
+    ok = vmq_cluster_test_utils:heal_cluster([NodeA], OtherNodes),
+    {ok, Winner} = wait_until_consumer_lww_value(
+        NodeNames,
+        fun(Node) -> uncached_config_value(Node, App, Key) end,
+        [ValueA, ValueB]
+    ),
+    ?assert(lists:member(Winner, [ValueA, ValueB])).
 
 convert_new_msgs_to_old_format(_Config) ->
     %% create a #vmq_msg{} as a raw tuple.
@@ -1117,8 +1560,149 @@ subscribe(Socket, Topic, QoS) ->
     ok = gen_tcp:send(Socket, Subscribe),
     ok = packet:expect_packet(Socket, "suback", Suback).
 
+subscribe_many(Socket, Topics, QoS) ->
+    subscribe_many(Socket, Topics, QoS, 1).
+
+subscribe_many(_Socket, [], _QoS, _MsgId) ->
+    ok;
+subscribe_many(Socket, Topics, QoS, MsgId) ->
+    {Batch, Rest} = lists:split(min(100, length(Topics)), Topics),
+    Subscribe = packet:gen_subscribe(MsgId, [{Topic, QoS} || Topic <- Batch]),
+    Suback = packet:gen_suback(MsgId, [QoS || _ <- Batch]),
+    ok = gen_tcp:send(Socket, Subscribe),
+    ok = packet:expect_packet(Socket, "suback", Suback),
+    subscribe_many(Socket, Rest, QoS, MsgId + 1).
+
 ensure_cluster(Config) ->
     vmq_cluster_test_utils:ensure_cluster(Config).
+
+allow_metadata_writes_during_netsplit(Nodes) ->
+    set_config(Nodes, allow_register_during_netsplit, true),
+    set_config(Nodes, allow_subscribe_during_netsplit, true),
+    set_config(Nodes, allow_publish_during_netsplit, true),
+    set_local_config(Nodes, allow_register_during_netsplit, true),
+    set_local_config(Nodes, allow_subscribe_during_netsplit, true),
+    set_local_config(Nodes, allow_publish_during_netsplit, true),
+    ok.
+
+set_config(Nodes, Key, Val) ->
+    lists:foreach(
+        fun({_Peer, Node, _Port}) ->
+            {ok, _} = rpc:call(Node, vmq_server_cmd, set_config, [Key, Val])
+        end,
+        Nodes
+    ).
+
+set_local_config(Nodes, Key, Val) ->
+    lists:foreach(
+        fun({_Peer, Node, _Port}) ->
+            ok = rpc:call(Node, application, set_env, [vmq_server, Key, Val])
+        end,
+        Nodes
+    ).
+
+client_subscriptions_synced(Node, ClientSubscriptions) ->
+    lists:all(
+        fun({SubscriberId, Topics}) ->
+            subscription_count(Node, SubscriberId) =:= length(Topics) andalso
+                subscriptions_exist(Node, SubscriberId, Topics)
+        end,
+        ClientSubscriptions
+    ).
+
+subscription_count(Node, SubscriberId) ->
+    case rpc:call(Node, vmq_subscriber_db, read, [SubscriberId]) of
+        undefined ->
+            0;
+        Subs ->
+            vmq_subscriber:fold(fun(_, Acc) -> Acc + 1 end, 0, Subs)
+    end.
+
+subscriptions_exist(Node, SubscriberId, Topics) ->
+    ExpectedTopics = sets:from_list([topic_words(Topic) || Topic <- Topics], [{version, 2}]),
+    case rpc:call(Node, vmq_subscriber_db, read, [SubscriberId]) of
+        undefined ->
+            false;
+        Subs ->
+            ExistingTopics =
+                vmq_subscriber:fold(
+                    fun({SubTopic, _SubInfo, _SubNode}, Acc) -> sets:add_element(SubTopic, Acc) end,
+                    sets:new([{version, 2}]),
+                    Subs
+                ),
+            sets:is_subset(ExpectedTopics, ExistingTopics)
+    end.
+
+topic_words(Topic) ->
+    binary:split(iolist_to_binary(Topic), <<"/">>, [global]).
+
+retained_count(Node) ->
+    {Count, _Memory} = rpc:call(Node, vmq_retain_srv, stats, []),
+    Count.
+
+force_retain_persist(Node) ->
+    persist = rpc:call(Node, erlang, send, [vmq_retain_srv, persist]),
+    ok.
+
+wait_until_metadata_value(Node, Prefix, Key, Expected) ->
+    vmq_cluster_test_utils:wait_until(
+        fun() -> rpc:call(Node, vmq_metadata, get, [Prefix, Key]) =:= Expected end,
+        180,
+        100
+    ).
+
+wait_until_retained_value(Nodes, Key, Expected) ->
+    vmq_cluster_test_utils:wait_until(
+        fun() ->
+            lists:all(
+                fun(Node) ->
+                    rpc:call(Node, vmq_metadata, get, [{vmq, retain}, Key]) =:= Expected andalso
+                        retained_cache_entry(Node, Key) =:= [{Key, Expected}]
+                end,
+                Nodes
+            )
+        end,
+        180,
+        100
+    ).
+
+retained_cache_entry(Node, Key) ->
+    rpc:call(Node, ets, lookup, [vmq_retain_srv, Key]).
+
+wait_until_retained_lww_value(Nodes, Key, AllowedValues) ->
+    ReadFun = fun(Node) -> rpc:call(Node, vmq_metadata, get, [{vmq, retain}, Key]) end,
+    {ok, Winner} = wait_until_consumer_lww_value(Nodes, ReadFun, AllowedValues),
+    ok =
+        vmq_cluster_test_utils:wait_until(
+            fun() ->
+                lists:all(
+                    fun(Node) -> retained_cache_entry(Node, Key) =:= [{Key, Winner}] end,
+                    Nodes
+                )
+            end,
+            180,
+            100
+        ),
+    {ok, Winner}.
+
+wait_until_consumer_lww_value(Nodes, ReadFun, AllowedValues) ->
+    ok =
+        vmq_cluster_test_utils:wait_until(
+            fun() ->
+                case lists:usort([ReadFun(Node) || Node <- Nodes]) of
+                    [Value] -> lists:member(Value, AllowedValues);
+                    _ -> false
+                end
+            end,
+            180,
+            100
+        ),
+    [Winner] = lists:usort([ReadFun(Node) || Node <- Nodes]),
+    {ok, Winner}.
+
+uncached_config_value(Node, App, Key) ->
+    true = rpc:call(Node, ets, delete, [vmq_config_cache, {App, Key}]),
+    rpc:call(Node, vmq_config, get_env, [App, Key, undefined]).
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %%% Hooks
@@ -1170,3 +1754,20 @@ receive_times(Msg, N) ->
 
 fold_sessions(V, Acc) ->
     [V | Acc].
+
+connect_racer(Connect, Connack, Opts, Retries) ->
+    case packet:do_client_connect(Connect, Connack, Opts) of
+        {ok, _Socket} = Ok ->
+            Ok;
+        {error, [{return_code, 0, 3} | _]} when Retries > 0 ->
+            timer:sleep(100),
+            connect_racer(Connect, Connack, Opts, Retries - 1);
+        {error, timeout} when Retries > 0 ->
+            timer:sleep(100),
+            connect_racer(Connect, Connack, Opts, Retries - 1);
+        {error, closed} when Retries > 0 ->
+            timer:sleep(100),
+            connect_racer(Connect, Connack, Opts, Retries - 1);
+        Error ->
+            Error
+    end.

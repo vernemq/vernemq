@@ -43,6 +43,8 @@
 -behaviour(on_deliver_m5_hook).
 -behaviour(on_auth_m5_hook).
 
+-dialyzer({nowarn_function, ssl_options/1}).
+
 -export([
     auth_on_register/5,
     auth_on_register/6,
@@ -273,6 +275,34 @@ nullify(undefined) ->
 nullify(Val) ->
     Val.
 
+connection_args(Opts) ->
+    Opts1 = Opts#{
+        listener_addr => listener_addr(maps:get(listener_addr, Opts, undefined)),
+        listener_port => nullify(maps:get(listener_port, Opts, undefined)),
+        listener_type => listener_type(maps:get(listener_type, Opts, undefined))
+    },
+    Opts2 =
+        case maps:is_key(tls_sni, Opts1) of
+            true -> Opts1#{tls_sni := nullify(maps:get(tls_sni, Opts1))};
+            false -> Opts1
+        end,
+    maps:to_list(Opts2).
+
+listener_addr(undefined) ->
+    null;
+listener_addr({local, _}) ->
+    <<"local">>;
+listener_addr(Addr) when is_tuple(Addr) ->
+    case inet:ntoa(Addr) of
+        {error, einval} -> null;
+        AddrStr -> list_to_binary(AddrStr)
+    end.
+
+listener_type(undefined) ->
+    null;
+listener_type(Type) ->
+    atom_to_binary(Type, utf8).
+
 -spec auth_on_register(peer(), subscriber_id(), username(), password(), boolean()) ->
     'next' | 'ok' | {'error', _} | {'ok', [auth_on_register_hook:reg_modifiers()]}.
 auth_on_register(Peer, SubscriberId, UserName, Password, CleanSession) ->
@@ -310,9 +340,8 @@ auth_on_register(Peer, SubscriberId, UserName, Password, CleanSession, Opts) ->
         {client_id, ClientId},
         {username, nullify(UserName)},
         {password, nullify(PasswordPlain)},
-        {clean_session, CleanSession},
-        % Opts will have the form #{client_cert => Cert}
-        Opts
+        {clean_session, CleanSession}
+        | connection_args(Opts)
     ]).
 
 -spec auth_on_register_m5(peer(), subscriber_id(), username(), password(), boolean(), properties()) ->
@@ -362,8 +391,8 @@ auth_on_register_m5(Peer, SubscriberId, UserName, Password, CleanStart, Props, O
         {username, nullify(UserName)},
         {password, nullify(PasswordPlain)},
         {clean_start, CleanStart},
-        {properties, Props},
-        Opts
+        {properties, Props}
+        | connection_args(Opts)
     ]).
 
 -spec auth_on_publish(username(), subscriber_id(), qos(), topic(), payload(), flag()) ->
@@ -631,9 +660,17 @@ on_session_expired(SubscriberId) ->
 -spec maybe_start_pool(_) -> 'ok'.
 maybe_start_pool(Endpoint) ->
     {ok, PoolTimeout} = application:get_env(vmq_webhooks, pool_timeout),
-    {ok, PoolMaxConn} = application:get_env(vmq_webhooks, pool_max_connections),
-    Opts = [{timeout, PoolTimeout}, {max_connections, PoolMaxConn}],
+    Opts = [{timeout, PoolTimeout}, {max_connections, pool_max_connections()}],
     ok = hackney_pool:start_pool(Endpoint, Opts).
+
+%% Hackney 2+ caps concurrent requests per host:port with the max_per_host
+%% request option (default 50); the pool's max_connections only sizes the
+%% idle pool. Setting both from pool_max_connections keeps it the
+%% concurrency cap it was with Hackney 1.x.
+-spec pool_max_connections() -> pos_integer().
+pool_max_connections() ->
+    {ok, PoolMaxConn} = application:get_env(vmq_webhooks, pool_max_connections),
+    PoolMaxConn.
 
 -spec maybe_stop_pool(_) -> 'ok' | {'error', 'not_found' | 'simple_one_for_one'}.
 maybe_stop_pool(Endpoint) ->
@@ -674,7 +711,9 @@ uncheck_exported_callback(HookName, [_ | Exports]) ->
 uncheck_exported_callback(_, []) ->
     {error, no_matching_callback_found}.
 
--spec all_till_ok(hook_name(), [{atom(), _}, ...]) -> 'next' | 'ok' | {'error', _} | {'ok', _}.
+-type hook_arg() :: {atom(), _} | map().
+
+-spec all_till_ok(hook_name(), [hook_arg(), ...]) -> 'next' | 'ok' | {'error', _} | {'ok', _}.
 all_till_ok(HookName, Args) ->
     case ets:lookup(?TBL, HookName) of
         [] -> next;
@@ -867,6 +906,7 @@ ssl_options(Endpoint) ->
         KeyFileOpts,
         KeyfilePasswordOpts
     ]).
+
 -spec maybe_ssl_opts(binary()) -> proplists:proplist().
 maybe_ssl_opts(Endpoint) ->
     case Endpoint of
@@ -876,7 +916,7 @@ maybe_ssl_opts(Endpoint) ->
         _ ->
             []
     end.
--spec maybe_call_endpoint(_, _, hook_name(), [{atom(), _}, ...]) -> any().
+-spec maybe_call_endpoint(_, _, hook_name(), [any()]) -> any().
 maybe_call_endpoint(Endpoint, EOpts, Hook, Args) when
     Hook =:= auth_on_register;
     Hook =:= auth_on_publish;
@@ -910,7 +950,7 @@ maybe_call_endpoint(Endpoint, EOpts, Hook, Args) ->
         binary(), binary()},
     map(),
     hook_name(),
-    [{atom(), _}, ...]
+    [any()]
 ) -> any().
 call_endpoint(Endpoint, EOpts, Hook, Args0) ->
     Method = post,
@@ -921,38 +961,33 @@ call_endpoint(Endpoint, EOpts, Hook, Args0) ->
     Opts =
         [
             {pool, Endpoint},
+            {max_per_host, pool_max_connections()},
+            {connect_options, connect_options()},
             {recv_timeout, maps:get(response_timeout, EOpts)}
         ] ++ maybe_ssl_opts(Endpoint),
     Args1 = filter_args(Args0, Hook, EOpts),
     Payload = encode_payload(Hook, Args1, EOpts),
+    AuthStart = maybe_auth_timer_start(Hook),
     Res =
-        case hackney:request(Method, Endpoint, Headers, Payload, Opts) of
-            {ok, 200, RespHeaders, CRef} ->
-                case hackney:body(CRef) of
-                    {ok, Body} ->
-                        case vmq_json:is_json(Body) of
-                            true ->
-                                handle_response(
-                                    Hook,
-                                    parse_headers(RespHeaders),
-                                    vmq_json:decode(Body, [{labels, binary}, {return_maps, false}]),
-                                    EOpts
-                                );
-                            false ->
-                                {error, received_payload_not_json}
-                        end;
-                    {error, _} = E ->
-                        E
-                end;
-            {ok, Code, _, CRef} ->
-                hackney:close(CRef),
-                {error, {invalid_response_code, Code}};
-            {error, _} = E ->
-                E
+        case Hook of
+            auth_on_register ->
+                call_endpoint_auth_with_cancel(
+                    Method, Endpoint, Headers, Payload, Opts, Hook, EOpts
+                );
+            auth_on_register_m5 ->
+                call_endpoint_auth_with_cancel(
+                    Method, Endpoint, Headers, Payload, Opts, Hook, EOpts
+                );
+            _ ->
+                call_endpoint_sync(Method, Endpoint, Headers, Payload, Opts, Hook, EOpts)
         end,
+    maybe_record_auth_metrics(Hook, AuthStart, Res),
     vmq_webhooks_metrics:incr(Hook, requests),
     vmq_webhooks_metrics:incr(Hook, bytes_sent, size(Payload)),
     case Res of
+        {error, request_cancelled_client_closed} ->
+            ?LOG_DEBUG("calling endpoint cancelled due to closed client connection", []),
+            {error, request_cancelled_client_closed};
         {decoded_error, Reason} ->
             vmq_webhooks_metrics:incr(Hook, errors),
             ?LOG_DEBUG("calling endpoint received error due to ~p", [Reason]),
@@ -965,22 +1000,308 @@ call_endpoint(Endpoint, EOpts, Hook, Args0) ->
             Res
     end.
 
--spec parse_headers([any()]) -> #{'max_age' => integer()}.
+-spec connect_options() -> [any()].
+connect_options() ->
+    application:get_env(vmq_webhooks, connect_options, [{nodelay, true}]).
+
+-spec maybe_auth_timer_start(hook_name()) -> undefined | integer().
+maybe_auth_timer_start(Hook) ->
+    case is_auth_register_hook(Hook) of
+        true -> erlang:monotonic_time(millisecond);
+        false -> undefined
+    end.
+
+-spec maybe_record_auth_metrics(hook_name(), undefined | integer(), any()) -> ok.
+maybe_record_auth_metrics(_Hook, undefined, _Res) ->
+    ok;
+maybe_record_auth_metrics(Hook, StartMs, Res) when
+    Hook =:= auth_on_register; Hook =:= auth_on_register_m5
+->
+    EndMs = erlang:monotonic_time(millisecond),
+    ElapsedMs = erlang:max(0, EndMs - StartMs),
+    vmq_webhooks_metrics:incr_auth(Hook, elapsed_ms, ElapsedMs),
+    case Res of
+        {error, request_cancelled_client_closed} ->
+            vmq_webhooks_metrics:incr_auth(Hook, cancelled);
+        {error, timeout} ->
+            vmq_webhooks_metrics:incr_auth(Hook, timeouts);
+        _ ->
+            ok
+    end;
+maybe_record_auth_metrics(_Hook, _StartMs, _Res) ->
+    ok.
+
+-spec is_auth_register_hook(hook_name()) -> boolean().
+is_auth_register_hook(auth_on_register) ->
+    true;
+is_auth_register_hook(auth_on_register_m5) ->
+    true;
+is_auth_register_hook(_) ->
+    false.
+
+-spec call_endpoint_sync(
+    atom(), binary(), [{binary(), binary()}], binary(), list(), hook_name(), map()
+) ->
+    any().
+call_endpoint_sync(Method, Endpoint, Headers, Payload, Opts, Hook, EOpts) ->
+    case hackney:request(Method, Endpoint, Headers, Payload, Opts) of
+        {ok, 200, RespHeaders, RespBody} ->
+            decode_endpoint_response(Hook, RespHeaders, RespBody, EOpts);
+        {ok, Code, _, _RespBody} ->
+            {error, {invalid_response_code, Code}};
+        {error, _} = E ->
+            E
+    end.
+
+-spec call_endpoint_auth_with_cancel(
+    atom(),
+    binary(),
+    [{binary(), binary()}],
+    binary(),
+    list(),
+    hook_name(),
+    map()
+) -> any().
+call_endpoint_auth_with_cancel(Method, Endpoint, Headers, Payload, Opts, Hook, EOpts) ->
+    case hackney:request(Method, Endpoint, Headers, Payload, [async | Opts]) of
+        {ok, ReqRef} ->
+            Deadline = auth_response_deadline(maps:get(response_timeout, EOpts)),
+            wait_auth_endpoint_response(
+                ReqRef,
+                Deadline,
+                Hook,
+                EOpts,
+                undefined,
+                undefined,
+                [],
+                []
+            );
+        {ok, _Code, _RespHeaders, _RespBody} ->
+            {error, invalid_response};
+        {error, _} = E ->
+            E
+    end.
+
+-spec wait_auth_endpoint_response(
+    pid(),
+    integer() | infinity,
+    hook_name(),
+    map(),
+    undefined | integer(),
+    undefined | list(),
+    [binary()],
+    [any()]
+) -> any().
+wait_auth_endpoint_response(
+    ReqRef, Deadline, Hook, EOpts, StatusCode, RespHeaders, BodyChunks, DeferredMessages
+) ->
+    Timeout = remaining_auth_response_timeout(Deadline),
+    receive
+        {hackney_response, ReqRef, {status, Code, _Reason}} ->
+            wait_auth_endpoint_response(
+                ReqRef, Deadline, Hook, EOpts, Code, RespHeaders, BodyChunks, DeferredMessages
+            );
+        {hackney_response, ReqRef, {headers, Headers}} ->
+            wait_auth_endpoint_response(
+                ReqRef, Deadline, Hook, EOpts, StatusCode, Headers, BodyChunks, DeferredMessages
+            );
+        {hackney_response, ReqRef, BodyChunk} when is_binary(BodyChunk) ->
+            wait_auth_endpoint_response(
+                ReqRef,
+                Deadline,
+                Hook,
+                EOpts,
+                StatusCode,
+                RespHeaders,
+                [BodyChunk | BodyChunks],
+                DeferredMessages
+            );
+        {hackney_response, ReqRef, done} ->
+            requeue_deferred_messages(DeferredMessages),
+            finalize_auth_endpoint_response(StatusCode, RespHeaders, BodyChunks, Hook, EOpts);
+        {hackney_response, ReqRef, {error, Reason}} ->
+            requeue_deferred_messages(DeferredMessages),
+            {error, Reason};
+        {tcp_closed, _} = Msg ->
+            cancel_async_request(ReqRef),
+            requeue_deferred_messages(DeferredMessages),
+            self() ! Msg,
+            {error, request_cancelled_client_closed};
+        {ssl_closed, _} = Msg ->
+            cancel_async_request(ReqRef),
+            requeue_deferred_messages(DeferredMessages),
+            self() ! Msg,
+            {error, request_cancelled_client_closed};
+        {tcp_error, _, _} = Msg ->
+            cancel_async_request(ReqRef),
+            requeue_deferred_messages(DeferredMessages),
+            self() ! Msg,
+            {error, request_cancelled_client_closed};
+        {ssl_error, _, _} = Msg ->
+            cancel_async_request(ReqRef),
+            requeue_deferred_messages(DeferredMessages),
+            self() ! Msg,
+            {error, request_cancelled_client_closed};
+        Other ->
+            wait_auth_endpoint_response(
+                ReqRef, Deadline, Hook, EOpts, StatusCode, RespHeaders, BodyChunks, [
+                    Other | DeferredMessages
+                ]
+            )
+    after Timeout ->
+        cancel_async_request(ReqRef),
+        requeue_deferred_messages(DeferredMessages),
+        {error, timeout}
+    end.
+
+-spec requeue_deferred_messages([any()]) -> ok.
+requeue_deferred_messages(Messages) ->
+    lists:foreach(fun(Msg) -> self() ! Msg end, lists:reverse(Messages)).
+
+-spec auth_response_deadline(timeout() | infinity) -> integer() | infinity.
+auth_response_deadline(infinity) ->
+    infinity;
+auth_response_deadline(Timeout) when is_integer(Timeout) ->
+    erlang:monotonic_time(millisecond) + Timeout.
+
+-spec remaining_auth_response_timeout(integer() | infinity) -> timeout() | infinity.
+remaining_auth_response_timeout(infinity) ->
+    infinity;
+remaining_auth_response_timeout(Deadline) when is_integer(Deadline) ->
+    erlang:max(0, Deadline - erlang:monotonic_time(millisecond)).
+
+-spec finalize_auth_endpoint_response(
+    undefined | integer(),
+    undefined | list(),
+    [binary()],
+    hook_name(),
+    map()
+) -> any().
+finalize_auth_endpoint_response(200, RespHeaders, BodyChunks, Hook, EOpts) when
+    is_list(RespHeaders)
+->
+    Body = iolist_to_binary(lists:reverse(BodyChunks)),
+    decode_endpoint_response(Hook, RespHeaders, Body, EOpts);
+finalize_auth_endpoint_response(Code, _, _, _Hook, _EOpts) when is_integer(Code) ->
+    {error, {invalid_response_code, Code}};
+finalize_auth_endpoint_response(_, _, _, _Hook, _EOpts) ->
+    {error, invalid_response}.
+
+-spec cancel_async_request(pid()) -> ok.
+cancel_async_request(ReqRef) ->
+    _ = catch hackney:close(ReqRef),
+    drain_async_responses(ReqRef),
+    ok.
+
+-spec drain_async_responses(pid()) -> ok.
+drain_async_responses(ReqRef) ->
+    receive
+        {hackney_response, ReqRef, _} ->
+            drain_async_responses(ReqRef)
+    after 0 ->
+        ok
+    end.
+
+-spec decode_endpoint_response(hook_name(), list(), binary(), map()) -> any().
+decode_endpoint_response(Hook, RespHeaders, Body, EOpts) ->
+    case vmq_json:is_json(Body) of
+        true ->
+            handle_response(
+                Hook,
+                parse_headers(RespHeaders),
+                vmq_json:decode(Body, [{labels, binary}, {return_maps, false}]),
+                EOpts
+            );
+        false ->
+            {error, received_payload_not_json}
+    end.
+
+-spec parse_headers([any()]) -> #{'max_age' => pos_integer()}.
 parse_headers(Headers) ->
-    case hackney_headers:parse(<<"cache-control">>, Headers) of
+    case lookup_header(<<"cache-control">>, Headers) of
         CC when is_binary(CC) ->
-            case parse_max_age(CC) of
-                MaxAge when is_integer(MaxAge) -> #{max_age => MaxAge};
-                _ -> #{}
-            end;
+            parse_cache_control(CC);
         _ ->
             #{}
     end.
 
--spec parse_max_age(binary()) -> 'undefined' | integer() | {'error', 'badarg'}.
-parse_max_age(<<>>) -> undefined;
-parse_max_age(<<"max-age=", MaxAgeVal/binary>>) -> digits(MaxAgeVal);
-parse_max_age(<<_, Rest/binary>>) -> parse_max_age(Rest).
+-spec parse_cache_control(binary()) -> #{'max_age' => pos_integer()}.
+parse_cache_control(CC) ->
+    Directives = cache_control_directives(CC),
+    case has_no_cache_directive(Directives) of
+        true ->
+            #{};
+        false ->
+            case parse_max_age(Directives) of
+                MaxAge when is_integer(MaxAge), MaxAge > 0 -> #{max_age => MaxAge};
+                _ -> #{}
+            end
+    end.
+
+-spec lookup_header(binary(), [any()]) -> binary() | undefined.
+lookup_header(_HeaderName, []) ->
+    undefined;
+lookup_header(HeaderName, [{K, V} | Rest]) when is_binary(K), is_binary(V) ->
+    case hackney_bstr:to_lower(K) of
+        HeaderName ->
+            V;
+        _ ->
+            lookup_header(HeaderName, Rest)
+    end;
+lookup_header(HeaderName, [_ | Rest]) ->
+    lookup_header(HeaderName, Rest).
+
+-spec cache_control_directives(binary()) -> [binary()].
+cache_control_directives(CC) ->
+    [
+        hackney_bstr:to_lower(trim_ows(Directive))
+     || Directive <- binary:split(CC, <<",">>, [global])
+    ].
+
+-spec trim_ows(binary()) -> binary().
+trim_ows(Bin) ->
+    trim_ows_right(trim_ows_left(Bin)).
+
+-spec trim_ows_left(binary()) -> binary().
+trim_ows_left(<<C, Rest/binary>>) when C =:= $\s; C =:= $\t ->
+    trim_ows_left(Rest);
+trim_ows_left(Bin) ->
+    Bin.
+
+-spec trim_ows_right(binary()) -> binary().
+trim_ows_right(Bin) ->
+    Size = byte_size(Bin),
+    case Size of
+        0 ->
+            Bin;
+        _ ->
+            C = binary:at(Bin, Size - 1),
+            case C of
+                $\s -> trim_ows_right(binary:part(Bin, 0, Size - 1));
+                $\t -> trim_ows_right(binary:part(Bin, 0, Size - 1));
+                _ -> Bin
+            end
+    end.
+
+-spec has_no_cache_directive([binary()]) -> boolean().
+has_no_cache_directive([]) ->
+    false;
+has_no_cache_directive([<<"no-store">> | _]) ->
+    true;
+has_no_cache_directive([<<"no-cache">> | _]) ->
+    true;
+has_no_cache_directive([<<"no-cache=", _/binary>> | _]) ->
+    true;
+has_no_cache_directive([_ | Rest]) ->
+    has_no_cache_directive(Rest).
+
+-spec parse_max_age([binary()]) -> 'undefined' | integer() | {'error', 'badarg'}.
+parse_max_age([]) ->
+    undefined;
+parse_max_age([<<"max-age=", MaxAgeVal/binary>> | _]) ->
+    digits(MaxAgeVal);
+parse_max_age([_ | Rest]) ->
+    parse_max_age(Rest).
 
 -spec digits(binary()) -> integer() | {'error', 'badarg'}.
 digits(<<D, Rest/binary>>) when D >= $0, D =< $9 ->
@@ -1195,7 +1516,7 @@ norm_payload(Mods, EOpts) ->
         Mods
     ).
 
--spec filter_args([{atom(), _}, ...], hook_name(), map()) -> [{atom(), _}].
+-spec filter_args([any()], hook_name(), map()) -> [any()].
 filter_args(Args, Hook, #{no_payload := true}) when
     Hook =:= auth_on_publish;
     Hook =:= auth_on_publish_m5
@@ -1204,7 +1525,7 @@ filter_args(Args, Hook, #{no_payload := true}) when
 filter_args(Args, _, _) ->
     Args.
 
--spec encode_payload(hook_name(), [{atom(), _}], map()) -> binary().
+-spec encode_payload(hook_name(), [any()], map()) -> binary().
 encode_payload(Hook, Args, Opts) when
     Hook =:= auth_on_subscribe_m5;
     Hook =:= on_subscribe_m5
@@ -1287,7 +1608,7 @@ encode_payload(_, Args, Opts) ->
                 ({client_id, V}) -> {client_id, V};
                 ({properties, V}) -> {properties, encode_props(V, Opts)};
                 ({payload, V}) -> {payload, b64encode(V, Opts)};
-                (#{client_cert := C} = _V) -> {client_cert, b64encode(C, Opts)};
+                ({client_cert, C}) -> {client_cert, b64encode(C, Opts)};
                 (V) -> V
             end,
             Args
@@ -1336,6 +1657,7 @@ maybe_b64decode(V, #{base64 := false}) -> V;
 maybe_b64decode(V, _) -> base64:decode(V).
 
 -spec b64encode(_, map()) -> any().
+b64encode(undefined, _) -> null;
 b64encode(V, #{base64_payload := false}) -> V;
 b64encode(V, _) -> base64:encode(V).
 
@@ -1361,9 +1683,17 @@ enc_topic(Topic) ->
 
 -ifdef(TEST).
 parse_max_age_test() ->
-    ?assertEqual(undefined, parse_max_age(<<>>)),
-    ?assertEqual({error, badarg}, parse_max_age(<<"max-age=">>)),
-    ?assertEqual({error, badarg}, parse_max_age(<<"max-age=x">>)),
-    ?assertEqual(45, parse_max_age(<<"  max-age=45,sthelse">>)),
-    ?assertEqual(45, parse_max_age(<<"max-age=45">>)).
+    ?assertEqual(undefined, parse_max_age([])),
+    ?assertEqual({error, badarg}, parse_max_age([<<"max-age=">>])),
+    ?assertEqual({error, badarg}, parse_max_age([<<"max-age=x">>])),
+    ?assertEqual(45, parse_max_age([<<"max-age=45">>])),
+    ?assertEqual(45, parse_max_age([<<"public">>, <<"max-age=45">>])).
+
+parse_cache_control_test() ->
+    ?assertEqual(#{max_age => 45}, parse_cache_control(<<"max-age=45">>)),
+    ?assertEqual(#{max_age => 45}, parse_cache_control(<<"  max-age=45,sthelse">>)),
+    ?assertEqual(#{max_age => 45}, parse_cache_control(<<"public, MAX-AGE=45">>)),
+    ?assertEqual(#{}, parse_cache_control(<<"max-age=0">>)),
+    ?assertEqual(#{}, parse_cache_control(<<"no-store, max-age=45">>)),
+    ?assertEqual(#{}, parse_cache_control(<<"no-cache, max-age=45">>)).
 -endif.

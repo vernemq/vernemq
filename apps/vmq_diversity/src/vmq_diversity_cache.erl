@@ -410,7 +410,16 @@ validate_modifiers(Type, Mods0) ->
     Ret =
         case Type of
             publish ->
-                vmq_plugin_util:check_modifiers(auth_on_publish, Mods1);
+                case lists:keymember(properties, 1, Mods1) of
+                    true ->
+                        Mods2 = maps:to_list(
+                            vmq_diversity_utils:convert_modifiers(auth_on_publish_m5, Mods0)
+                        ),
+                        vmq_plugin_util:check_modifiers(auth_on_publish_m5, Mods2);
+                    false ->
+                        %% for a v5 publish without properties we can fall back to auth_on_publish too
+                        vmq_plugin_util:check_modifiers(auth_on_publish, Mods1)
+                end;
             subscribe ->
                 %% massage the modifiers to take the same form as it were returned by
                 %% the callback directly
@@ -427,15 +436,24 @@ validate_modifiers(Type, Mods0) ->
     end.
 
 subst(MP, User, ClientId, [<<"%u">> | Rest], Acc) ->
-    subst(MP, User, ClientId, Rest, [User | Acc]);
+    subst_identifier(MP, User, ClientId, Rest, Acc, User);
 subst(MP, User, ClientId, [<<"%c">> | Rest], Acc) ->
-    subst(MP, User, ClientId, Rest, [ClientId | Acc]);
+    subst_identifier(MP, User, ClientId, Rest, Acc, ClientId);
 subst(MP, User, ClientId, [<<"%m">> | Rest], Acc) ->
     subst(MP, User, ClientId, Rest, [MP | Acc]);
 subst(MP, User, ClientId, [W | Rest], Acc) ->
     subst(MP, User, ClientId, Rest, [W | Acc]);
 subst(_MP, _User, _ClientId, [], Acc) ->
     lists:reverse(Acc).
+
+subst_identifier(MP, User, ClientId, Rest, Acc, Identifier) ->
+    case contains_wildcard_token(Identifier) of
+        true -> [];
+        false -> subst(MP, User, ClientId, Rest, [Identifier | Acc])
+    end.
+
+contains_wildcard_token(Identifier) ->
+    binary:match(Identifier, [<<"+">>, <<"#">>]) =/= nomatch.
 
 key(MP, ClientId) when
     is_binary(MP) and

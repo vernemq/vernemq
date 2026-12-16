@@ -72,6 +72,8 @@ groups() ->
 http() ->
     [
      auth_on_register_m5_test,
+     auth_on_register_m5_cancel_on_close_test,
+     auth_on_register_m5_opts_test,
      auth_on_publish_m5_test,
      auth_on_publish_m5_no_payload_test,
      auth_on_publish_m5_modify_props_test,
@@ -86,7 +88,10 @@ http() ->
 
 
      auth_on_register_test,
+     auth_on_register_cancel_on_close_test,
      auth_on_register_opts_test,
+     auth_on_register_null_opts_test,
+     auth_on_register_unix_socket_opts_test,
      auth_on_publish_test,
      auth_on_publish_no_payload_test,
      auth_on_subscribe_test,
@@ -109,9 +114,16 @@ http() ->
      cache_auth_on_subscribe,
      cache_auth_on_subscribe_m5,
      cache_expired_entry,
+     cache_no_store_response,
+     cache_no_cache_response,
+     cache_zero_max_age_response,
+     pool_show_test,
+     pool_max_connections_concurrency_test,
      cli_allow_query_parameters_test,
-     metrics_test
-    ].
+     metrics_test,
+     auth_register_cancel_metrics_test,
+     auth_register_timeout_metrics_test
+     ].
 
 https() ->
     [
@@ -150,6 +162,30 @@ cache_expired_entry(_) ->
        auth_on_register} := 1,
       {misses,<<"http://localhost:34567/cache1s">>,
        auth_on_register} := 2} = vmq_webhooks_cache:stats(),
+    deregister_hook(auth_on_register, Endpoint).
+
+cache_no_store_response(_) ->
+    cache_non_cacheable_response(?ENDPOINT ++ "/cache_no_store").
+
+cache_no_cache_response(_) ->
+    cache_non_cacheable_response(?ENDPOINT ++ "/cache_no_cache").
+
+cache_zero_max_age_response(_) ->
+    cache_non_cacheable_response(?ENDPOINT ++ "/cache_zero").
+
+cache_non_cacheable_response(Endpoint) ->
+    Self = pid_to_bin(self()),
+    register_hook(auth_on_register, Endpoint),
+    ok = vmq_plugin:all_till_ok(auth_on_register,
+                                      [?PEER, {?MOUNTPOINT, ?ALLOWED_CLIENT_ID}, Self, ?PASSWORD, true]),
+    ok = exp_response(cache_auth_on_register_ok),
+    ok = vmq_plugin:all_till_ok(auth_on_register,
+                                      [?PEER, {?MOUNTPOINT, ?ALLOWED_CLIENT_ID}, Self, ?PASSWORD, true]),
+    ok = exp_response(cache_auth_on_register_ok),
+    Stats = vmq_webhooks_cache:stats(),
+    EndpointBin = list_to_binary(Endpoint),
+    false = maps:is_key({entries, EndpointBin, auth_on_register}, Stats),
+    #{{misses, EndpointBin, auth_on_register} := 2} = Stats,
     deregister_hook(auth_on_register, Endpoint).
 
 cache_auth_on_register(_) ->
@@ -285,10 +321,43 @@ auth_on_register_test(_) ->
                       [?PEER, {?MOUNTPOINT, ?ALLOWED_CLIENT_ID}, ?CHANGED_USERNAME, ?PASSWORD, true]),
     deregister_hook(auth_on_register, ?ENDPOINT).
 
+auth_on_register_cancel_on_close_test(_) ->
+    register_hook(auth_on_register, ?ENDPOINT),
+    Self = self(),
+    _ = erlang:send_after(50, Self, {tcp_closed, make_ref()}),
+    Start = erlang:monotonic_time(millisecond),
+    {error, request_cancelled_client_closed} = vmq_plugin:all_till_ok(
+        auth_on_register,
+        [?PEER, {?MOUNTPOINT, ?CANCEL_CLIENT_ID}, ?USERNAME, ?PASSWORD, true]
+    ),
+    Elapsed = erlang:monotonic_time(millisecond) - Start,
+    true = Elapsed < 3000,
+    receive
+        {tcp_closed, _} ->
+            ok
+    after 100 ->
+        ct:fail(close_message_not_preserved)
+    end,
+    deregister_hook(auth_on_register, ?ENDPOINT).
+
 auth_on_register_opts_test(_) ->
     register_hook(auth_on_register, ?ENDPOINT),
     ok = vmq_plugin:all_till_ok(auth_on_register,
-                        [?PEER, {?MOUNTPOINT, ?ALLOWED_CLIENT_ID}, ?USERNAME, ?PASSWORD, true, ?OPTS]),
+                        [?PEER, {?MOUNTPOINT, ?LISTENER_INFO_CLIENT_ID}, ?USERNAME, ?PASSWORD, true, ?OPTS]),
+    deregister_hook(auth_on_register, ?ENDPOINT).
+
+auth_on_register_null_opts_test(_) ->
+    register_hook(auth_on_register, ?ENDPOINT),
+    ok = vmq_plugin:all_till_ok(auth_on_register,
+                        [?PEER, {?MOUNTPOINT, ?LISTENER_INFO_NULLS_CLIENT_ID}, ?USERNAME, ?PASSWORD, true,
+                         ?OPTS_NULLS]),
+    deregister_hook(auth_on_register, ?ENDPOINT).
+
+auth_on_register_unix_socket_opts_test(_) ->
+    register_hook(auth_on_register, ?ENDPOINT),
+    ok = vmq_plugin:all_till_ok(auth_on_register,
+                        [?PEER, {?MOUNTPOINT, ?LISTENER_INFO_UNIX_CLIENT_ID}, ?USERNAME, ?PASSWORD, true,
+                         ?OPTS_UNIX_SOCKET]),
     deregister_hook(auth_on_register, ?ENDPOINT).
 
 auth_on_publish_test(_) ->
@@ -385,6 +454,32 @@ auth_on_register_m5_test(_) ->
                          ?P_REQUEST_PROBLEM_INFO => true,
                          ?P_USER_PROPERTY => WantUserProps}]),
     [] = WantUserProps -- GotUserProps,
+    deregister_hook(auth_on_register_m5, ?ENDPOINT).
+
+auth_on_register_m5_cancel_on_close_test(_) ->
+    register_hook(auth_on_register_m5, ?ENDPOINT),
+    Self = self(),
+    _ = erlang:send_after(50, Self, {tcp_closed, make_ref()}),
+    Start = erlang:monotonic_time(millisecond),
+    {error, request_cancelled_client_closed} = vmq_plugin:all_till_ok(
+        auth_on_register_m5,
+        [?PEER, {?MOUNTPOINT, ?CANCEL_CLIENT_ID_M5}, ?USERNAME, ?PASSWORD, true, #{}]
+    ),
+    Elapsed = erlang:monotonic_time(millisecond) - Start,
+    true = Elapsed < 3000,
+    receive
+        {tcp_closed, _} ->
+            ok
+    after 100 ->
+        ct:fail(close_message_not_preserved)
+    end,
+    deregister_hook(auth_on_register_m5, ?ENDPOINT).
+
+auth_on_register_m5_opts_test(_) ->
+    register_hook(auth_on_register_m5, ?ENDPOINT),
+    ok = vmq_plugin:all_till_ok(auth_on_register_m5,
+                      [?PEER, {?MOUNTPOINT, ?LISTENER_INFO_CLIENT_ID}, ?USERNAME, ?PASSWORD, true,
+                       #{}, ?OPTS]),
     deregister_hook(auth_on_register_m5, ?ENDPOINT).
 
 
@@ -616,6 +711,39 @@ cli_allow_query_parameters_test(_) ->
     ok = register_hook(auth_on_register, EndpointWithParams),
     [] = deregister_hook(auth_on_register, EndpointWithParams).
 
+pool_show_test(_) ->
+    register_hook(on_session_expired, ?ENDPOINT),
+    {ok, PoolMaxConn} = application:get_env(vmq_webhooks, pool_max_connections),
+    [#{endpoint := ?ENDPOINT, in_use := 0, free := 0, max := PoolMaxConn}] =
+        execute(["vmq-admin", "webhooks", "pool", "show"]),
+    deregister_hook(on_session_expired, ?ENDPOINT).
+
+%% pool_max_connections must cap concurrent requests, not just the idle
+%% pool: Hackney otherwise limits a host:port to 50 concurrent requests.
+pool_max_connections_concurrency_test(_) ->
+    Concurrency = 60,
+    {ok, OrigMaxConn} = application:get_env(vmq_webhooks, pool_max_connections),
+    Counters = atomics:new(2, []),
+    persistent_term:put(?CONCURRENCY_PROBE, {Counters, Concurrency}),
+    ok = application:set_env(vmq_webhooks, pool_max_connections, Concurrency),
+    Endpoint = ?ENDPOINT ++ "/concurrency",
+    register_hook(auth_on_publish, Endpoint),
+    try
+        Self = self(),
+        Args = [?USERNAME, {?MOUNTPOINT, ?ALLOWED_CLIENT_ID}, 1, ?TOPIC, ?PAYLOAD, false],
+        Callers = [spawn_link(fun() ->
+                                      Self ! {self(), vmq_plugin:all_till_ok(auth_on_publish, Args)}
+                              end)
+                   || _ <- lists:seq(1, Concurrency)],
+        [ok = receive {Caller, Res} -> Res after 10000 -> ct:fail({no_reply, Caller}) end
+         || Caller <- Callers],
+        1 = atomics:get(Counters, ?CONCURRENCY_REACHED)
+    after
+        deregister_hook(auth_on_publish, Endpoint),
+        ok = application:set_env(vmq_webhooks, pool_max_connections, OrigMaxConn),
+        persistent_term:erase(?CONCURRENCY_PROBE)
+    end.
+
 metrics_test(_) ->
     register_hook(on_session_expired, ?ENDPOINT),
     StartReqCntr = find_metric_value(webhooks_on_session_expired_requests),
@@ -632,6 +760,52 @@ metrics_test(_) ->
     true = (EndSentBytesCntr - StartSentBytesCntr) > 0,
     {ok, [{text, _Text}]} = vmq_server_cmd:metrics(),
     deregister_hook(on_session_expired, ?ENDPOINT).
+
+auth_register_cancel_metrics_test(_) ->
+    register_hook(auth_on_register, ?ENDPOINT),
+    StartCancelled = find_metric_value(webhooks_auth_on_register_cancelled),
+    StartTimeouts = find_metric_value(webhooks_auth_on_register_timeouts),
+    StartElapsed = find_metric_value(webhooks_auth_on_register_elapsed_ms),
+    Self = self(),
+    _ = erlang:send_after(50, Self, {tcp_closed, make_ref()}),
+    {error, request_cancelled_client_closed} = vmq_plugin:all_till_ok(
+        auth_on_register,
+        [?PEER, {?MOUNTPOINT, ?CANCEL_CLIENT_ID}, ?USERNAME, ?PASSWORD, true]
+    ),
+    EndCancelled = find_metric_value(webhooks_auth_on_register_cancelled),
+    EndTimeouts = find_metric_value(webhooks_auth_on_register_timeouts),
+    EndElapsed = find_metric_value(webhooks_auth_on_register_elapsed_ms),
+    1 = EndCancelled - StartCancelled,
+    0 = EndTimeouts - StartTimeouts,
+    true = EndElapsed > StartElapsed,
+    receive
+        {tcp_closed, _} ->
+            ok
+    after 100 ->
+        ct:fail(close_message_not_preserved)
+    end,
+    deregister_hook(auth_on_register, ?ENDPOINT).
+
+auth_register_timeout_metrics_test(_) ->
+    Endpoint = ?ENDPOINT ++ "/slow_chunks",
+    register_hook(auth_on_register, Endpoint, ["--response_timeout=100"]),
+    StartCancelled = find_metric_value(webhooks_auth_on_register_cancelled),
+    StartTimeouts = find_metric_value(webhooks_auth_on_register_timeouts),
+    StartElapsed = find_metric_value(webhooks_auth_on_register_elapsed_ms),
+    Start = erlang:monotonic_time(millisecond),
+    {error, timeout} = vmq_plugin:all_till_ok(
+        auth_on_register,
+        [?PEER, {?MOUNTPOINT, ?TIMEOUT_CLIENT_ID}, ?USERNAME, ?PASSWORD, true]
+    ),
+    Elapsed = erlang:monotonic_time(millisecond) - Start,
+    true = Elapsed < 700,
+    EndCancelled = find_metric_value(webhooks_auth_on_register_cancelled),
+    EndTimeouts = find_metric_value(webhooks_auth_on_register_timeouts),
+    EndElapsed = find_metric_value(webhooks_auth_on_register_elapsed_ms),
+    0 = EndCancelled - StartCancelled,
+    1 = EndTimeouts - StartTimeouts,
+    true = EndElapsed > StartElapsed,
+    deregister_hook(auth_on_register, Endpoint).
 
 find_metric_value(Id) ->
     Metrics = vmq_metrics:metrics(),
@@ -740,13 +914,24 @@ cert_path(Config, Filename) ->
     FullCertPath.
 
 register_hook(Hook, Endpoint) ->
+    register_hook(Hook, Endpoint, []).
+
+register_hook(Hook, Endpoint, Opts) ->
     ok = clique:run(["vmq-admin", "webhooks", "register",
-                     "hook=" ++ atom_to_list(Hook), "endpoint=" ++ Endpoint, "--base64payload=false"]).
+                     "hook=" ++ atom_to_list(Hook), "endpoint=" ++ Endpoint, "--base64payload=false"] ++ Opts).
 
 deregister_hook(Hook, Endpoint) ->
     ok = clique:run(["vmq-admin", "webhooks", "deregister",
                      "hook=" ++ atom_to_list(Hook), "endpoint=" ++ Endpoint]),
     [] = vmq_webhooks_plugin:all_hooks().
+
+execute(Cmd) ->
+    M0 = clique_command:match(Cmd),
+    M1 = clique_parser:parse(M0),
+    M2 = clique_parser:extract_global_flags(M1),
+    M3 = clique_parser:validate(M2),
+    {[{table, Res}], _, _} = clique_command:run(M3),
+    [maps:from_list(Res1) || Res1 <- Res].
 
 pid_to_bin(Pid) ->
     list_to_binary(lists:flatten(io_lib:format("~p", [Pid]))).

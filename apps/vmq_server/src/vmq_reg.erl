@@ -23,6 +23,7 @@
     %% used in mqtt fsm handling
     subscribe/3,
     unsubscribe/3,
+    reauthorize_subscriptions/2,
     register_subscriber/5,
     %% used during testing
     register_subscriber_/5,
@@ -56,6 +57,8 @@
 %% used by reg views
 -export([
     subscribe_subscriber_changes/0,
+    subscribe_subscriber_changes/1,
+    sync_reg_view_update/3,
     fold_subscriptions/2,
     fold_subscribers/2
 ]).
@@ -66,8 +69,13 @@
 %% exported for testing purposes
 -export([retain_pre/1]).
 
+-ifdef(TEST).
+-export([fold_subscriber_subscriptions/4]).
+-endif.
+
 -record(publish_fold_acc, {
     msg :: msg(),
+    default_deliver_msg :: msg(),
     subscriber_groups = undefined :: undefined | map(),
     local_matches = 0 :: non_neg_integer(),
     remote_matches = 0 :: non_neg_integer()
@@ -80,7 +88,7 @@
     subscriber_id(),
     [subscription()]
 ) ->
-    {ok, [qos() | not_allowed]}
+    {ok, [qos() | not_allowed | quota_exceeded]}
     | {error, not_allowed | not_ready}.
 subscribe(false, SubscriberId, Topics) ->
     %% trade availability for consistency
@@ -91,8 +99,9 @@ subscribe(true, SubscriberId, Topics) ->
 
 subscribe_op(SubscriberId, Topics) ->
     OldSubs = subscriptions_for_subscriber_id(SubscriberId),
-    Existing = subscriptions_exist(OldSubs, Topics),
-    add_subscriber(lists:usort(Topics), OldSubs, SubscriberId),
+    LimitedTopics = enforce_subscription_limit(OldSubs, Topics),
+    Existing = subscriptions_exist(OldSubs, LimitedTopics),
+    add_subscriber(lists:usort(subscribable_topics(LimitedTopics)), OldSubs, SubscriberId),
     {QoSTable, _Ign} =
         lists:foldl(
             fun
@@ -105,6 +114,8 @@ subscribe_op(SubscriberId, Topics) ->
                 %% MQTTv5 clauses
                 ({_, {_, {not_allowed, _}}}, {AccQoSTable, WaitSync}) ->
                     {[not_allowed | AccQoSTable], WaitSync};
+                ({_, {_, {quota_exceeded, _}}}, {AccQoSTable, WaitSync}) ->
+                    {[quota_exceeded | AccQoSTable], WaitSync};
                 ({Exists, {T, {QoS, SubOpts}}}, {AccQoSTable, WaitSync}) when
                     is_integer(QoS), is_map(SubOpts)
                 ->
@@ -112,9 +123,73 @@ subscribe_op(SubscriberId, Topics) ->
                     {[QoS | AccQoSTable], WaitSync0}
             end,
             {[], (vmq_config:get_env(subscriber_retain_mode, immediate) == syncwait)},
-            lists:zip(Existing, Topics)
+            lists:zip(Existing, LimitedTopics)
         ),
     {ok, lists:reverse(QoSTable)}.
+
+enforce_subscription_limit(OldSubs, Topics) ->
+    case vmq_config:get_env(max_subscriptions_per_client, 0) of
+        Max when is_integer(Max), Max > 0 ->
+            {LimitedTopics, _} = lists:mapfoldl(
+                fun(Topic, {Count, NewTopics}) ->
+                    case subscription_topic(Topic) of
+                        not_allowed ->
+                            {Topic, {Count, NewTopics}};
+                        T ->
+                            case vmq_subscriber:exists(T, OldSubs) of
+                                true ->
+                                    {Topic, {Count, NewTopics}};
+                                false ->
+                                    case lists:member(T, NewTopics) of
+                                        true ->
+                                            {Topic, {Count, NewTopics}};
+                                        false when Count < Max ->
+                                            {Topic, {Count + 1, [T | NewTopics]}};
+                                        false ->
+                                            {quota_exceeded_subscription(Topic), {Count, NewTopics}}
+                                    end
+                            end
+                    end
+                end,
+                {subscription_count(OldSubs), []},
+                Topics
+            ),
+            LimitedTopics;
+        _ ->
+            Topics
+    end.
+
+subscription_count(Subs) ->
+    lists:sum([length(NodeSubs) || {_Node, _CleanSession, NodeSubs} <- Subs]).
+
+subscription_topic({_T, {_QoS, not_allowed}}) ->
+    not_allowed;
+subscription_topic({_T, not_allowed}) ->
+    not_allowed;
+subscription_topic({_T, {not_allowed, _SubOpts}}) ->
+    not_allowed;
+subscription_topic({_T, {quota_exceeded, _SubOpts}}) ->
+    not_allowed;
+subscription_topic({T, _SubInfo}) ->
+    T.
+
+quota_exceeded_subscription({T, {_QoS, not_allowed}}) ->
+    {T, {_QoS, not_allowed}};
+quota_exceeded_subscription({T, {_QoS, SubOpts}}) when is_map(SubOpts) ->
+    {T, {quota_exceeded, SubOpts}};
+quota_exceeded_subscription({T, _QoS}) ->
+    {T, not_allowed}.
+
+subscribable_topics(Topics) ->
+    lists:filter(
+        fun
+            ({_, not_allowed}) -> false;
+            ({_, {not_allowed, _}}) -> false;
+            ({_, {quota_exceeded, _}}) -> false;
+            (_) -> true
+        end,
+        Topics
+    ).
 
 -spec unsubscribe(flag(), subscriber_id(), [topic()]) -> ok | {error, not_ready}.
 unsubscribe(false, SubscriberId, Topics) ->
@@ -126,6 +201,40 @@ unsubscribe(true, SubscriberId, Topics) ->
 
 unsubscribe_op(SubscriberId, Topics) ->
     del_subscriptions(Topics, SubscriberId).
+
+-spec reauthorize_subscriptions(subscriber_id(), fun((topic(), subinfo()) -> any())) ->
+    {vmq_subscriber:changes(), vmq_subscriber:changes()}.
+reauthorize_subscriptions(SubscriberId, AuthorizeFun) ->
+    Subs0 = subscriptions_for_subscriber_id(SubscriberId),
+    Subs1 =
+        vmq_subscriber:fold(
+            fun({Topic, SubInfo, Node}, AccSubs0) ->
+                case AuthorizeFun(Topic, SubInfo) of
+                    ok ->
+                        AccSubs0;
+                    {ok, Modifiers} when is_tuple(SubInfo), is_map(Modifiers) ->
+                        NewTopics = maps:get(topics, Modifiers, []),
+                        {AccSubs1, _} = vmq_subscriber:add(AccSubs0, NewTopics, Node),
+                        AccSubs1;
+                    {ok, NewTopics} when is_list(NewTopics) ->
+                        {AccSubs1, _} = vmq_subscriber:add(AccSubs0, NewTopics, Node),
+                        AccSubs1;
+                    {error, _Reason} ->
+                        {AccSubs1, _} = vmq_subscriber:remove(AccSubs0, [Topic], Node),
+                        AccSubs1
+                end
+            end,
+            Subs0,
+            Subs0
+        ),
+    case Subs0 =:= Subs1 of
+        true ->
+            ok;
+        false ->
+            ok = vmq_subscriber_db:store(SubscriberId, Subs1),
+            ok = sync_reg_view_update(SubscriberId, Subs0, Subs1)
+    end,
+    vmq_subscriber:get_changes(Subs0, Subs1).
 
 delete_subscriptions(SubscriberId) ->
     del_subscriber(SubscriberId).
@@ -159,7 +268,8 @@ register_subscriber(
                         SubscriberId,
                         StartClean,
                         QueueOpts,
-                        ?NR_OF_REG_RETRIES
+                        ?NR_OF_REG_RETRIES,
+                        AllowRegister
                     )
                 end,
                 60000
@@ -174,7 +284,8 @@ register_subscriber(
                 SubscriberId,
                 StartClean,
                 QueueOpts,
-                ?NR_OF_REG_RETRIES
+                ?NR_OF_REG_RETRIES,
+                AllowRegister
             )
     end;
 register_subscriber(
@@ -192,17 +303,38 @@ register_subscriber(
     end.
 
 register_subscriber_(SessionPid, SubscriberId, StartClean, QueueOpts, N) ->
+    register_subscriber_(SessionPid, SubscriberId, StartClean, QueueOpts, N, false).
+
+register_subscriber_(SessionPid, SubscriberId, StartClean, QueueOpts, N, AllowRegister) ->
+    Timeout = vmq_config:get_env(subscriber_migration_timeout, 5000),
+    Deadline = erlang:monotonic_time(millisecond) + Timeout,
     register_subscriber_(
-        SessionPid, SubscriberId, StartClean, QueueOpts, N, register_subscriber_retry_exhausted
+        SessionPid,
+        SubscriberId,
+        StartClean,
+        QueueOpts,
+        N,
+        register_subscriber_retry_exhausted,
+        Deadline,
+        AllowRegister
     ).
 
 -spec register_subscriber_(
-    pid() | undefined, subscriber_id(), boolean(), map(), non_neg_integer(), any()
+    pid() | undefined,
+    subscriber_id(),
+    boolean(),
+    map(),
+    non_neg_integer(),
+    any(),
+    integer(),
+    boolean()
 ) ->
     {'ok', map()} | {error, any()}.
-register_subscriber_(_, _, _, _, 0, Reason) ->
+register_subscriber_(_, _, _, _, 0, Reason, _, _) ->
     {error, Reason};
-register_subscriber_(SessionPid, SubscriberId, StartClean, QueueOpts, N, Reason) ->
+register_subscriber_(
+    SessionPid, SubscriberId, StartClean, QueueOpts, N, Reason, Deadline, AllowRegister
+) ->
     % won't create new queue in case it already exists
     {ok, QueuePresent, QPid} =
         case vmq_queue_sup_sup:start_queue(SubscriberId) of
@@ -227,107 +359,264 @@ register_subscriber_(SessionPid, SubscriberId, StartClean, QueueOpts, N, Reason)
                 StartClean,
                 QueueOpts,
                 N - 1,
-                {register_subscriber_retry_exhausted, draining}
+                {register_subscriber_retry_exhausted, draining},
+                Deadline,
+                AllowRegister
             );
         _ ->
-            %% remap subscriber... enabling that new messages will
-            %% eventually reach the new queue.  Remapping triggers
-            %% remote nodes to initiate queue migration
-            {SubscriptionsPresent, UpdatedSubs, ChangedNodes} =
-                maybe_remap_subscriber(SubscriberId, StartClean),
-            SessionPresent1 = SubscriptionsPresent or QueuePresent,
-            SessionPresent2 =
-                case StartClean of
-                    true ->
-                        %% SessionPresent is always false in case CleanupSession=true
-                        false;
-                    false when QueuePresent ->
-                        %% no migration expected to happen, as queue is already local.
-                        SessionPresent1;
-                    false ->
-                        Fun = fun(Sid, OldNode) ->
-                            case rpc:call(OldNode, ?MODULE, get_queue_pid, [Sid]) of
-                                not_found ->
-                                    case get_queue_pid(Sid) of
-                                        not_found ->
-                                            block;
-                                        LocalPid when is_pid(LocalPid) ->
-                                            done
-                                    end;
-                                OldPid when is_pid(OldPid) ->
-                                    case vmq_queue:info(OldPid) of
-                                        #{statename := drain} ->
-                                            %% Queue is in draining state, we're done here and
-                                            %% can return to the caller.
-                                            %% TODO: We can improve this by only having a single
-                                            %% rpc call. But this would break backward upgrade
-                                            %% compatibility.
-                                            done;
-                                        _ ->
-                                            block
-                                    end
-                            end
+            case
+                maybe_remap_subscriber(
+                    SubscriberId,
+                    StartClean,
+                    QueueOpts,
+                    QueuePresent,
+                    Deadline,
+                    AllowRegister
+                )
+            of
+                {error, _} = RemapError ->
+                    maybe_cleanup_candidate_queue(QueuePresent, QPid),
+                    RemapError;
+                {SubscriptionsPresent, UpdatedSubs, ChangedNodes, OldQueues} ->
+                    SessionPresent1 = SubscriptionsPresent or QueuePresent,
+                    SessionPresent2 =
+                        case StartClean of
+                            true ->
+                                %% SessionPresent is always false in case CleanupSession=true
+                                false;
+                            false when QueuePresent ->
+                                %% no migration expected to happen, as queue is already local.
+                                SessionPresent1;
+                            false ->
+                                Fun = fun(Sid, OldNode) ->
+                                    old_queue_state(
+                                        Sid,
+                                        OldNode,
+                                        maps:get(OldNode, OldQueues, unknown),
+                                        Deadline,
+                                        AllowRegister
+                                    )
+                                end,
+                                case
+                                    block_until(
+                                        SubscriberId,
+                                        UpdatedSubs,
+                                        ChangedNodes,
+                                        Fun,
+                                        Deadline
+                                    )
+                                of
+                                    ok -> SessionPresent1;
+                                    {error, _} = Error -> Error
+                                end
                         end,
-                        block_until(SubscriberId, UpdatedSubs, ChangedNodes, Fun),
-                        SessionPresent1
-                end,
-            case catch vmq_queue:add_session(QPid, SessionPid, QueueOpts) of
-                {'EXIT', {normal, _}} ->
-                    %% queue went down in the meantime, retry
-                    register_subscriber_(
-                        SessionPid,
-                        SubscriberId,
-                        StartClean,
-                        QueueOpts,
-                        N - 1,
-                        register_subscriber_retry_exhausted
-                    );
-                {'EXIT', {noproc, _}} ->
-                    timer:sleep(100),
-                    %% queue was stopped in the meantime, retry
-                    register_subscriber_(
-                        SessionPid,
-                        SubscriberId,
-                        StartClean,
-                        QueueOpts,
-                        N - 1,
-                        register_subscriber_retry_exhausted
-                    );
-                {'EXIT', Reason} ->
-                    {error, Reason};
-                {error, draining} ->
-                    %% queue is still draining it's offline queue to a different
-                    %% remote queue. This can happen if a client hops around
-                    %% different nodes very frequently... adjust load balancing!!
-                    timer:sleep(100),
-                    register_subscriber_(
-                        SessionPid,
-                        SubscriberId,
-                        StartClean,
-                        QueueOpts,
-                        N - 1,
-                        {register_subscriber_retry_exhausted, draining}
-                    );
-                {error, {cleanup, _Reason}} ->
-                    %% queue is still cleaning up.
-                    timer:sleep(100),
-                    register_subscriber_(
-                        SessionPid,
-                        SubscriberId,
-                        StartClean,
-                        QueueOpts,
-                        N - 1,
-                        register_subscriber_retry_exhausted
-                    );
-                {ok, Opts} ->
-                    {ok, Opts#{
-                        session_present => SessionPresent2,
-                        queue_pid => QPid
-                    }}
+                    case SessionPresent2 of
+                        {error, _} = BlockError ->
+                            BlockError;
+                        _ ->
+                            add_session(
+                                SessionPid,
+                                SubscriberId,
+                                StartClean,
+                                QueueOpts,
+                                N,
+                                Reason,
+                                QPid,
+                                SessionPresent2,
+                                Deadline,
+                                AllowRegister
+                            )
+                    end
             end
     end.
 
-%% block_until/4 has three cases to consider, the logic for
+%% Whether the queue of SubscriberId on OldNode is out of the way.
+old_queue_state(Sid, OldNode, OldQueue, Deadline, AllowRegister) ->
+    case lists:member(OldNode, nodes()) of
+        false ->
+            %% The old node is down: its queue can't be migrated, so there is
+            %% nothing to wait for.
+            done;
+        true ->
+            old_queue_state_(Sid, OldNode, OldQueue, Deadline, AllowRegister)
+    end.
+
+old_queue_state_(Sid, OldNode, unknown, Deadline, AllowRegister) ->
+    case remaining_time(Deadline) of
+        timeout ->
+            migration_timeout(OldNode, AllowRegister);
+        Timeout ->
+            case rpc:call(OldNode, ?MODULE, get_queue_pid, [Sid], Timeout) of
+                not_found ->
+                    case get_queue_pid(Sid) of
+                        not_found ->
+                            block;
+                        LocalPid when is_pid(LocalPid) ->
+                            done
+                    end;
+                OldPid when is_pid(OldPid) ->
+                    old_queue_state_(Sid, OldNode, OldPid, Deadline, AllowRegister);
+                {badrpc, Reason} ->
+                    old_node_rpc_error(OldNode, Reason, AllowRegister)
+            end
+    end;
+old_queue_state_(Sid, OldNode, disconnected, Deadline, AllowRegister) ->
+    %% The node reconnected after preflight. Query its queue before deciding
+    %% that there is nothing to migrate.
+    old_queue_state_(Sid, OldNode, unknown, Deadline, AllowRegister);
+old_queue_state_(_Sid, _OldNode, unavailable, _Deadline, _AllowRegister) ->
+    %% Availability mode proceeds without waiting for an owner that remained
+    %% connected but did not answer the bounded preflight.
+    done;
+old_queue_state_(_Sid, _OldNode, not_found, _Deadline, _AllowRegister) ->
+    done;
+old_queue_state_(Sid, OldNode, OldPid, Deadline, AllowRegister) when is_pid(OldPid) ->
+    case remaining_time(Deadline) of
+        timeout ->
+            migration_timeout(OldNode, AllowRegister);
+        Timeout ->
+            case vmq_queue:info(OldPid, Timeout) of
+                #{statename := drain} ->
+                    done;
+                #{statename := _} ->
+                    block;
+                {error, noproc} ->
+                    old_queue_state_(Sid, OldNode, unknown, Deadline, AllowRegister);
+                {error, Reason} ->
+                    old_node_rpc_error(OldNode, Reason, AllowRegister)
+            end
+    end.
+
+old_node_rpc_error(OldNode, Reason, AllowRegister) ->
+    case lists:member(OldNode, nodes()) of
+        false ->
+            done;
+        true when AllowRegister ->
+            done;
+        true ->
+            %% Still connected but not answering, e.g. a host that died
+            %% without closing its connections. Refuse rather than leave this
+            %% registration pending while the client reconnects elsewhere.
+            {error, {old_node_unreachable, OldNode, Reason}}
+    end.
+
+migration_timeout(_OldNode, true) ->
+    done;
+migration_timeout(OldNode, false) ->
+    {error, {subscriber_migration_timeout, OldNode}}.
+
+maybe_cleanup_candidate_queue(false, QPid) ->
+    _ = vmq_queue:cleanup(QPid, ?SESSION_TAKEN_OVER),
+    ok;
+maybe_cleanup_candidate_queue(true, _QPid) ->
+    ok.
+
+add_session(
+    SessionPid,
+    SubscriberId,
+    StartClean,
+    QueueOpts,
+    N,
+    RetryReason,
+    QPid,
+    SessionPresent2,
+    Deadline,
+    AllowRegister
+) ->
+    case subscriber_still_local(SubscriberId) of
+        false ->
+            {error, registration_superseded};
+        true ->
+            add_session_(
+                SessionPid,
+                SubscriberId,
+                StartClean,
+                QueueOpts,
+                N,
+                RetryReason,
+                QPid,
+                SessionPresent2,
+                Deadline,
+                AllowRegister
+            )
+    end.
+
+add_session_(
+    SessionPid,
+    SubscriberId,
+    StartClean,
+    QueueOpts,
+    N,
+    _RetryReason,
+    QPid,
+    SessionPresent2,
+    Deadline,
+    AllowRegister
+) ->
+    case catch vmq_queue:add_session(QPid, SessionPid, QueueOpts) of
+        {'EXIT', {normal, _}} ->
+            %% queue went down in the meantime, retry
+            register_subscriber_(
+                SessionPid,
+                SubscriberId,
+                StartClean,
+                QueueOpts,
+                N - 1,
+                register_subscriber_retry_exhausted,
+                Deadline,
+                AllowRegister
+            );
+        {'EXIT', {noproc, _}} ->
+            timer:sleep(100),
+            %% queue was stopped in the meantime, retry
+            register_subscriber_(
+                SessionPid,
+                SubscriberId,
+                StartClean,
+                QueueOpts,
+                N - 1,
+                register_subscriber_retry_exhausted,
+                Deadline,
+                AllowRegister
+            );
+        {'EXIT', ExitReason} ->
+            {error, ExitReason};
+        {error, draining} ->
+            %% queue is still draining it's offline queue to a different
+            %% remote queue. This can happen if a client hops around
+            %% different nodes very frequently... adjust load balancing!!
+            timer:sleep(100),
+            register_subscriber_(
+                SessionPid,
+                SubscriberId,
+                StartClean,
+                QueueOpts,
+                N - 1,
+                {register_subscriber_retry_exhausted, draining},
+                Deadline,
+                AllowRegister
+            );
+        {error, {cleanup, _Reason}} ->
+            %% queue is still cleaning up.
+            timer:sleep(100),
+            register_subscriber_(
+                SessionPid,
+                SubscriberId,
+                StartClean,
+                QueueOpts,
+                N - 1,
+                register_subscriber_retry_exhausted,
+                Deadline,
+                AllowRegister
+            );
+        {ok, Opts} ->
+            {ok, Opts#{
+                session_present => SessionPresent2,
+                queue_pid => QPid
+            }}
+    end.
+
+%% block_until/5 has three cases to consider, the logic for
 %% these cases are handled by the BlockCond function
 %%
 %% migrate queue to local node (register_subscriber):
@@ -342,27 +631,42 @@ register_subscriber_(SessionPid, SubscriberId, StartClean, QueueOpts, N, Reason)
 %% migrate dead queue (node down) to another node in cluster (including this one):
 %%
 %%    we have no local queue, but wait until the (offline) queue exists on target node.
-block_until(_, _, [], _) ->
-    ok;
-block_until(SubscriberId, UpdatedSubs, [Node | Rest] = ChangedNodes, BlockCond) ->
+block_until(SubscriberId, UpdatedSubs, [], _, _) ->
+    case same_owners(subscriptions_for_subscriber_id(SubscriberId), UpdatedSubs) of
+        true -> ok;
+        false -> {error, registration_superseded}
+    end;
+block_until(SubscriberId, UpdatedSubs, [Node | Rest] = ChangedNodes, BlockCond, Deadline) ->
     %% the call to subscriptions_for_subscriber_id will resolve any remaining
     %% conflicts to this entry by broadcasting the resolved value to the
     %% other nodes
-    case subscriptions_for_subscriber_id(SubscriberId) of
-        UpdatedSubs ->
-            ok;
-        _ ->
-            %% in case the subscriptions were resolved elsewhere in the meantime
-            %% we'll write 'our' version of the remapped subscriptions
-            vmq_subscriber_db:store(SubscriberId, UpdatedSubs)
-    end,
-
-    case BlockCond(SubscriberId, Node) of
-        block ->
-            timer:sleep(100),
-            block_until(SubscriberId, UpdatedSubs, ChangedNodes, BlockCond);
-        done ->
-            block_until(SubscriberId, UpdatedSubs, Rest, BlockCond)
+    CurrentSubs = subscriptions_for_subscriber_id(SubscriberId),
+    case same_owners(CurrentSubs, UpdatedSubs) of
+        false ->
+            %% A newer registration or SWC conflict resolution moved this
+            %% subscriber elsewhere. Never reassert stale ownership.
+            {error, registration_superseded};
+        true ->
+            case BlockCond(SubscriberId, Node) of
+                {error, _} = Error ->
+                    Error;
+                block ->
+                    case remaining_time(Deadline) of
+                        timeout ->
+                            {error, subscriber_migration_timeout};
+                        Remaining ->
+                            timer:sleep(min(100, Remaining)),
+                            block_until(
+                                SubscriberId,
+                                UpdatedSubs,
+                                ChangedNodes,
+                                BlockCond,
+                                Deadline
+                            )
+                    end;
+                done ->
+                    block_until(SubscriberId, UpdatedSubs, Rest, BlockCond, Deadline)
+            end
     end.
 
 -spec register_session(subscriber_id(), map()) ->
@@ -396,6 +700,7 @@ publish(
         mountpoint = MP,
         routing_key = Topic,
         payload = Payload,
+        qos = PubQoS,
         retain = IsRetain,
         properties = Properties
     } = Msg
@@ -410,12 +715,13 @@ publish(
             publish_fold_wrapper(RegView, ClientId, Topic, Msg);
         true ->
             %% retain set action
-            vmq_retain_srv:insert(MP, Topic, #retain_msg{
+            RetainResult = vmq_retain_srv:insert(MP, Topic, #retain_msg{
                 payload = Payload,
                 properties = Properties,
-                expiry_ts = maybe_set_expiry_ts(Properties)
+                expiry_ts = maybe_set_expiry_ts(Properties),
+                qos = PubQoS
             }),
-            publish_fold_wrapper(RegView, ClientId, Topic, Msg);
+            maybe_publish_retained(RetainResult, RegView, ClientId, Topic, Msg);
         false ->
             publish_fold_wrapper(RegView, ClientId, Topic, Msg)
     end;
@@ -427,6 +733,7 @@ publish(
         mountpoint = MP,
         routing_key = Topic,
         payload = Payload,
+        qos = PubQoS,
         properties = Properties,
         retain = IsRetain
     } = Msg
@@ -439,12 +746,13 @@ publish(
             publish_fold_wrapper(RegView, ClientId, Topic, Msg);
         true when (IsRetain == true) ->
             %% retain set action
-            vmq_retain_srv:insert(MP, Topic, #retain_msg{
+            RetainResult = vmq_retain_srv:insert(MP, Topic, #retain_msg{
                 payload = Payload,
                 properties = Properties,
-                expiry_ts = maybe_set_expiry_ts(Properties)
+                expiry_ts = maybe_set_expiry_ts(Properties),
+                qos = PubQoS
             }),
-            publish_fold_wrapper(RegView, ClientId, Topic, Msg);
+            maybe_publish_retained(RetainResult, RegView, ClientId, Topic, Msg);
         true ->
             publish_fold_wrapper(RegView, ClientId, Topic, Msg);
         false ->
@@ -455,13 +763,15 @@ publish(
 -spec route_remote_msg(module(), mountpoint(), topic(), msg()) -> ok.
 route_remote_msg(RegView, MP, Topic, Msg) ->
     SubscriberId = {MP, ?INTERNAL_CLIENT_ID},
-    Acc = #publish_fold_acc{msg = Msg},
+    Acc = #publish_fold_acc{msg = Msg, default_deliver_msg = default_deliver_msg(Msg)},
     _ = vmq_reg_view:fold(RegView, SubscriberId, Topic, fun route_remote_msg_fold_fun/3, Acc),
     % don't increment the router_matches_[local|remote] here, as they're already counted
     % at the origin node.
     ok.
 route_remote_msg_fold_fun({_, _} = SubscriberIdAndSubInfo, From, Acc) ->
     publish_fold_fun(SubscriberIdAndSubInfo, From, Acc);
+route_remote_msg_fold_fun({_, _, _} = SubscriberIdSubInfoAndQPid, From, Acc) ->
+    publish_fold_fun(SubscriberIdSubInfoAndQPid, From, Acc);
 route_remote_msg_fold_fun(_Node, _, Acc) ->
     %% we ignore remote subscriptions, they are already covered
     %% by original publisher
@@ -477,7 +787,10 @@ publish_fold_wrapper(
         mountpoint = MP
     } = Msg
 ) ->
-    Acc = #publish_fold_acc{msg = Msg},
+    Acc = #publish_fold_acc{
+        msg = Msg,
+        default_deliver_msg = default_deliver_msg(Msg)
+    },
     #publish_fold_acc{
         msg = NewMsg,
         subscriber_groups = SubscriberGroups,
@@ -492,26 +805,51 @@ publish_fold_wrapper(
     {ok, {LocalMatches1, RemoteMatches1}}.
 
 %% publish_fold_fun/3 is used as the fold function in RegView:fold/4
+publish_fold_fun({SubscriberId, {_, #{no_local := true}}, _QPid}, SubscriberId, Acc) ->
+    %% Publisher is the same as subscriber, discard.
+    Acc;
 publish_fold_fun({SubscriberId, {_, #{no_local := true}}}, SubscriberId, Acc) ->
     %% Publisher is the same as subscriber, discard.
     Acc;
+publish_fold_fun(
+    {{_, _} = SubscriberId, SubInfo, CachedQPid},
+    _FromClientId,
+    #publish_fold_acc{
+        msg = Msg0,
+        default_deliver_msg = DefaultMsg,
+        local_matches = N
+    } = Acc
+) ->
+    QoS = qos(SubInfo),
+    case cached_queue_pid(SubscriberId, CachedQPid) of
+        not_found ->
+            Acc;
+        QPid ->
+            Msg1 = decorated_deliver(SubInfo, Msg0, DefaultMsg),
+            ok = vmq_queue:enqueue_deliver(QPid, QoS, Msg1),
+            Acc#publish_fold_acc{
+                local_matches = N + 1
+            }
+    end;
 publish_fold_fun(
     {{_, _} = SubscriberId, SubInfo},
     _FromClientId,
     #publish_fold_acc{
         msg = Msg0,
+        default_deliver_msg = DefaultMsg,
         local_matches = N
     } = Acc
 ) ->
+    QoS = qos(SubInfo),
     case get_queue_pid(SubscriberId) of
         not_found ->
             Acc;
         QPid ->
-            Msg1 = handle_rap_flag(SubInfo, Msg0),
-            Msg2 = maybe_add_sub_id(SubInfo, Msg1),
-            QoS = qos(SubInfo),
-            ok = vmq_queue:enqueue(QPid, {deliver, QoS, Msg2}),
-            Acc#publish_fold_acc{local_matches = N + 1}
+            Msg1 = decorated_deliver(SubInfo, Msg0, DefaultMsg),
+            ok = vmq_queue:enqueue_deliver(QPid, QoS, Msg1),
+            Acc#publish_fold_acc{
+                local_matches = N + 1
+            }
     end;
 publish_fold_fun({_Node, _Group, SubscriberId, #{no_local := true}}, SubscriberId, Acc) ->
     %% Publisher is the same as subscriber, discard.
@@ -537,17 +875,40 @@ publish_fold_fun(Node, _FromClientId, #publish_fold_acc{msg = Msg, remote_matche
             Acc
     end.
 
+cached_queue_pid(SubscriberId, QPid) when is_pid(QPid) ->
+    case erlang:is_process_alive(QPid) of
+        true -> QPid;
+        false -> get_queue_pid(SubscriberId)
+    end;
+cached_queue_pid(SubscriberId, _CachedQPid) ->
+    get_queue_pid(SubscriberId).
+
+default_deliver_msg(Msg) ->
+    Msg#vmq_msg{retain = false}.
+
+decorated_deliver({_QoS, #{rap := true, sub_id := SubId}}, Msg, _DefaultMsg) ->
+    add_sub_id(SubId, Msg);
+decorated_deliver({_QoS, #{rap := true}}, Msg, _DefaultMsg) ->
+    Msg;
+decorated_deliver({_QoS, #{sub_id := SubId}}, _Msg, DefaultMsg) ->
+    add_sub_id(SubId, DefaultMsg);
+decorated_deliver({_QoS, _Opts}, _Msg, DefaultMsg) ->
+    DefaultMsg;
+decorated_deliver(_QoS, _Msg, DefaultMsg) ->
+    DefaultMsg.
+
+add_sub_id(SubId, #vmq_msg{properties = Props} = Msg) ->
+    Msg#vmq_msg{properties = Props#{p_subscription_id => [SubId]}}.
+
 maybe_set_expiry_ts(#{p_message_expiry_interval := ExpireAfter}) ->
     {vmq_time:timestamp(second) + ExpireAfter, ExpireAfter};
 maybe_set_expiry_ts(_) ->
     undefined.
 
--spec handle_rap_flag(subinfo(), msg()) -> msg().
-handle_rap_flag({_QoS, #{rap := true}}, Msg) ->
-    Msg;
-handle_rap_flag(_SubInfo, Msg) ->
-    %% Default is to set the retain flag to false to be compatible with MQTTv3
-    Msg#vmq_msg{retain = false}.
+maybe_publish_retained(ok, RegView, ClientId, Topic, Msg) ->
+    publish_fold_wrapper(RegView, ClientId, Topic, Msg);
+maybe_publish_retained({error, quota_exceeded}, _RegView, _ClientId, _Topic, _Msg) ->
+    {error, {quota_exceeded, #{}}}.
 
 maybe_add_sub_id({_, #{sub_id := SubId}}, #vmq_msg{properties = Props} = Msg) ->
     Msg#vmq_msg{properties = Props#{p_subscription_id => [SubId]}};
@@ -600,13 +961,34 @@ deliver_retained({MP, _} = SubscriberId, Topic, QoS, SubOpts, WaitSync) ->
     vmq_retain_srv:match_fold(
         fun
             (
-                {{_M, T}, #retain_msg{
-                    payload = Payload,
-                    properties = Properties,
-                    expiry_ts = ExpiryTs
-                }},
+                {
+                    {_M, T},
+                    #retain_msg{
+                        payload = Payload,
+                        properties = Properties,
+                        expiry_ts = ExpiryTs,
+                        qos = PubQoS
+                    } = RetainMessage
+                },
                 _
             ) ->
+                Msg = #vmq_msg{
+                    routing_key = T,
+                    payload = retain_pre(Payload),
+                    retain = true,
+                    qos = PubQoS,
+                    dup = false,
+                    mountpoint = MP,
+                    msg_ref = vmq_mqtt_fsm_util:msg_ref(),
+                    expiry_ts = ExpiryTs,
+                    properties = Properties
+                },
+                Msg1 = maybe_add_sub_id({QoS, SubOpts}, Msg),
+                maybe_delete_expired(ExpiryTs, MP, T, RetainMessage),
+                vmq_queue:front(QPid, {deliver, QoS, Msg1});
+            ({{_M, T}, {retain_msg, Payload, Properties, ExpiryTs} = RetainMessage}, _) ->
+                %% Records persisted before publication QoS was stored cannot be
+                %% capped reliably. Preserve their previous delivery behaviour.
                 Msg = #vmq_msg{
                     routing_key = T,
                     payload = retain_pre(Payload),
@@ -619,7 +1001,7 @@ deliver_retained({MP, _} = SubscriberId, Topic, QoS, SubOpts, WaitSync) ->
                     properties = Properties
                 },
                 Msg1 = maybe_add_sub_id({QoS, SubOpts}, Msg),
-                maybe_delete_expired(ExpiryTs, MP, Topic),
+                maybe_delete_expired(ExpiryTs, MP, T, RetainMessage),
                 vmq_queue:front(QPid, {deliver, QoS, Msg1});
             ({{_M, T}, Payload}, _) when is_binary(Payload) ->
                 %% compatibility with old style retained messages.
@@ -641,12 +1023,12 @@ deliver_retained({MP, _} = SubscriberId, Topic, QoS, SubOpts, WaitSync) ->
     ),
     Ret0.
 
-maybe_delete_expired(undefined, _, _) ->
+maybe_delete_expired(undefined, _, _, _) ->
     ok;
-maybe_delete_expired({Ts, _}, MP, Topic) ->
+maybe_delete_expired({Ts, _}, MP, Topic, RetainMessage) ->
     case vmq_time:is_past(Ts) of
         true ->
-            vmq_retain_srv:delete(MP, Topic);
+            vmq_retain_srv:delete_if_expired(MP, Topic, RetainMessage);
         _ ->
             ok
     end.
@@ -784,6 +1166,7 @@ trigger_migration(
     Subs = subscriptions_for_subscriber_id(SubscriberId),
     UpdatedSubs = vmq_subscriber:change_node(Subs, OldNode, Target, false),
     vmq_subscriber_db:store(SubscriberId, UpdatedSubs),
+    sync_reg_view_update(SubscriberId, Subs, UpdatedSubs),
     S1 = S#{
         draining_queues => [Q | DQueues],
         draining_cnt => DCnt + 1,
@@ -809,7 +1192,7 @@ fix_dead_queues(DeadNodes, AccTargets) ->
     ?LOG_INFO("dead queues summary: ~p queues fixed", [N]).
 
 fix_dead_queue(SubscriberId, Subs, {DeadNodes, [Target | Targets], N}) ->
-    %%% Why not use maybe_remap_subscriber/2:
+    %%% Why not use maybe_remap_subscriber/3:
     %%%  it is possible that the original subscriber has used
     %%%  allow_multiple_sessions=true
     %%%
@@ -866,8 +1249,10 @@ replace_dead_queue(SubscriberId, _DeadNodes, _StartClean = true) ->
             %% clients on other nodes to be disconnected (if
             %% allow_multiple_sessions=false) (TODO: formalize this behaviour
             %% in a test-case) and they'll then reconnect.
+            OldSubs = subscriptions_for_subscriber_id(SubscriberId),
             Subs = vmq_subscriber:new(true),
             vmq_subscriber_db:store(SubscriberId, Subs),
+            sync_reg_view_update(SubscriberId, OldSubs, Subs),
             %% no local queue, so we delete the client information.
             del_subscriber(SubscriberId),
             ok;
@@ -894,7 +1279,8 @@ replace_dead_queue(SubscriberId, DeadNodes, _StartClean = false) ->
             NewSubs = rewrite_dead_nodes(LocalSubs, DeadNodes, node(), false),
             %% store the updated subs, also to make sure to
             %% propagate the new values to all other nodes.
-            vmq_subscriber_db:store(SubscriberId, NewSubs)
+            vmq_subscriber_db:store(SubscriberId, NewSubs),
+            sync_reg_view_update(SubscriberId, LocalSubs, NewSubs)
     end.
 
 rewrite_dead_nodes(Subs, DeadNodes, TargetNode, CleanSession) ->
@@ -1083,18 +1469,30 @@ direct_plugin_exports(LogName, Opts) ->
 subscribe_subscriber_changes() ->
     vmq_subscriber_db:subscribe_db_events().
 
+subscribe_subscriber_changes(Opts) ->
+    vmq_subscriber_db:subscribe_db_events(Opts).
+
 fold_subscriptions(FoldFun, Acc) ->
     fold_subscribers(
-        fun({MP, _} = SubscriberId, [{_, CleanSession, _}] = Subs, AAcc) ->
+        fun(SubscriberId, Subs, AAcc) ->
+            fold_subscriber_subscriptions(SubscriberId, Subs, FoldFun, AAcc)
+        end,
+        Acc
+    ).
+
+fold_subscriber_subscriptions({MP, _} = SubscriberId, Subs, FoldFun, Acc) ->
+    lists:foldl(
+        fun({_, CleanSession, _} = NodeSubs, AAcc) ->
             vmq_subscriber:fold(
                 fun({Topic, QoS, Node}, AAAcc) ->
                     FoldFun({MP, Topic, {SubscriberId, QoS, Node, CleanSession}}, AAAcc)
                 end,
                 AAcc,
-                Subs
+                [NodeSubs]
             )
         end,
-        Acc
+        Acc,
+        Subs
     ).
 
 fold_subscribers(FoldFun, Acc) ->
@@ -1128,7 +1526,8 @@ add_subscriber(Topics, OldSubs, SubscriberId) ->
         ),
     case vmq_subscriber:add(OldSubs, NewSubs) of
         {NewSubs0, true} ->
-            vmq_subscriber_db:store(SubscriberId, NewSubs0);
+            vmq_subscriber_db:store(SubscriberId, NewSubs0),
+            sync_reg_view_changes(SubscriberId, OldSubs, NewSubs0);
         _ ->
             ok
     end.
@@ -1139,44 +1538,182 @@ subscriptions_exist(OldSubs, Topics) ->
 
 -spec del_subscriber(subscriber_id()) -> ok.
 del_subscriber(SubscriberId) ->
-    vmq_subscriber_db:delete(SubscriberId).
+    OldSubs = subscriptions_for_subscriber_id(SubscriberId),
+    vmq_subscriber_db:delete(SubscriberId),
+    sync_reg_view_update(SubscriberId, OldSubs, []).
 
 -spec del_subscriptions([topic()], subscriber_id()) -> ok.
 del_subscriptions(Topics, SubscriberId) ->
     OldSubs = subscriptions_for_subscriber_id(SubscriberId),
     case vmq_subscriber:remove(OldSubs, Topics) of
         {NewSubs, true} ->
-            vmq_subscriber_db:store(SubscriberId, NewSubs);
+            vmq_subscriber_db:store(SubscriberId, NewSubs),
+            sync_reg_view_changes(SubscriberId, OldSubs, NewSubs);
         _ ->
             ok
     end.
 
-%% the return value is used to inform the caller
-%% if a session was already present for the given
-%% subscriber id.
--spec maybe_remap_subscriber(subscriber_id(), boolean()) ->
-    {boolean(), undefined | vmq_subscriber:subs(), [node()]}.
-maybe_remap_subscriber(SubscriberId, _StartClean = true) ->
+sync_reg_view_update(SubscriberId, OldSubs, NewSubs) ->
+    RegView = vmq_config:get_env(default_reg_view, vmq_reg_trie),
+    try vmq_reg_view:update_subscriber(RegView, SubscriberId, OldSubs, NewSubs) of
+        ok -> ok;
+        {error, not_ready} -> ok
+    catch
+        exit:{noproc, _} -> ok;
+        exit:{normal, _} -> ok
+    end.
+
+sync_reg_view_changes(SubscriberId, OldSubs, NewSubs) ->
+    {ToRemove, ToAdd} = vmq_subscriber:get_changes(one_pass_ordered, OldSubs, NewSubs),
+    sync_reg_view_delta(SubscriberId, ToRemove, ToAdd).
+
+sync_reg_view_delta(_SubscriberId, [], []) ->
+    ok;
+sync_reg_view_delta(SubscriberId, ToRemove, ToAdd) ->
+    RegView = vmq_config:get_env(default_reg_view, vmq_reg_trie),
+    try vmq_reg_view:update_subscriber_changes(RegView, SubscriberId, ToRemove, ToAdd) of
+        ok -> ok;
+        {error, not_ready} -> ok
+    catch
+        exit:{noproc, _} -> ok;
+        exit:{normal, _} -> ok
+    end.
+
+%% The return value is used to inform the caller if a session was already
+%% present for the subscriber id. For a remote persistent session, check that
+%% all old owners answer before publishing the new owner. A refused CONNECT
+%% must not trigger a queue migration when the old node recovers.
+-spec maybe_remap_subscriber(subscriber_id(), boolean(), map(), boolean(), integer(), boolean()) ->
+    {boolean(), vmq_subscriber:subs(), [node()], map()} | {error, any()}.
+maybe_remap_subscriber(
+    SubscriberId, _StartClean = true, QueueOpts, _QueuePresent, _Deadline, _AllowRegister
+) ->
     %% no need to remap, we can delete this subscriber
     %% we overwrite any other value
-    Subs = vmq_subscriber:new(true),
+    OldSubs = subscriptions_for_subscriber_id(SubscriberId),
+    %% A clean start only drops the old session. Whether the new one outlives
+    %% the connection is up to the queue: an MQTT 5 session with a Session
+    %% Expiry Interval does, so it's stored like clean_session=false and its
+    %% queue and subscriptions are restored after a node restart.
+    Subs = vmq_subscriber:new(maps:get(cleanup_on_disconnect, QueueOpts, true)),
     vmq_subscriber_db:store(SubscriberId, Subs),
-    {false, Subs, []};
-maybe_remap_subscriber(SubscriberId, _StartClean = false) ->
+    sync_reg_view_update(SubscriberId, OldSubs, Subs),
+    {false, Subs, [], #{}};
+maybe_remap_subscriber(
+    SubscriberId, _StartClean = false, _QueueOpts, QueuePresent, Deadline, AllowRegister
+) ->
     case vmq_subscriber_db:read(SubscriberId) of
         undefined ->
             %% Store empty Subscriber Data
             Subs = vmq_subscriber:new(false),
             vmq_subscriber_db:store(SubscriberId, Subs),
-            {false, Subs, []};
+            sync_reg_view_update(SubscriberId, [], Subs),
+            {false, Subs, [], #{}};
         Subs ->
             case vmq_subscriber:change_node_all(Subs, node(), false) of
                 {NewSubs, ChangedNodes} when length(ChangedNodes) > 0 ->
-                    vmq_subscriber_db:store(SubscriberId, NewSubs),
-                    {true, NewSubs, ChangedNodes};
+                    case
+                        preflight_old_queues(
+                            SubscriberId,
+                            ChangedNodes,
+                            QueuePresent,
+                            Deadline,
+                            AllowRegister
+                        )
+                    of
+                        {ok, OldQueues} ->
+                            vmq_subscriber_db:store(SubscriberId, NewSubs),
+                            sync_reg_view_update(SubscriberId, Subs, NewSubs),
+                            {true, NewSubs, ChangedNodes, OldQueues};
+                        {error, _} = Error ->
+                            Error
+                    end;
                 _ ->
-                    {true, Subs, []}
+                    {true, Subs, [], #{}}
             end
+    end.
+
+preflight_old_queues(_SubscriberId, _ChangedNodes, true, _Deadline, _AllowRegister) ->
+    %% An existing local queue means no remote migration is expected.
+    {ok, #{}};
+preflight_old_queues(SubscriberId, ChangedNodes, false, Deadline, AllowRegister) ->
+    lists:foldl(
+        fun
+            (_OldNode, {error, _} = Error) ->
+                Error;
+            (OldNode, {ok, Acc}) ->
+                case preflight_old_queue(SubscriberId, OldNode, Deadline, AllowRegister) of
+                    {ok, OldQueue} -> {ok, Acc#{OldNode => OldQueue}};
+                    {error, _} = Error -> Error
+                end
+        end,
+        {ok, #{}},
+        ChangedNodes
+    ).
+
+preflight_old_queue(SubscriberId, OldNode, Deadline, AllowRegister) ->
+    case lists:member(OldNode, nodes()) of
+        false ->
+            {ok, disconnected};
+        true ->
+            case remaining_time(Deadline) of
+                timeout ->
+                    unavailable_old_queue(OldNode, timeout, AllowRegister);
+                Timeout ->
+                    case rpc:call(OldNode, ?MODULE, get_queue_pid, [SubscriberId], Timeout) of
+                        not_found ->
+                            {ok, not_found};
+                        OldPid when is_pid(OldPid) ->
+                            preflight_old_queue_pid(
+                                OldNode, OldPid, Deadline, AllowRegister
+                            );
+                        {badrpc, Reason} ->
+                            unavailable_old_queue(OldNode, Reason, AllowRegister)
+                    end
+            end
+    end.
+
+preflight_old_queue_pid(OldNode, OldPid, Deadline, AllowRegister) ->
+    case remaining_time(Deadline) of
+        timeout ->
+            unavailable_old_queue(OldNode, timeout, AllowRegister);
+        Timeout ->
+            case vmq_queue:info(OldPid, Timeout) of
+                #{statename := _} ->
+                    {ok, OldPid};
+                {error, noproc} ->
+                    {ok, not_found};
+                {error, Reason} ->
+                    unavailable_old_queue(OldNode, Reason, AllowRegister)
+            end
+    end.
+
+unavailable_old_queue(OldNode, Reason, AllowRegister) ->
+    case lists:member(OldNode, nodes()) of
+        false ->
+            {ok, disconnected};
+        true when AllowRegister ->
+            %% Availability mode explicitly accepts a temporary split-brain
+            %% session. SWC chooses the surviving owner when the split heals.
+            {ok, unavailable};
+        true ->
+            {error, {old_node_unreachable, OldNode, Reason}}
+    end.
+
+subscriber_still_local(SubscriberId) ->
+    case vmq_subscriber_db:read(SubscriberId) of
+        undefined -> false;
+        Subs -> lists:usort(vmq_subscriber:get_nodes(Subs)) =:= [node()]
+    end.
+
+same_owners(Subs1, Subs2) ->
+    lists:usort(vmq_subscriber:get_nodes(Subs1)) =:=
+        lists:usort(vmq_subscriber:get_nodes(Subs2)).
+
+remaining_time(Deadline) ->
+    case Deadline - erlang:monotonic_time(millisecond) of
+        Remaining when Remaining > 0 -> Remaining;
+        _ -> timeout
     end.
 
 -spec get_session_pids(subscriber_id()) ->
@@ -1245,7 +1782,8 @@ retain_pre(FutureRetain) when
 
 -spec if_ready(_, _) -> any().
 if_ready(Fun, Args) ->
-    case persistent_term:get(subscribe_trie_ready, 0) of
+    RegView = vmq_config:get_env(default_reg_view, vmq_reg_trie),
+    case persistent_term:get({subscribe_trie_ready, RegView}, 0) of
         1 ->
             apply(Fun, Args);
         0 ->

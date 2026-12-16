@@ -19,7 +19,7 @@
 -include_lib("kernel/include/logger.hrl").
 
 %% Application callbacks
--export([start/2, stop/1]).
+-export([start/2, prep_stop/1, stop/1]).
 
 %% ===================================================================
 %% Application callbacks
@@ -27,8 +27,8 @@
 
 -spec start(_, _) -> {'error', _} | {'ok', pid()} | {'ok', pid(), _}.
 start(_StartType, _StartArgs) ->
-    ok = vmq_metadata:start(),
-    ok = vmq_message_store:start(),
+    ok = ensure_started(vmq_metadata:start()),
+    ok = ensure_started(vmq_message_store:start()),
     maybe_update_nodetool(),
     case vmq_server_sup:start_link() of
         {error, _} = E ->
@@ -70,6 +70,16 @@ start_user_plugin(
             ?LOG_WARNING("could not start plugin ~p due to ~p", [PluginName, Reason])
     end.
 
+%% OTP calls prep_stop/1 before the application's supervisor tree is
+%% terminated. Stopping the listeners here lets every connection that is
+%% still open run its FSM terminate/3 (which publishes a scheduled Will)
+%% while the queues, registry and message store are still alive. The old
+%% stop/1 below runs too late, after the tree is gone.
+-spec prep_stop(_) -> any().
+prep_stop(State) ->
+    _ = vmq_ranch_config:stop_all_mqtt_listeners(true),
+    State.
+
 -spec stop(_) -> 'ok'.
 stop(_State) ->
     ok = vmq_ranch_config:stop_all_mqtt_listeners(true),
@@ -86,10 +96,10 @@ maybe_update_nodetool() ->
             ]),
             case escript:extract(Nodetool, []) of
                 {ok, [Shebang, Comment, _, Source]} ->
-                    {ok, UpdatedScriptBin} =
-                        escript:create(binary, [
-                            Shebang, Comment, {emu_args, "+fnu -proto_dist " ++ ProtoDist}, Source
-                        ]),
+                    {ok, UpdatedScriptBin} = erlang:apply(escript, create, [
+                        binary,
+                        [Shebang, Comment, {emu_args, "+fnu -proto_dist " ++ ProtoDist}, Source]
+                    ]),
                     try file:write_file(Nodetool, UpdatedScriptBin) of
                         ok -> ok
                     catch
@@ -111,3 +121,8 @@ maybe_start_syslog() ->
         [] -> ignore;
         _ -> application:start(syslog)
     end.
+
+ensure_started(ok) ->
+    ok;
+ensure_started({error, already_enabled}) ->
+    ok.

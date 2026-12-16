@@ -83,6 +83,15 @@ translate_listeners(Conf) ->
                 {ok, Term} = parse_list_to_term(Val),
                 Term
         end,
+    PluginChainVal =
+        fun
+            (_, undefined, Def) ->
+                Def;
+            (Name, Val, _) when is_list(Val) ->
+                parse_plugin_chain(Name, Val)
+        end,
+
+    EnabledPlugins = enabled_plugins(Conf),
 
     MZip = fun([H | _] = ListOfLists) ->
         %% get default size
@@ -219,12 +228,57 @@ translate_listeners(Conf) ->
     {SSLIPs, SSLAllowAnonymousOverride} = lists:unzip(
         extract("listener.ssl", "allow_anonymous_override", BoolVal, Conf)
     ),
+    {WSIPs, WSAllowAnonymousOverride} = lists:unzip(
+        extract("listener.ws", "allow_anonymous_override", BoolVal, Conf)
+    ),
+    {WS_SSLIPs, WS_SSLAllowAnonymousOverride} = lists:unzip(
+        extract("listener.wss", "allow_anonymous_override", BoolVal, Conf)
+    ),
+
+    {TCPIPs, TCPAuthPlugins} = lists:unzip(
+        extract("listener.tcp", "auth_plugins", PluginChainVal, Conf)
+    ),
+    {SSLIPs, SSLAuthPlugins} = lists:unzip(
+        extract("listener.ssl", "auth_plugins", PluginChainVal, Conf)
+    ),
+    {WSIPs, WSAuthPlugins} = lists:unzip(
+        extract("listener.ws", "auth_plugins", PluginChainVal, Conf)
+    ),
+    {WS_SSLIPs, WSSAuthPlugins} = lists:unzip(
+        extract("listener.wss", "auth_plugins", PluginChainVal, Conf)
+    ),
+
+    {TCPIPs, TCPAuthzPlugins} = lists:unzip(
+        extract("listener.tcp", "authz_plugins", PluginChainVal, Conf)
+    ),
+    {SSLIPs, SSLAuthzPlugins} = lists:unzip(
+        extract("listener.ssl", "authz_plugins", PluginChainVal, Conf)
+    ),
+    {WSIPs, WSAuthzPlugins} = lists:unzip(
+        extract("listener.ws", "authz_plugins", PluginChainVal, Conf)
+    ),
+    {WS_SSLIPs, WSSAuthzPlugins} = lists:unzip(
+        extract("listener.wss", "authz_plugins", PluginChainVal, Conf)
+    ),
+
+    {TCPIPs, TCPForwardConnectionOpts} = lists:unzip(
+        extract("listener.tcp", "forward_connection_opts", BoolVal, Conf)
+    ),
+    {WSIPs, WSForwardConnectionOpts} = lists:unzip(
+        extract("listener.ws", "forward_connection_opts", BoolVal, Conf)
+    ),
 
     {TCPIPs, TCPBufferSizes} = lists:unzip(
         extract("listener.tcp", "buffer_sizes", StringIntegerListVal, Conf)
     ),
     {SSLIPs, SSLBufferSizes} = lists:unzip(
         extract("listener.ssl", "buffer_sizes", StringIntegerListVal, Conf)
+    ),
+    {TCPIPs, TCPActiveN} = lists:unzip(
+        extract("listener.tcp", "active_n", IntVal, Conf)
+    ),
+    {SSLIPs, SSLActiveN} = lists:unzip(
+        extract("listener.ssl", "active_n", IntVal, Conf)
     ),
     {VMQIPs, VMQBufferSizes} = lists:unzip(
         extract("listener.vmq", "buffer_sizes", StringIntegerListVal, Conf)
@@ -305,6 +359,9 @@ translate_listeners(Conf) ->
     {SSLIPs, SSLForwardClientCerts} = lists:unzip(
         extract("listener.ssl", "forward_connection_opts", BoolVal, Conf)
     ),
+    {SSLIPs, SSLPartialChain} = lists:unzip(
+        extract("listener.ssl", "partial_chain", BoolVal, Conf)
+    ),
     {SSLIPs, SSLPSKSupport} = lists:unzip(
         extract("listener.ssl", "psk_support", BoolVal, Conf)
     ),
@@ -337,6 +394,9 @@ translate_listeners(Conf) ->
     {WS_SSLIPs, WS_SSLForwardClientCerts} = lists:unzip(
         extract("listener.wss", "forward_connection_opts", BoolVal, Conf)
     ),
+    {WS_SSLIPs, WS_SSLPartialChain} = lists:unzip(
+        extract("listener.wss", "partial_chain", BoolVal, Conf)
+    ),
 
     % VMQS
     {VMQ_SSLIPs, VMQ_SSLCAFiles} = lists:unzip(extract("listener.vmqs", "cafile", StrVal, Conf)),
@@ -356,6 +416,9 @@ translate_listeners(Conf) ->
     ),
     {VMQ_SSLIPs, VMQ_SSLVersions} = lists:unzip(
         extract("listener.vmqs", "tls_version", AtomVal, Conf)
+    ),
+    {VMQ_SSLIPs, VMQ_SSLPartialChain} = lists:unzip(
+        extract("listener.vmqs", "partial_chain", BoolVal, Conf)
     ),
     {VMQ_SSLIPs, VMQ_SSLBufferSizes} = lists:unzip(
         extract("listener.vmqs", "buffer_sizes", StringIntegerListVal, Conf)
@@ -386,6 +449,9 @@ translate_listeners(Conf) ->
     {HTTP_SSLIPs, HTTP_SSLVersions} = lists:unzip(
         extract("listener.https", "tls_version", SSLVersionsListVal, Conf)
     ),
+    {HTTP_SSLIPs, HTTP_SSLPartialChain} = lists:unzip(
+        extract("listener.https", "partial_chain", BoolVal, Conf)
+    ),
 
     TCP = lists:zip(
         TCPIPs,
@@ -397,7 +463,11 @@ translate_listeners(Conf) ->
             TCPProxyProto,
             TCPAllowedProto,
             TCPBufferSizes,
-            TCPAllowAnonymousOverride
+            TCPActiveN,
+            TCPAllowAnonymousOverride,
+            TCPAuthPlugins,
+            TCPAuthzPlugins,
+            TCPForwardConnectionOpts
         ])
     ),
     WS = lists:zip(
@@ -414,7 +484,11 @@ translate_listeners(Conf) ->
             WSProxyXFF_CN_HEADER,
             WSMaxLengths,
             WSHeaderLengths,
-            WSAllowedProto
+            WSAllowedProto,
+            WSAllowAnonymousOverride,
+            WSAuthPlugins,
+            WSAuthzPlugins,
+            WSForwardConnectionOpts
         ])
     ),
     VMQ = lists:zip(
@@ -465,13 +539,17 @@ translate_listeners(Conf) ->
             SSLVersions,
             SSLUseIdents,
             SSLForwardClientCerts,
+            SSLPartialChain,
             SSLPSKSupport,
             SSLPSKFile,
             SSLPSKFileSeparator,
             SSLPSKIdentityHint,
             SSLAllowedProto,
             SSLBufferSizes,
-            SSLAllowAnonymousOverride
+            SSLActiveN,
+            SSLAllowAnonymousOverride,
+            SSLAuthPlugins,
+            SSLAuthzPlugins
         ])
     ),
     WSS = lists:zip(
@@ -494,9 +572,13 @@ translate_listeners(Conf) ->
             WS_SSLVersions,
             WS_SSLUseIdents,
             WS_SSLForwardClientCerts,
+            WS_SSLPartialChain,
             WS_SSLMaxLengths,
             WS_SSLHeaderLengths,
-            WS_SSLAllowedProto
+            WS_SSLAllowedProto,
+            WS_SSLAllowAnonymousOverride,
+            WSSAuthPlugins,
+            WSSAuthzPlugins
         ])
     ),
     VMQS = lists:zip(
@@ -516,6 +598,7 @@ translate_listeners(Conf) ->
             VMQ_SSLKeyPasswd,
             VMQ_SSLRequireCerts,
             VMQ_SSLVersions,
+            VMQ_SSLPartialChain,
             VMQ_SSLBufferSizes
         ])
     ),
@@ -535,6 +618,7 @@ translate_listeners(Conf) ->
             HTTP_SSLKeyPasswd,
             HTTP_SSLRequireCerts,
             HTTP_SSLVersions,
+            HTTP_SSLPartialChain,
             HTTP_SSLConfigMod,
             HTTP_SSLConfigFun,
             HTTP_SSLMaxLengths,
@@ -546,6 +630,14 @@ translate_listeners(Conf) ->
     DropUndef = fun(L) ->
         [{K, [I || {_, V} = I <- SubL, V /= undefined]} || {K, SubL} <- L]
     end,
+    validate_listener_plugin_chains(mqtt, TCP, EnabledPlugins),
+    validate_listener_plugin_chains(mqtts, SSL, EnabledPlugins),
+    validate_listener_plugin_chains(mqttws, WS, EnabledPlugins),
+    validate_listener_plugin_chains(mqttwss, WSS, EnabledPlugins),
+    validate_listener_partial_chain(mqtts, SSL),
+    validate_listener_partial_chain(mqttwss, WSS),
+    validate_listener_partial_chain(vmqs, VMQS),
+    validate_listener_partial_chain(https, HTTPS),
     [
         {mqtt, DropUndef(TCP)},
         {mqtts, DropUndef(SSL)},
@@ -592,11 +684,13 @@ extract(Prefix, Suffix, Val, Conf) ->
             "tls_version",
             "use_identity_as_username",
             "forward_connection_opts",
+            "partial_chain",
             "psk_support",
             "pskfile",
             "pskfile_separator",
             "psk_identity_hint",
             "buffer_sizes",
+            "active_n",
             "high_watermark",
             "low_watermark",
             "high_msgq_watermark",
@@ -616,7 +710,9 @@ extract(Prefix, Suffix, Val, Conf) ->
             "proxy_xff_trusted_intermediate",
             "proxy_xff_use_cn_as_username",
             "proxy_xff_cn_header",
-            "allow_anonymous_override"
+            "allow_anonymous_override",
+            "auth_plugins",
+            "authz_plugins"
         ],
 
     %% get default from root of the tree for listeners
@@ -656,6 +752,107 @@ extract(Prefix, Suffix, Val, Conf) ->
         not lists:member(Name, Mappings ++ ExcludeRootSuffixes),
         Result =/= true
     ].
+
+enabled_plugins(Conf) ->
+    PluginNames =
+        proplists:get_all_values(
+            "$name",
+            cuttlefish_variable:fuzzy_matches(["plugins", "$name"], Conf)
+        ),
+    lists:usort(
+        [
+            erlang:list_to_atom(Name)
+         || Name <- PluginNames,
+            cuttlefish:conf_get("plugins." ++ Name, Conf, false)
+        ]
+    ).
+
+parse_plugin_chain(Name, Val) ->
+    {ok, Term} = parse_list_to_term(Val),
+    case Term of
+        L when is_list(L) ->
+            lists:foreach(
+                fun
+                    (A) when is_atom(A) -> ok;
+                    (S) when is_list(S) -> ok;
+                    (_) -> cuttlefish:invalid(Name ++ " must contain plugin names")
+                end,
+                L
+            ),
+            [to_plugin_atom(Name, V) || V <- L];
+        _ ->
+            cuttlefish:invalid(Name ++ " must be a list")
+    end.
+
+to_plugin_atom(_Name, A) when is_atom(A) ->
+    A;
+to_plugin_atom(_Name, S) when is_list(S) ->
+    list_to_atom(S);
+to_plugin_atom(Name, _) ->
+    cuttlefish:invalid(Name ++ " must contain plugin names").
+
+validate_listener_plugin_chains(_ListenerType, [], _EnabledPlugins) ->
+    ok;
+validate_listener_plugin_chains(ListenerType, [{_AddrPort, Opts} | Rest], EnabledPlugins) ->
+    validate_listener_plugin_chain(ListenerType, Opts, auth_plugins, EnabledPlugins),
+    validate_listener_plugin_chain(ListenerType, Opts, authz_plugins, EnabledPlugins),
+    validate_listener_plugin_chains(ListenerType, Rest, EnabledPlugins).
+
+validate_listener_plugin_chain(ListenerType, Opts, Key, EnabledPlugins) ->
+    case proplists:get_value(Key, Opts, undefined) of
+        undefined ->
+            ok;
+        Plugins when is_list(Plugins) ->
+            case Plugins -- lists:usort(Plugins) of
+                [] ->
+                    ok;
+                [Duplicate | _] ->
+                    cuttlefish:invalid(
+                        lists:flatten(
+                            io_lib:format(
+                                "listener ~p has duplicate plugin in ~p chain: ~p",
+                                [ListenerType, Key, Duplicate]
+                            )
+                        )
+                    )
+            end,
+            lists:foreach(
+                fun(P) ->
+                    case lists:member(P, EnabledPlugins) of
+                        true ->
+                            ok;
+                        false ->
+                            cuttlefish:invalid(
+                                lists:flatten(
+                                    io_lib:format(
+                                        "listener ~p references unknown or disabled plugin ~p in ~p chain",
+                                        [ListenerType, P, Key]
+                                    )
+                                )
+                            )
+                    end
+                end,
+                Plugins
+            )
+    end.
+
+validate_listener_partial_chain(_ListenerType, []) ->
+    ok;
+validate_listener_partial_chain(ListenerType, [{_AddrPort, Opts} | Rest]) ->
+    case vmq_ssl:validate_opts(Opts) of
+        ok ->
+            ok;
+        {error, partial_chain_requires_cafile} ->
+            cuttlefish:invalid(
+                lists:flatten(
+                    io_lib:format(
+                        "listener ~p enables partial_chain but has no cafile",
+                        [ListenerType]
+                    )
+                )
+            )
+    end,
+    validate_listener_partial_chain(ListenerType, Rest).
 
 parse_addr(StrA) ->
     case string:split(StrA, ":") of
