@@ -1,3 +1,4 @@
+- Spec compliance: Fix retained message resulting QoS.
 - Enhancement: Optionally reauthorize persistent subscriptions on reconnect with the new
   `reauthorize_persistent_subscriptions_on_reconnect` setting (off by default). Subscription authorization hooks are
   reapplied through the connection's listener-specific plugin chain, but plugin caches are not

@@ -15,6 +15,8 @@
 
 -module(vmq_retain_srv).
 
+-include("vmq_server.hrl").
+
 -dialyzer(no_undefined_callbacks).
 -behaviour(gen_server2).
 
@@ -442,6 +444,11 @@ expire_batch(Key, Remaining, State) ->
 
 expired_message(Key) ->
     case lookup_message(Key) of
+        #retain_msg{properties = #{p_message_expiry_interval := _}} = Message ->
+            case is_expired(Message) of
+                true -> Message;
+                false -> undefined
+            end;
         {retain_msg, _, #{p_message_expiry_interval := _}, {_, _}} = Message ->
             case is_expired(Message) of
                 true -> Message;
@@ -462,6 +469,8 @@ delete_if_expired_local(Key, ExpectedMessage, State) ->
             State
     end.
 
+is_expired(#retain_msg{properties = #{p_message_expiry_interval := _}, expiry_ts = {TS, _}}) ->
+    vmq_time:is_past(TS) =:= true;
 is_expired({retain_msg, _, #{p_message_expiry_interval := _}, {TS, _}}) ->
     vmq_time:is_past(TS) =:= true;
 is_expired(_) ->

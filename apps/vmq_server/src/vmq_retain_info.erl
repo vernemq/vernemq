@@ -50,6 +50,20 @@ fold_init_rows(_, Fun, Acc, [Query]) ->
                     false ->
                         AccAcc
                 end;
+            ({{_M, T}, {retain_msg, P, _Properties, _ExpiryTs}}, AccAcc) ->
+                %% Compatibility with retained records persisted before QoS
+                %% was added to #retain_msg{}.
+                case match(Topic, T, Payload, P) of
+                    true ->
+                        Row = #{
+                            topic => iolist_to_binary(vmq_topic:unword(T)),
+                            payload => P,
+                            mountpoint => MP
+                        },
+                        Fun(Row, AccAcc);
+                    false ->
+                        AccAcc
+                end;
             ({{_M, T}, P}, AccAcc) ->
                 case match(Topic, T, Payload, P) of
                     true ->
