@@ -31,6 +31,11 @@
         {max_message_rate, 0},
         % no max msg size
         {max_message_size, 0},
+        % no retained message quotas
+        {max_retained_messages_per_mountpoint, 0},
+        {max_retained_bytes_per_mountpoint, 0},
+        {retain_expiry_batch_size, 1000},
+        {retain_persist_batch_size, 100},
         {upgrade_outgoing_qos, false},
         {allow_register_during_netsplit, false},
         {allow_publish_during_netsplit, false},
@@ -66,6 +71,7 @@
         % default listener / clustering /system opts
         {max_connections, infinity},
         {nr_of_acceptors, 10},
+        {mqtt_listener_shutdown_timeout, 30000},
         {tls_handshake_timeout, 5000},
         {listeners, [
             {mqtt, [

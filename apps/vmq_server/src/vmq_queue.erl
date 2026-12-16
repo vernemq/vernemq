@@ -50,6 +50,7 @@
     front/2,
     status/1,
     info/1,
+    info/2,
     add_session/3,
     get_sessions/1,
     set_opts/2,
@@ -205,6 +206,18 @@ status(Queue) ->
 
 info(Queue) ->
     save_sync_send_all_state_event(Queue, info).
+
+info(Queue, Timeout) ->
+    case catch gen_fsm:sync_send_all_state_event(Queue, info, Timeout) of
+        {'EXIT', {normal, _}} ->
+            {error, noproc};
+        {'EXIT', {noproc, _}} ->
+            {error, noproc};
+        {'EXIT', Reason} ->
+            {error, Reason};
+        Ret ->
+            Ret
+    end.
 
 save_sync_send_event(Queue, Event) ->
     case catch gen_fsm:sync_send_event(Queue, Event, infinity) of
@@ -1514,10 +1527,10 @@ unset_timers(State) ->
     unset_will_timer(S1).
 
 unset_will_timer(#state{delayed_will_timer = undefined} = State) ->
-    State;
+    State#state{delayed_will = undefined};
 unset_will_timer(#state{delayed_will_timer = Ref} = State) ->
     gen_fsm:cancel_timer(Ref),
-    State#state{delayed_will_timer = undefined}.
+    State#state{delayed_will = undefined, delayed_will_timer = undefined}.
 
 unset_expiry_timer(#state{expiry_timer = undefined} = State) ->
     State;

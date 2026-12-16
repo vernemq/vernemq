@@ -135,7 +135,7 @@ reset_tables() ->
     _ = [reset_tab(T) || T <- [subscriber, config, retain]],
     %% it might be possible that a cached retained message
     %% isn't yet persisted in plumtree
-    ets:delete_all_objects(vmq_retain_srv),
+    ok = vmq_retain_srv:reset(),
     ok.
 
 reset_tab(Tab) ->

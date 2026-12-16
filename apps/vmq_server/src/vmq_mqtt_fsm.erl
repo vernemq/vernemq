@@ -326,6 +326,8 @@ connected(
     case Ret of
         {error, not_allowed} ->
             terminate(publish_not_authorized_3_1_1, State);
+        {error, quota_exceeded} ->
+            terminate(publish_quota_exceeded, State);
         Out when is_list(Out) ->
             case do_throttle(#{}, State) of
                 false ->
@@ -739,6 +741,9 @@ check_user(#mqtt_connect{username = User, password = Password} = F, State) ->
                             State2 = State1#state{
                                 queue_pid = QPid, next_msg_id = MsgId, conn_opts = undefined
                             },
+                            reauthorize_resumed_subscriptions(
+                                SessionPresent, State2#state.username, SubscriberId, State2
+                            ),
                             check_will(F, SessionPresent, State2);
                         {error, Reason} ->
                             ?LOG_WARNING(
@@ -792,9 +797,11 @@ check_user(#mqtt_connect{username = User, password = Password} = F, State) ->
                 }} ->
                     monitor(process, QPid),
                     _ = vmq_plugin:all(on_register, [Peer, SubscriberId, User]),
-                    check_will(F, SessionPresent, State#state{
+                    State1 = State#state{
                         queue_pid = QPid, username = User, next_msg_id = MsgId
-                    });
+                    },
+                    reauthorize_resumed_subscriptions(SessionPresent, User, SubscriberId, State1),
+                    check_will(F, SessionPresent, State1);
                 {error, Reason} ->
                     ?LOG_WARNING(
                         "can't register client ~p due to reason ~p",
@@ -803,6 +810,36 @@ check_user(#mqtt_connect{username = User, password = Password} = F, State) ->
                     connack_terminate(?CONNACK_SERVER, State)
             end
     end.
+
+reauthorize_resumed_subscriptions(true, User, SubscriberId, State) ->
+    case vmq_config:get_env(reauthorize_persistent_subscriptions_on_reconnect, false) of
+        true -> reauthorize_subscriptions(User, SubscriberId, State);
+        false -> ok
+    end;
+reauthorize_resumed_subscriptions(false, _User, _SubscriberId, _State) ->
+    ok.
+
+reauthorize_subscriptions(User, SubscriberId, State) ->
+    AuthorizeFun = fun(Topic, SubInfo) ->
+        case is_tuple(SubInfo) of
+            true ->
+                plugin_all_till_ok(
+                    auth_on_subscribe_m5,
+                    [User, SubscriberId, [{Topic, SubInfo}], #{}],
+                    State,
+                    authz
+                );
+            false ->
+                plugin_all_till_ok(
+                    auth_on_subscribe,
+                    [User, SubscriberId, [{Topic, SubInfo}]],
+                    State,
+                    authz
+                )
+        end
+    end,
+    _ = vmq_reg:reauthorize_subscriptions(SubscriberId, AuthorizeFun),
+    ok.
 
 -spec check_will(mqtt_connect(), flag(), state()) ->
     {state(), [mqtt_connack()], session_ctrl()}
@@ -1016,7 +1053,7 @@ unsubscribe(User, SubscriberId, Topics, UnsubFun) ->
 
 -spec auth_on_publish(username(), subscriber_id(), msg(), aop_success_fun(), state() | undefined) ->
     {ok, msg(), session_ctrl()}
-    | {error, atom()}.
+    | {error, atom() | {atom(), map()}}.
 auth_on_publish(
     User,
     SubscriberId,
@@ -1084,7 +1121,7 @@ session_ctrl(Args) ->
 
 -spec publish(cap_settings(), module(), username(), subscriber_id(), msg()) ->
     {ok, msg(), session_ctrl()}
-    | {error, atom()}.
+    | {error, atom() | {atom(), map()}}.
 publish(CAPSettings, RegView, User, {_, ClientId} = SubscriberId, Msg) ->
     auth_on_publish(
         User,
@@ -1131,7 +1168,7 @@ on_publish_hook(Other, _) ->
     list()
     | {list(), session_ctrl()}
     | {state(), list(), session_ctrl()}
-    | {error, not_allowed}.
+    | {error, not_allowed | quota_exceeded}.
 dispatch_publish(Qos, MessageId, Msg, State) ->
     dispatch_publish_(Qos, MessageId, Msg, State).
 
@@ -1139,7 +1176,7 @@ dispatch_publish(Qos, MessageId, Msg, State) ->
     list()
     | {list(), session_ctrl()}
     | {state(), list(), session_ctrl()}
-    | {error, not_allowed}.
+    | {error, not_allowed | quota_exceeded}.
 dispatch_publish_(0, MessageId, Msg, State) ->
     dispatch_publish_qos0(MessageId, Msg, State);
 dispatch_publish_(1, MessageId, Msg, State) ->
@@ -1150,7 +1187,7 @@ dispatch_publish_(2, MessageId, Msg, State) ->
 -spec dispatch_publish_qos0(msg_id(), msg(), state()) ->
     list()
     | {list(), session_ctrl()}
-    | {error, not_allowed}.
+    | {error, not_allowed | quota_exceeded}.
 dispatch_publish_qos0(_MessageId, Msg, State) ->
     #state{
         username = User,
@@ -1163,6 +1200,8 @@ dispatch_publish_qos0(_MessageId, Msg, State) ->
     case publish(CAPSettings, RegView, User, SubscriberId, Msg) of
         {ok, _, SessCtrl} ->
             {[], SessCtrl};
+        {error, {quota_exceeded, _}} ->
+            {error, quota_exceeded};
         {error, not_allowed} when ?IS_PROTO_4(Proto); DisconnectOnUnauthorizedPublishV3 ->
             %% we have to close connection for 3.1.1
             %% or if force disconnect on unauthorized publish, even for non MQTT 3.1.1 clients, is configured
@@ -1177,7 +1216,7 @@ dispatch_publish_qos0(_MessageId, Msg, State) ->
 -spec dispatch_publish_qos1(msg_id(), msg(), state()) ->
     list()
     | {list(), session_ctrl()}
-    | {error, not_allowed}.
+    | {error, not_allowed | quota_exceeded}.
 dispatch_publish_qos1(MessageId, Msg, State) ->
     #state{
         username = User,
@@ -1191,6 +1230,8 @@ dispatch_publish_qos1(MessageId, Msg, State) ->
         {ok, _, SessCtrl} ->
             _ = vmq_metrics:incr_mqtt_puback_sent(),
             {[#mqtt_puback{message_id = MessageId}], SessCtrl};
+        {error, {quota_exceeded, _}} ->
+            {error, quota_exceeded};
         {error, not_allowed} when ?IS_PROTO_4(Proto); DisconnectOnUnauthorizedPublishV3 ->
             %% we have to close connection for 3.1.1
             %% or if force disconnect on unauthorized publish, even for non MQTT 3.1.1 clients, is configured
@@ -1210,7 +1251,7 @@ dispatch_publish_qos1(MessageId, Msg, State) ->
 -spec dispatch_publish_qos2(msg_id(), msg(), state()) ->
     list()
     | {state(), list(), session_ctrl()}
-    | {error, not_allowed}.
+    | {error, not_allowed | quota_exceeded}.
 dispatch_publish_qos2(MessageId, Msg, State) ->
     #state{
         username = User,
@@ -1234,6 +1275,8 @@ dispatch_publish_qos2(MessageId, Msg, State) ->
                         [Frame],
                         SessCtrl
                     };
+                {error, {quota_exceeded, _}} ->
+                    {error, quota_exceeded};
                 {error, not_allowed} when ?IS_PROTO_4(Proto); DisconnectOnUnauthorizedPublishV3 ->
                     %% we have to close connection for 3.1.1
                     %% or if force disconnect on unauthorized publish, even for non MQTT 3.1.1 clients, is configured
