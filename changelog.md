@@ -1,3 +1,4 @@
+- Bugfix: Fix MQTT 5 QoS 1/2 delivery stalling after oversized messages are dropped due to a client’s Maximum Packet Size limit.
 - Bugfix: vmq_bridge: take up the configured keepalive timeout in v5 bridge.
 - Bugfix: vmq_acl/vmq_diversity: Fix wildcard patterns.
 - Bugfix: Publish client Will messages during graceful shutdown, with cleanup bounded by the configurable `listener.shutdown_timeout`.

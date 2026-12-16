@@ -112,7 +112,8 @@ groups() ->
                    publish_b2c_topic_alias,
                    forward_properties,
                    not_allowed_properties,
-                   max_packet_size
+                   max_packet_size,
+                   max_packet_size_does_not_consume_receive_max
                    | V4V5Tests] }
     ].
 
@@ -1296,6 +1297,61 @@ max_packet_size(Config) ->
     disable_on_publish(),
     disable_on_subscribe(),
     disable_on_message_drop(),
+    ok.
+
+max_packet_size_does_not_consume_receive_max(Config) ->
+    enable_on_publish(),
+    enable_on_subscribe(),
+    {ok, _} = vmq_server_cmd:set_config(topic_alias_max_broker, 1),
+    SubClientId = vmq_cth:ustr(Config) ++ "-sub",
+    PubClientId = vmq_cth:ustr(Config) ++ "-pub",
+    Topic = list_to_binary(vmq_cth:utopic(Config)),
+    SmallPubIn = packetv5:gen_publish(Topic, 1, <<"ok">>, [{mid, 3}]),
+    SmallPubOut = packetv5:gen_publish(
+        Topic, 1, <<"ok">>, [{mid, 1}, {properties, #{p_topic_alias => 1}}]
+    ),
+    MaxPacketSize = iolist_size(SmallPubOut),
+    SubConnect = packetv5:gen_connect(
+        SubClientId,
+        [
+            {keepalive, 60},
+            {properties, #{
+                p_receive_max => 2,
+                p_max_packet_size => MaxPacketSize,
+                p_topic_alias_max => 1
+            }}
+        ]
+    ),
+    Connack = packetv5:gen_connack(0, ?M5_CONNACK_ACCEPT, #{}),
+    {ok, SubSocket} = packetv5:do_client_connect(SubConnect, Connack, []),
+    Subscribe = packetv5:gen_subscribe(77, [packetv5:gen_subtopic(Topic, 1)], #{}),
+    ok = gen_tcp:send(SubSocket, Subscribe),
+    ok = packetv5:expect_frame(SubSocket, packetv5:gen_suback(77, [1], #{})),
+
+    PubConnect = packetv5:gen_connect(PubClientId, [{keepalive, 60}]),
+    {ok, PubSocket} = packetv5:do_client_connect(PubConnect, Connack, []),
+    LargePayload = binary:copy(<<"x">>, MaxPacketSize),
+    lists:foreach(
+        fun(MsgId) ->
+            LargePub = packetv5:gen_publish(Topic, 1, LargePayload, [{mid, MsgId}]),
+            ok = gen_tcp:send(PubSocket, LargePub),
+            ok = packetv5:expect_frame(PubSocket, packetv5:gen_puback(MsgId))
+        end,
+        [1, 2]
+    ),
+    {error, timeout} = gen_tcp:recv(SubSocket, 0, 1000),
+
+    % The discarded messages must not fill the subscriber's receive maximum window.
+    ok = gen_tcp:send(PubSocket, SmallPubIn),
+    ok = packetv5:expect_frame(PubSocket, packetv5:gen_puback(3)),
+    % The dropped messages must not establish a topic alias the client never received.
+    ok = packetv5:expect_frame(SubSocket, SmallPubOut),
+    ok = gen_tcp:send(SubSocket, packetv5:gen_puback(1)),
+
+    ok = gen_tcp:close(PubSocket),
+    ok = gen_tcp:close(SubSocket),
+    disable_on_publish(),
+    disable_on_subscribe(),
     ok.
 
 direct_plugin_exports_test_subinfo(Cfg) ->
