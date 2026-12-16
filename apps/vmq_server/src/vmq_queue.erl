@@ -1538,10 +1538,10 @@ unset_timers(State) ->
     unset_will_timer(S1).
 
 unset_will_timer(#state{delayed_will_timer = undefined} = State) ->
-    State;
+    State#state{delayed_will = undefined};
 unset_will_timer(#state{delayed_will_timer = Ref} = State) ->
     gen_fsm:cancel_timer(Ref),
-    State#state{delayed_will_timer = undefined}.
+    State#state{delayed_will = undefined, delayed_will_timer = undefined}.
 
 unset_expiry_timer(#state{expiry_timer = undefined} = State) ->
     State;
