@@ -1211,6 +1211,7 @@ register_subscriber(
                 User,
                 OutProps0
             ]),
+            reauthorize_resumed_subscriptions(SessionPresent, User, SubscriberId, State),
             OutProps1 = maybe_set_receive_maximum(OutProps0, ReceiveMax),
             check_will(
                 F,
@@ -1225,6 +1226,34 @@ register_subscriber(
             ),
             connack_terminate(?SERVER_UNAVAILABLE, State)
     end.
+
+reauthorize_resumed_subscriptions(true, User, SubscriberId, State) ->
+    case vmq_config:get_env(reauthorize_persistent_subscriptions_on_reconnect, false) of
+        true -> reauthorize_subscriptions(User, SubscriberId, State);
+        false -> ok
+    end;
+reauthorize_resumed_subscriptions(false, _User, _SubscriberId, _State) ->
+    ok.
+
+reauthorize_subscriptions(User, SubscriberId, State) ->
+    AuthorizeFun = fun(Topic, SubInfo) ->
+        case is_tuple(SubInfo) of
+            true ->
+                plugin_all_till_ok_authz(
+                    auth_on_subscribe_m5,
+                    [User, SubscriberId, [{Topic, SubInfo}], #{}],
+                    State
+                );
+            false ->
+                plugin_all_till_ok_authz(
+                    auth_on_subscribe,
+                    [User, SubscriberId, [{Topic, SubInfo}]],
+                    State
+                )
+        end
+    end,
+    _ = vmq_reg:reauthorize_subscriptions(SubscriberId, AuthorizeFun),
+    ok.
 
 check_will(#mqtt5_connect{lwt = undefined}, SessionPresent, OutProps, State) ->
     OutProps0 = maybe_add_topic_alias_max(OutProps, State),
@@ -1947,7 +1976,16 @@ handle_messages([#deliver{qos = QoS, msg = Msg} = Obj | Rest], Frames, PubCnt, S
                     % reached outgoing flow control max, queue up rest of messages
                     handle_messages(Rest, Frames, PubCnt, State, [Obj | Waiting]);
                 Cnt ->
-                    {Frame, NewState} = prepare_frame(Obj, State#state{fc_send_cnt = Cnt}),
+                    {Frame, NewState0} = prepare_frame(Obj, State#state{fc_send_cnt = Cnt}),
+                    NewState =
+                        case Frame of
+                            [] ->
+                                % A message discarded due to the client's maximum packet size
+                                % was not sent and must not occupy its receive maximum window.
+                                NewState0#state{fc_send_cnt = State#state.fc_send_cnt};
+                            _ ->
+                                NewState0
+                        end,
                     handle_messages(Rest, [Frame | Frames], PubCnt + 1, NewState, Waiting)
             end
     end;
@@ -2020,7 +2058,9 @@ prepare_frame(#deliver{qos = QoS, msg_id = MsgId, msg = Msg}, State0) ->
                 fun() -> {Topic1, NewQoS, Payload1, Props0} end,
                 Reason
             ]),
-            {[], State2};
+            % The packet was not sent, so do not retain protocol state such as a
+            % newly assigned topic alias or generated packet identifier.
+            {[], State0};
         _ when NewQoS == 0 ->
             {Frame, State2};
         _ ->

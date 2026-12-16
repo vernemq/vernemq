@@ -436,15 +436,24 @@ validate_modifiers(Type, Mods0) ->
     end.
 
 subst(MP, User, ClientId, [<<"%u">> | Rest], Acc) ->
-    subst(MP, User, ClientId, Rest, [User | Acc]);
+    subst_identifier(MP, User, ClientId, Rest, Acc, User);
 subst(MP, User, ClientId, [<<"%c">> | Rest], Acc) ->
-    subst(MP, User, ClientId, Rest, [ClientId | Acc]);
+    subst_identifier(MP, User, ClientId, Rest, Acc, ClientId);
 subst(MP, User, ClientId, [<<"%m">> | Rest], Acc) ->
     subst(MP, User, ClientId, Rest, [MP | Acc]);
 subst(MP, User, ClientId, [W | Rest], Acc) ->
     subst(MP, User, ClientId, Rest, [W | Acc]);
 subst(_MP, _User, _ClientId, [], Acc) ->
     lists:reverse(Acc).
+
+subst_identifier(MP, User, ClientId, Rest, Acc, Identifier) ->
+    case contains_wildcard_token(Identifier) of
+        true -> [];
+        false -> subst(MP, User, ClientId, Rest, [Identifier | Acc])
+    end.
+
+contains_wildcard_token(Identifier) ->
+    binary:match(Identifier, [<<"+">>, <<"#">>]) =/= nomatch.
 
 key(MP, ClientId) when
     is_binary(MP) and

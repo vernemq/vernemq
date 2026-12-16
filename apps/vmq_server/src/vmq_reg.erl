@@ -23,6 +23,7 @@
     %% used in mqtt fsm handling
     subscribe/3,
     unsubscribe/3,
+    reauthorize_subscriptions/2,
     register_subscriber/5,
     %% used during testing
     register_subscriber_/5,
@@ -200,6 +201,40 @@ unsubscribe(true, SubscriberId, Topics) ->
 
 unsubscribe_op(SubscriberId, Topics) ->
     del_subscriptions(Topics, SubscriberId).
+
+-spec reauthorize_subscriptions(subscriber_id(), fun((topic(), subinfo()) -> any())) ->
+    {vmq_subscriber:changes(), vmq_subscriber:changes()}.
+reauthorize_subscriptions(SubscriberId, AuthorizeFun) ->
+    Subs0 = subscriptions_for_subscriber_id(SubscriberId),
+    Subs1 =
+        vmq_subscriber:fold(
+            fun({Topic, SubInfo, Node}, AccSubs0) ->
+                case AuthorizeFun(Topic, SubInfo) of
+                    ok ->
+                        AccSubs0;
+                    {ok, Modifiers} when is_tuple(SubInfo), is_map(Modifiers) ->
+                        NewTopics = maps:get(topics, Modifiers, []),
+                        {AccSubs1, _} = vmq_subscriber:add(AccSubs0, NewTopics, Node),
+                        AccSubs1;
+                    {ok, NewTopics} when is_list(NewTopics) ->
+                        {AccSubs1, _} = vmq_subscriber:add(AccSubs0, NewTopics, Node),
+                        AccSubs1;
+                    {error, _Reason} ->
+                        {AccSubs1, _} = vmq_subscriber:remove(AccSubs0, [Topic], Node),
+                        AccSubs1
+                end
+            end,
+            Subs0,
+            Subs0
+        ),
+    case Subs0 =:= Subs1 of
+        true ->
+            ok;
+        false ->
+            ok = vmq_subscriber_db:store(SubscriberId, Subs1),
+            ok = sync_reg_view_update(SubscriberId, Subs0, Subs1)
+    end,
+    vmq_subscriber:get_changes(Subs0, Subs1).
 
 delete_subscriptions(SubscriberId) ->
     del_subscriber(SubscriberId).

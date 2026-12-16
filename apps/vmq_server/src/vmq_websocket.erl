@@ -44,6 +44,7 @@
 }).
 
 -define(TO_SESSION, to_session_fsm).
+-define(PROCESS_BUFFER, process_buffer).
 -define(SUPPORTED_PROTOCOLS, [<<"mqttv3.1">>, <<"mqtt">>]).
 
 init(Req, Opts) ->
@@ -188,6 +189,13 @@ websocket_handle(_Data, State) ->
 websocket_info({?MODULE, terminate}, State) ->
     {stop, State};
 websocket_info(
+    {?MODULE, ?PROCESS_BUFFER},
+    #state{buffer = Buffer, fsm_mod = FsmMod, fsm_state = FsmState} = State
+) when byte_size(Buffer) > 0 ->
+    handle_fsm_return(FsmMod:data_in(Buffer, FsmState), State#state{buffer = <<>>});
+websocket_info({?MODULE, ?PROCESS_BUFFER}, State) ->
+    {ok, State, hibernate};
+websocket_info(
     {set_sock_opts, Opts},
     #state{
         type = Type,
@@ -233,6 +241,14 @@ terminate(_Reason, _Req, #state{fsm_mod = FsmMod, fsm_state = FsmState}) ->
 handle_fsm_return({ok, FsmState, Rest, Out}, State) ->
     maybe_reply(Out, State#state{fsm_state = FsmState, buffer = Rest});
 handle_fsm_return({switch_fsm, NewFsmMod, FsmState0, Rest, Out}, State) ->
+    %% Cowboy sends the reply returned by this callback before invoking the
+    %% handler for the self-message. Defer Rest so the CONNECT response is
+    %% handed to the WebSocket transport before any pipelined packet can be
+    %% processed by the connected FSM.
+    case Rest of
+        <<>> -> ok;
+        _ -> self() ! {?MODULE, ?PROCESS_BUFFER}
+    end,
     maybe_reply(Out, State#state{fsm_mod = NewFsmMod, fsm_state = FsmState0, buffer = Rest});
 handle_fsm_return({throttle, MilliSecs, FsmState, Rest, Out}, State) ->
     timer:sleep(MilliSecs),
