@@ -51,6 +51,15 @@ jobs:
           curl -fsSL -o ./rebar3 https://github.com/erlang/rebar3/releases/download/3.27.0/rebar3
           chmod +x ./rebar3
           ./rebar3 version
+      - name: Check Common Test retry suite selection
+        run: |
+          cat > "$RUNNER_TEMP/retry.spec" <<'EOF'
+          {cases,"apps/vmq_server/test",vmq_cluster_SUITE,[first,second]}.
+          {groups,"apps/vmq_bridge/test",vmq_bridge_SUITE,{mqttv4,[]},{cases,[third]}}.
+          {cases,"apps/vmq_server/test",vmq_cluster_SUITE,[fourth]}.
+          EOF
+          suites=$(escript .github/scripts/retry_suites.escript "$RUNNER_TEMP/retry.spec")
+          test "$suites" = "apps/vmq_bridge/test/vmq_bridge_SUITE,apps/vmq_server/test/vmq_cluster_SUITE"
       - name: Check code formatting (erlfmt)
         run: ./rebar3 fmt -c
       - name: Run dialyzer type checker

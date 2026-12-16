@@ -19,6 +19,11 @@ extract_suites([H | T], Acc) ->
     extract_suites(T, extract_suites(H, Acc));
 extract_suites([], Acc) ->
     Acc;
+%% Common Test puts the suite before the case list or group selector.
+extract_suites({cases, Path, Suite, _Cases}, Acc) when is_atom(Suite); is_binary(Suite) ->
+    prepend_suites(Path, [Suite], Acc);
+extract_suites({groups, Path, Suite, _Group, _Cases}, Acc) ->
+    prepend_suites(Path, [Suite], Acc);
 extract_suites({cases, Path, CaseList, _}, Acc) ->
     prepend_suites(Path, CaseList, Acc);
 extract_suites({cases, Path, CaseList}, Acc) ->
