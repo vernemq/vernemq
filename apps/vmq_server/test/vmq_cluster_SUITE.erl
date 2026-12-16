@@ -101,6 +101,7 @@ all() ->
      concurrent_retained_put_delete_metadata_test,
      concurrent_retained_put_put_metadata_test,
      concurrent_subscriber_metadata_lww_test,
+     concurrent_subscriber_unsubscribe_test,
      concurrent_durable_config_lww_test,
      restarted_node_has_no_stale_sessions,
      routing_table_survives_node_restart,
@@ -1252,10 +1253,46 @@ concurrent_retained_put_put_metadata_test(Config) ->
     {ok, Winner} = wait_until_retained_lww_value(NodeNames, Key, [ValueA, ValueB]),
     ?assert(lists:member(Winner, [ValueA, ValueB])).
 
+concurrent_subscriber_unsubscribe_test(Config) ->
+    ok = ensure_cluster(Config),
+    [NodeA, NodeB | _] = Nodes = nodenames(Config),
+    OtherNodes = Nodes -- [NodeA],
+    Id = {"", <<"concurrent-unsubscribe">>},
+    Old = topic_words("metadata/old"),
+    Keep = topic_words("metadata/keep"),
+    NewA = topic_words("metadata/new/a"),
+    NewB = topic_words("metadata/new/b"),
+    Initial = vmq_subscriber:new(false, [{Keep, 1}, {Old, 1}], NodeA),
+    Read = fun(Node) -> rpc:call(Node, vmq_subscriber_db, read, [Id]) end,
+    ok = rpc:call(NodeA, vmq_subscriber_db, store, [Id, Initial]),
+    {ok, Initial} = wait_until_consumer_value(Nodes, Read, [Initial]),
+
+    ok = vmq_cluster_test_utils:partition_cluster([NodeA], OtherNodes),
+    {Removed, true} = vmq_subscriber:remove(Initial, [Old], NodeA),
+    {ValueA, true} = vmq_subscriber:add(Removed, [{NewA, 1}], NodeA),
+    {ValueB, true} = vmq_subscriber:add(Initial, [{NewB, 2}], NodeA),
+    ok = rpc:call(NodeA, vmq_subscriber_db, store, [Id, ValueA]),
+    ok = rpc:call(NodeB, vmq_subscriber_db, store, [Id, ValueB]),
+    ?assertEqual(ValueA, Read(NodeA)),
+    ?assertEqual(ValueB, Read(NodeB)),
+
+    ok = vmq_cluster_test_utils:heal_cluster([NodeA], OtherNodes),
+    {Expected, true} = vmq_subscriber:add(ValueA, [{NewB, 2}], NodeA),
+    ok = vmq_cluster_test_utils:wait_until(fun() ->
+        lists:all(fun(Node) ->
+            Subs = Read(Node),
+            vmq_subscriber:exists(NewA, Subs) andalso vmq_subscriber:exists(NewB, Subs)
+        end, Nodes)
+    end, 180, 100),
+    [?assertEqual(Expected, Read(Node)) || Node <- Nodes],
+    ok.
+
 concurrent_subscriber_metadata_lww_test(Config) ->
     ok = ensure_cluster(Config),
     [{_, NodeA, _}, {_, NodeB, _} | _] = nodes_(Config),
     NodeNames = nodenames(Config),
+    [ok = rpc:call(Node, application, set_env, [vmq_swc, subscription_resolver, lww])
+     || Node <- NodeNames],
     OtherNodes = NodeNames -- [NodeA],
     SubscriberId = {"", <<"concurrent-metadata-subscriber">>},
     ValueA = vmq_subscriber:new(false, [{topic_words("metadata/subscriber/a"), 1}], NodeA),
@@ -1268,7 +1305,7 @@ concurrent_subscriber_metadata_lww_test(Config) ->
     ?assertEqual(ValueB, rpc:call(NodeB, vmq_subscriber_db, read, [SubscriberId])),
 
     ok = vmq_cluster_test_utils:heal_cluster([NodeA], OtherNodes),
-    {ok, Winner} = wait_until_consumer_lww_value(
+    {ok, Winner} = wait_until_consumer_value(
         NodeNames,
         fun(Node) -> rpc:call(Node, vmq_subscriber_db, read, [SubscriberId]) end,
         [ValueA, ValueB]
@@ -1293,7 +1330,7 @@ concurrent_durable_config_lww_test(Config) ->
     ?assertEqual(ValueB, uncached_config_value(NodeB, App, Key)),
 
     ok = vmq_cluster_test_utils:heal_cluster([NodeA], OtherNodes),
-    {ok, Winner} = wait_until_consumer_lww_value(
+    {ok, Winner} = wait_until_consumer_value(
         NodeNames,
         fun(Node) -> uncached_config_value(Node, App, Key) end,
         [ValueA, ValueB]
@@ -1671,7 +1708,7 @@ retained_cache_entry(Node, Key) ->
 
 wait_until_retained_lww_value(Nodes, Key, AllowedValues) ->
     ReadFun = fun(Node) -> rpc:call(Node, vmq_metadata, get, [{vmq, retain}, Key]) end,
-    {ok, Winner} = wait_until_consumer_lww_value(Nodes, ReadFun, AllowedValues),
+    {ok, Winner} = wait_until_consumer_value(Nodes, ReadFun, AllowedValues),
     ok =
         vmq_cluster_test_utils:wait_until(
             fun() ->
@@ -1685,7 +1722,7 @@ wait_until_retained_lww_value(Nodes, Key, AllowedValues) ->
         ),
     {ok, Winner}.
 
-wait_until_consumer_lww_value(Nodes, ReadFun, AllowedValues) ->
+wait_until_consumer_value(Nodes, ReadFun, AllowedValues) ->
     ok =
         vmq_cluster_test_utils:wait_until(
             fun() ->

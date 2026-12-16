@@ -84,6 +84,9 @@ raw_put(SwcGroup, Prefix, Key, Value, Context) ->
     Config = config(SwcGroup),
     vmq_swc_store:write(Config, PKey, Value, Context).
 
+put(SwcGroup, Prefix, Key, Update, _Opts) when is_function(Update, 1) ->
+    {Values, Context} = raw_get(SwcGroup, Prefix, Key),
+    raw_put(SwcGroup, Prefix, Key, Update(Values), Context);
 put(SwcGroup, Prefix, Key, ValueOrFun, _Opts) when not is_function(ValueOrFun) ->
     PKey = {Prefix, Key},
     Config = config(SwcGroup),
