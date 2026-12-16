@@ -1,3 +1,4 @@
+- Spec compliance: Fix MQTT 5 delayed Will messages being published after session resumption and a subsequent normal disconnect.
 - Spec compliance: Fix MQTT 5 Topic Alias validation to disconnect clients with reason code 0x94 when an alias is zero, disabled, unknown, or exceeds the advertised maximum.
 - Spec compliance: Fix retained message resulting QoS.
 - Enhancement: Optionally reauthorize persistent subscriptions on reconnect with the new
