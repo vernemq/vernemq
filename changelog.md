@@ -1,3 +1,4 @@
+- Spec compliance: Reject shared subscriptions with an empty or invalid ShareName, or without a Topic Filter.
 - Spec compliance: End an MQTT 5 session with Session Expiry Interval 0 when its connection is taken over, so the replacement receives Session Present 0 and does not inherit subscriptions.
 - Bugfix: Deliver messages to QoS 0 subscriptions after the subscriber's queue restarts.
 - Bugfix: Fix return value in v5 compat plugins (used in test suites only).
