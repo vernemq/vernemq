@@ -943,12 +943,12 @@ queue_down_terminate(Reason, #state{queue_pid = QPid} = State) ->
 terminate_by_client(RC, Props0, #state{queue_pid = QPid} = State) ->
     OldSInt = State#state.session_expiry_interval,
     NewSInt = maps:get(p_session_expiry_interval, Props0, 0),
-    {Out, NewState} =
+    {Out, NewState, ProtocolError} =
         case {OldSInt, NewSInt} of
             {0, NewSInt} when NewSInt > 0 ->
-                {[gen_disconnect(?PROTOCOL_ERROR, #{})], State};
+                {[gen_disconnect(?PROTOCOL_ERROR, #{})], State, true};
             {0, 0} ->
-                {[], State};
+                {[], State, false};
             _ ->
                 %% the session expiry is legal, use the one we just
                 %% received or fall back to the one from the connect
@@ -958,9 +958,14 @@ terminate_by_client(RC, Props0, #state{queue_pid = QPid} = State) ->
                 QueueOpts = queue_opts_from_properties(Props1),
                 vmq_queue:set_opts(QPid, QueueOpts),
                 handle_waiting_acks_and_msgs(State),
-                {[], State#state{session_expiry_interval = SInt}}
+                {[], State#state{session_expiry_interval = SInt}, false}
         end,
     case RC of
+        _ when ProtocolError ->
+            %% A DISCONNECT that is a protocol error isn't a valid
+            %% DISCONNECT, so it can't delete the Will Message
+            %% [MQTT-3.1.2-8], whatever its reason code.
+            schedule_last_will_msg(NewState);
         ?M5_NORMAL_DISCONNECT ->
             do_nothing;
         ?M5_DISCONNECT_WITH_WILL_MSG ->

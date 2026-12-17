@@ -1,3 +1,4 @@
+- Spec compliance: Publish the MQTT 5 Will Message when a DISCONNECT is rejected as a protocol error (non-zero Session Expiry Interval on a session that connected with 0), even if its reason code is Normal disconnection.
 - Bugfix: Deliver messages to QoS 0 subscriptions after the subscriber's queue restarts.
 - Bugfix: Fix return value in v5 compat plugins (used in test suites only).
 - Spec compliance: Fix MQTT 5 Message Expiry handling for messages waiting behind a client’s Receive Maximum, dropping expired messages and correctly decrementing the remaining expiry interval.
