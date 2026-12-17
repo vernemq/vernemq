@@ -66,7 +66,8 @@ groups() ->
     [
      {mqttv4, [], Tests},
      {mqttv5, [shuffle],
-       [session_expiration_connect_test,
+      [session_expiration_connect_test,
+       session_expiry_zero_takeover_test,
        reauthorize_resumed_shared_subscription_m5_test,
        clean_start_with_expiry_is_persistent_test,
        session_expiration_disconnect_test,
@@ -278,6 +279,70 @@ session_expiration_connect_test(Cfg) ->
     timer:sleep(1100),
     {ok, Socket2} = packetv5:do_client_connect(Connect, Connack, []),
     ok = gen_tcp:close(Socket2).
+
+session_expiry_zero_takeover_test(Cfg) ->
+    disable_on_publish(),
+    disable_on_subscribe(),
+    ok = enable_m5_hooks(),
+    ClientId = vmq_cth:ustr(Cfg) ++ "-takeover",
+    Topic = vmq_cth:ustr(Cfg) ++ "/takeover",
+    Connect1 = packetv5:gen_connect(ClientId, [{keepalive, 60},
+                                                {clean_start, true},
+                                                {properties,
+                                                 #{p_session_expiry_interval => 0}}]),
+    Connect2 = packetv5:gen_connect(ClientId, [{keepalive, 60},
+                                                {clean_start, false},
+                                                {properties,
+                                                 #{p_session_expiry_interval => 60}}]),
+    Connack = packetv5:gen_connack(0, ?M5_CONNACK_ACCEPT, #{}),
+    Subscribe = packetv5:gen_subscribe(77, [packetv5:gen_subtopic(Topic, 1)], #{}),
+    Suback = packetv5:gen_suback(77, [1], #{}),
+
+    {ok, Socket1} = packetv5:do_client_connect(Connect1, Connack, []),
+    ok = gen_tcp:send(Socket1, Subscribe),
+    ok = packetv5:expect_frame(Socket1, Suback),
+
+    %% The first session ends when takeover closes its connection because its
+    %% Session Expiry Interval is zero. The replacement therefore starts with
+    %% no session state even though it used Clean Start 0.
+    {ok, Socket2} = packetv5:do_client_connect(Connect2, Connack, []),
+    ok = packetv5:expect_frame(
+        Socket1, packetv5:gen_disconnect(?M5_SESSION_TAKEN_OVER, #{})
+    ),
+    {error, closed} = gen_tcp:recv(Socket1, 0, 1000),
+
+    publish_v5(1888, Topic, <<"after-takeover">>, 1),
+    {error, timeout} = gen_tcp:recv(Socket2, 0, 1000),
+    ok = gen_tcp:close(Socket2),
+
+    %% A nonzero expiry is the control case: the existing session survives
+    %% takeover and its subscription is resumed by the replacement.
+    PersistentClientId = ClientId ++ "-persistent",
+    PersistentTopic = Topic ++ "/persistent",
+    PersistentProps = #{p_session_expiry_interval => 60},
+    PersistentConnect1 = packetv5:gen_connect(PersistentClientId, [{keepalive, 60},
+                                                                   {clean_start, true},
+                                                                   {properties, PersistentProps}]),
+    PersistentConnect2 = packetv5:gen_connect(PersistentClientId, [{keepalive, 60},
+                                                                   {clean_start, false},
+                                                                   {properties, PersistentProps}]),
+    PersistentSubscribe = packetv5:gen_subscribe(
+        78, [packetv5:gen_subtopic(PersistentTopic, 1)], #{}
+    ),
+    PersistentSuback = packetv5:gen_suback(78, [1], #{}),
+    ConnackSP = packetv5:gen_connack(1, ?M5_CONNACK_ACCEPT, #{}),
+    {ok, PersistentSocket1} = packetv5:do_client_connect(PersistentConnect1, Connack, []),
+    ok = gen_tcp:send(PersistentSocket1, PersistentSubscribe),
+    ok = packetv5:expect_frame(PersistentSocket1, PersistentSuback),
+    {ok, PersistentSocket2} = packetv5:do_client_connect(PersistentConnect2, ConnackSP, []),
+    ok = packetv5:expect_frame(
+        PersistentSocket1, packetv5:gen_disconnect(?M5_SESSION_TAKEN_OVER, #{})
+    ),
+    publish_v5(1888, PersistentTopic, <<"resumed">>, 2),
+    {ok, #mqtt5_publish{message_id = Mid, payload = <<"resumed">>}, _} =
+        packetv5:receive_frame(PersistentSocket2),
+    ok = gen_tcp:send(PersistentSocket2, packetv5:gen_puback(Mid)),
+    ok = gen_tcp:close(PersistentSocket2).
 
 clean_start_with_expiry_is_persistent_test(Cfg) ->
     %% A Clean Start session with a Session Expiry Interval outlives the
