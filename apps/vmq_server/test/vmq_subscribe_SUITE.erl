@@ -63,7 +63,9 @@ groups() ->
         subscribe_illegal_opt,
         max_subscriptions_per_client_m5_test,
         subscription_ids,
-        subscription_ids_offline_subscribers
+        subscription_ids_offline_subscribers,
+        subscription_ids_offline,
+        subscription_ids_offline_shared
        ]}
     ].
 
@@ -320,6 +322,65 @@ subscription_ids_offline_subscribers(Cfg) ->
                   packetv5:receive_frame(Socket),
               ok = gen_tcp:close(Socket)
       end, Clients).
+
+subscription_ids_offline(Cfg) ->
+    %% Same as subscription_ids, but the message is queued while the
+    %% session is offline: each copy must still carry the Subscription
+    %% Identifier (and QoS) of its own subscription [MQTT-3.3.4-5].
+    BT = vmq_cth:utopic(Cfg),
+    subscription_ids_offline(Cfg, BT ++ "/+/b", BT ++ "/a/+", BT ++ "/a/b").
+
+subscription_ids_offline_shared(Cfg) ->
+    %% Same, with one of the overlapping subscriptions being a shared one.
+    BT = vmq_cth:utopic(Cfg),
+    subscription_ids_offline(Cfg, BT ++ "/+/b", "$share/group/" ++ BT ++ "/a/+", BT ++ "/a/b").
+
+subscription_ids_offline(Cfg, Filter1, Filter2, Topic) ->
+    ClientId = vmq_cth:ustr(Cfg),
+    Props = #{p_session_expiry_interval => 60},
+    Connect = packetv5:gen_connect(ClientId, [{keepalive, 60}, {properties, Props}]),
+    {ok, Socket} = packetv5:do_client_connect(Connect, packetv5:gen_connack(), []),
+    Sub1 = packetv5:gen_subscribe(
+             1, [packetv5:gen_subtopic(Filter1, 1)], #{p_subscription_id => [11]}),
+    Sub2 = packetv5:gen_subscribe(
+             2, [packetv5:gen_subtopic(Filter2, 2)], #{p_subscription_id => [22]}),
+    ok = gen_tcp:send(Socket, Sub1),
+    ok = packetv5:expect_frame(Socket, packetv5:gen_suback(1, [1], #{})),
+    ok = gen_tcp:send(Socket, Sub2),
+    ok = packetv5:expect_frame(Socket, packetv5:gen_suback(2, [2], #{})),
+    ok = gen_tcp:send(Socket, packetv5:gen_disconnect()),
+    ok = gen_tcp:close(Socket),
+
+    PubConnect = packetv5:gen_connect(ClientId ++ "-pub", [{keepalive, 60}]),
+    {ok, PubSocket} = packetv5:do_client_connect(PubConnect, packetv5:gen_connack(), []),
+    ok = gen_tcp:send(PubSocket, packetv5:gen_publish(Topic, 2, <<"offline">>, [{mid, 1}])),
+    ok = packetv5:expect_frame(PubSocket, packetv5:gen_pubrec(1)),
+    ok = gen_tcp:send(PubSocket, packetv5:gen_pubrel(1)),
+    ok = packetv5:expect_frame(PubSocket, packetv5:gen_pubcomp(1)),
+    ok = gen_tcp:close(PubSocket),
+
+    Reconnect = packetv5:gen_connect(ClientId, [{keepalive, 60}, {clean_start, false},
+                                                {properties, Props}]),
+    {ok, Socket1} = packetv5:do_client_connect(
+                      Reconnect, packetv5:gen_connack(1, ?M5_CONNACK_ACCEPT, #{}), []),
+    Publishes = recv_publishes(Socket1, 2, <<>>, []),
+    [{1, [11]}, {2, [22]}] =
+        lists:sort([{QoS, Ids} || #mqtt5_publish{qos = QoS,
+                                                 payload = <<"offline">>,
+                                                 properties = #{p_subscription_id := Ids}}
+                                      <- Publishes]),
+    ok = gen_tcp:close(Socket1).
+
+recv_publishes(_Socket, 0, _Buf, Acc) ->
+    Acc;
+recv_publishes(Socket, N, Buf, Acc) ->
+    case vmq_parser_mqtt5:parse(Buf) of
+        {#mqtt5_publish{} = Publish, Rest} ->
+            recv_publishes(Socket, N - 1, Rest, [Publish | Acc]);
+        more ->
+            {ok, Data} = gen_tcp:recv(Socket, 0, 5000),
+            recv_publishes(Socket, N, <<Buf/binary, Data/binary>>, Acc)
+    end.
 
 subscribe_qos0_test(_) ->
     Connect = packet:gen_connect("subscribe-qos0-test", [{keepalive,10}]),

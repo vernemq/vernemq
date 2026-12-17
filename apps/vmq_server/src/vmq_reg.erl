@@ -49,6 +49,8 @@
 
 %% called by vmq_cluster_com
 -export([route_remote_msg/4]).
+%% used by vmq_shared_subscriptions
+-export([unique_msg_ref/3]).
 %% used from plugins
 -export([
     direct_plugin_exports/1,
@@ -78,7 +80,9 @@
     default_deliver_msg :: msg(),
     subscriber_groups = undefined :: undefined | map(),
     local_matches = 0 :: non_neg_integer(),
-    remote_matches = 0 :: non_neg_integer()
+    remote_matches = 0 :: non_neg_integer(),
+    %% local subscribers that already got a copy of the message
+    delivered = #{} :: map()
 }).
 
 -define(NR_OF_REG_RETRIES, 10).
@@ -807,10 +811,11 @@ publish_fold_wrapper(
         msg = NewMsg,
         subscriber_groups = SubscriberGroups,
         local_matches = LocalMatches0,
-        remote_matches = RemoteMatches0
+        remote_matches = RemoteMatches0,
+        delivered = Delivered
     } = vmq_reg_view:fold(RegView, {MP, ClientId}, Topic, fun publish_fold_fun/3, Acc),
     {LocalMatches1, RemoteMatches1} = vmq_shared_subscriptions:publish(
-        NewMsg, SGPolicy, SubscriberGroups, LocalMatches0, RemoteMatches0
+        NewMsg, SGPolicy, SubscriberGroups, LocalMatches0, RemoteMatches0, Delivered
     ),
     vmq_metrics:incr_router_matches_local(LocalMatches1),
     vmq_metrics:incr_router_matches_remote(RemoteMatches1),
@@ -829,7 +834,8 @@ publish_fold_fun(
     #publish_fold_acc{
         msg = Msg0,
         default_deliver_msg = DefaultMsg,
-        local_matches = N
+        local_matches = N,
+        delivered = Delivered0
     } = Acc
 ) ->
     QoS = qos(SubInfo),
@@ -838,9 +844,11 @@ publish_fold_fun(
             Acc;
         QPid ->
             Msg1 = decorated_deliver(SubInfo, Msg0, DefaultMsg),
-            ok = vmq_queue:enqueue_deliver(QPid, QoS, Msg1),
+            {Msg2, Delivered} = unique_msg_ref(SubscriberId, Msg1, Delivered0),
+            ok = vmq_queue:enqueue_deliver(QPid, QoS, Msg2),
             Acc#publish_fold_acc{
-                local_matches = N + 1
+                local_matches = N + 1,
+                delivered = Delivered
             }
     end;
 publish_fold_fun(
@@ -849,7 +857,8 @@ publish_fold_fun(
     #publish_fold_acc{
         msg = Msg0,
         default_deliver_msg = DefaultMsg,
-        local_matches = N
+        local_matches = N,
+        delivered = Delivered0
     } = Acc
 ) ->
     QoS = qos(SubInfo),
@@ -858,9 +867,11 @@ publish_fold_fun(
             Acc;
         QPid ->
             Msg1 = decorated_deliver(SubInfo, Msg0, DefaultMsg),
-            ok = vmq_queue:enqueue_deliver(QPid, QoS, Msg1),
+            {Msg2, Delivered} = unique_msg_ref(SubscriberId, Msg1, Delivered0),
+            ok = vmq_queue:enqueue_deliver(QPid, QoS, Msg2),
             Acc#publish_fold_acc{
-                local_matches = N + 1
+                local_matches = N + 1,
+                delivered = Delivered
             }
     end;
 publish_fold_fun({_Node, _Group, SubscriberId, #{no_local := true}}, SubscriberId, Acc) ->
@@ -908,6 +919,19 @@ decorated_deliver({_QoS, _Opts}, _Msg, DefaultMsg) ->
     DefaultMsg;
 decorated_deliver(_QoS, _Msg, DefaultMsg) ->
     DefaultMsg.
+
+%% A subscriber with overlapping subscriptions gets one copy per matching
+%% subscription. The message store keys messages by subscriber and msg_ref,
+%% so every extra copy needs its own msg_ref, otherwise the copies overwrite
+%% each other while the session is offline and all of them come back with
+%% the QoS and Subscription Identifier of the last one.
+unique_msg_ref(SubscriberId, Msg, Delivered) ->
+    case maps:is_key(SubscriberId, Delivered) of
+        true ->
+            {Msg#vmq_msg{msg_ref = vmq_mqtt_fsm_util:msg_ref()}, Delivered};
+        false ->
+            {Msg, Delivered#{SubscriberId => true}}
+    end.
 
 add_sub_id(SubId, #vmq_msg{properties = Props} = Msg) ->
     Msg#vmq_msg{properties = Props#{p_subscription_id => [SubId]}}.
