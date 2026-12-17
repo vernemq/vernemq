@@ -1032,8 +1032,11 @@ message_expiry_interval(_) ->
 
     %% set up subscriber
     SubConnect = packetv5:gen_connect("message-expiry-sub", [{keepalive, 60},
-                                                             {clean_start, false},
-                                                             {properties, #{p_session_expiry_interval => 16#FFFFFFFF}}]),
+                                                              {clean_start, true},
+                                                              {properties, #{p_session_expiry_interval => 16#FFFFFFFF}}]),
+    SubReconnect = packetv5:gen_connect("message-expiry-sub", [{keepalive, 60},
+                                                                {clean_start, false},
+                                                                {properties, #{p_session_expiry_interval => 16#FFFFFFFF}}]),
     Connack = packetv5:gen_connack(?M5_CONNACK_ACCEPT),
     {ok, SubSocket} = packetv5:do_client_connect(SubConnect, Connack, []),
     SubTopic60s = packetv5:gen_subtopic(<<"message/expiry/60s">>, 1),
@@ -1073,7 +1076,7 @@ message_expiry_interval(_) ->
 
     %% reconnect subscriber
     ConnackSP = packetv5:gen_connack(1, ?M5_CONNACK_ACCEPT),
-    {ok, SubSocket1} = packetv5:do_client_connect(SubConnect, ConnackSP, []),
+    {ok, SubSocket1} = packetv5:do_client_connect(SubReconnect, ConnackSP, []),
 
     %% receive the message with a long expiry interval
     {ok, RPE60s, <<>>} = packetv5:receive_frame(SubSocket1),
@@ -1090,6 +1093,8 @@ message_expiry_interval(_) ->
     ExpiredAfter = vmq_metrics:counter_val(queue_message_expired),
     true = ExpiredAfter =:= ExpiredBefore + 1,
 
+    EndSession = packetv5:gen_disconnect(0, #{p_session_expiry_interval => 0}),
+    ok = gen_tcp:send(SubSocket1, EndSession),
     ok = gen_tcp:close(SubSocket1),
 
     disable_on_publish(),

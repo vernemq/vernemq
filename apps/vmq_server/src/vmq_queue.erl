@@ -927,7 +927,18 @@ handle_session_down(
             %% last session gone
             %% ... but we've a new session waiting
             %%     no need to go into offline state
-            RetOpts = #{initial_msg_id => State#state.initial_msg_id},
+            RetOpts =
+                case DeletedSession#session.cleanup_on_disconnect of
+                    true ->
+                        vmq_plugin:all(on_topic_unsubscribed, [SId, all_topics]),
+                        vmq_reg:delete_subscriptions(SId),
+                        #{
+                            initial_msg_id => State#state.initial_msg_id,
+                            session_present => false
+                        };
+                    false ->
+                        #{initial_msg_id => State#state.initial_msg_id}
+                end,
             gen_fsm:reply(From, {ok, RetOpts}),
             case DeletedSession#session.cleanup_on_disconnect of
                 true ->
