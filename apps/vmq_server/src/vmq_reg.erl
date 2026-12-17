@@ -832,7 +832,7 @@ publish_fold_fun(
     } = Acc
 ) ->
     QoS = qos(SubInfo),
-    case cached_queue_pid(QoS, SubscriberId, CachedQPid) of
+    case cached_queue_pid(SubscriberId, CachedQPid) of
         not_found ->
             Acc;
         QPid ->
@@ -886,14 +886,12 @@ publish_fold_fun(Node, _FromClientId, #publish_fold_acc{msg = Msg, remote_matche
             Acc
     end.
 
-cached_queue_pid(0, _SubscriberId, QPid) when is_pid(QPid) ->
-    QPid;
-cached_queue_pid(_QoS, SubscriberId, QPid) when is_pid(QPid) ->
+cached_queue_pid(SubscriberId, QPid) when is_pid(QPid) ->
     case erlang:is_process_alive(QPid) of
         true -> QPid;
         false -> get_queue_pid(SubscriberId)
     end;
-cached_queue_pid(_QoS, SubscriberId, _CachedQPid) ->
+cached_queue_pid(SubscriberId, _CachedQPid) ->
     get_queue_pid(SubscriberId).
 
 default_deliver_msg(Msg) ->

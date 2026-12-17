@@ -32,7 +32,7 @@ convert(
         {ok, Vals} when is_list(Vals) ->
             {ok, maps:from_list(Vals)};
         {error, Vals} when is_list(Vals) ->
-            {ok, maps:from_list(Vals)};
+            {error, maps:from_list(Vals)};
         %% for instance {error, any()}
         Other ->
             Other
@@ -55,7 +55,7 @@ convert(
                     {ok, M0}
             end;
         {error, Vals} when is_list(Vals) ->
-            {ok, maps:from_list(Vals)};
+            {error, maps:from_list(Vals)};
         %% for instance {error, any()}
         Other ->
             Other
