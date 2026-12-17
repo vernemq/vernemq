@@ -68,7 +68,8 @@ groups() ->
      {mqttv5, [shuffle], Tests ++ [will_delay_v5_test,
                                     resumed_session_clears_delayed_will_test,
                                     disconnect_with_will_msg_test,
-                                    invalid_disconnect_rc_delivers_will_test]}
+                                    invalid_disconnect_rc_delivers_will_test,
+                                    protocol_error_disconnect_delivers_will_test]}
     ].
 
 
@@ -378,6 +379,44 @@ invalid_disconnect_rc_delivers_will_test(Config) ->
 
     {ok, LWTSocket} = do_client_connect(Connect, Connack, [], Config),
     ok = gen_tcp:send(LWTSocket, <<16#E0, 1, 16#FF>>),
+
+    ok = expect_packet(Socket, "publish", ExpLWTPublish, Config),
+    ok = gen_tcp:close(Socket),
+
+    disable_on_subscribe(),
+    disable_on_publish().
+
+protocol_error_disconnect_delivers_will_test(Config) ->
+    %% A Normal disconnection that sets a Session Expiry Interval on a
+    %% session connected with 0 is a protocol error, so the server must
+    %% publish the Will Message instead of deleting it [MQTT-3.1.2-8].
+    enable_on_subscribe(),
+    enable_on_publish(),
+
+    Topic = "disconnect/protocol/error/will",
+    Msg = <<"protocol-error-disconnect-will-msg">>,
+    ClientIdLWTSub = vmq_cth:ustr(Config) ++ "subscriber",
+
+    ConnectSub = gen_connect(ClientIdLWTSub, [{keepalive,60}], Config),
+    Connack = gen_connack(success, Config),
+    Subscribe = gen_subscribe(53, Topic, 0, Config),
+    Suback = gen_suback(53, 0, Config),
+    {ok, Socket} = do_client_connect(ConnectSub, Connack, [], Config),
+    ok = gen_tcp:send(Socket, Subscribe),
+    ok = expect_packet(Socket, "suback", Suback, Config),
+
+    ExpLWTPublish = gen_publish(Topic, 0, Msg, [], Config),
+    ClientId = vmq_cth:ustr(Config),
+    Connect = gen_connect(ClientId,
+                          [{keepalive,60}, {will_topic, Topic}, {will_msg, Msg}],
+                          Config),
+
+    {ok, LWTSocket} = do_client_connect(Connect, Connack, [], Config),
+    Disconnect = packetv5:gen_disconnect(?M5_NORMAL_DISCONNECT,
+                                         #{p_session_expiry_interval => 10}),
+    ok = gen_tcp:send(LWTSocket, Disconnect),
+    DisconnectProtoErr = packetv5:gen_disconnect(?M5_PROTOCOL_ERROR, #{}),
+    ok = packetv5:expect_frame(LWTSocket, DisconnectProtoErr),
 
     ok = expect_packet(Socket, "publish", ExpLWTPublish, Config),
     ok = gen_tcp:close(Socket),
