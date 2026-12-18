@@ -206,7 +206,7 @@ proxy_use_cn_as_username_on(_) ->
           dest_port => 10101,
           command => proxy,
           ssl => #{
-                   client => [ssl],
+                   client => [ssl, cert_conn],
                    verified => true,
                    version => <<"tlsv1.2">>,
                    cn => <<"sni_hostname">>},
@@ -238,7 +238,7 @@ proxy_use_cn_as_username_off(_) ->
           dest_port => 11111,
           command => proxy,
           ssl => #{
-                   client => [ssl],
+                   client => [ssl, cert_conn],
                    verified => true,
                    version => <<"tlsv1.2">>,
                    cn => <<"sni_hostname">>},
@@ -507,7 +507,7 @@ ws_proxy_protocol_v2_use_cn_as_username_on_test(_) ->
       dest_port => 10151,
       command => proxy,
       ssl => #{
-               client => [ssl],
+               client => [ssl, cert_conn],
                verified => true,
                version => <<"tlsv1.2">>,
                cn => <<"sni_hostname">>},
@@ -545,7 +545,7 @@ ws_proxy_protocol_v2_use_cn_as_username_on_test(_) ->
       dest_port => 10151,
       command => proxy,
       ssl => #{
-               client => [ssl],
+               client => [ssl, cert_conn],
                verified => true,
                version => <<"tlsv1.2">>,
                cn => <<"sni_hostname">>},

@@ -1,3 +1,4 @@
+- Dependency: Update to Cowboy 2.23.0, Cowlib 2.24.0, Ranch 2.5.0
 - New feature: Add optional mountpoint/username/Client-ID binding with strict validation,
   unique Client-ID ownership, and atomic file reloads for file-based authentication in
   `vmq_passwd`.
