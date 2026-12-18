@@ -79,7 +79,9 @@ auth_on_register(_Peer, {Mountpoint, ClientId}, User, Password, _CleanSession, _
 auth_on_register_m5(_Peer, {Mountpoint, ClientId}, User, Password, _CleanStart, _Properties) ->
     check(Mountpoint, User, ClientId, Password).
 
-auth_on_register_m5(_Peer, {Mountpoint, ClientId}, User, Password, _CleanStart, _Properties, _ConnOpts) ->
+auth_on_register_m5(
+    _Peer, {Mountpoint, ClientId}, User, Password, _CleanStart, _Properties, _ConnOpts
+) ->
     check(Mountpoint, User, ClientId, Password).
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
