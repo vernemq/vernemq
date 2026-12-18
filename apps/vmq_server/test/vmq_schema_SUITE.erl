@@ -235,17 +235,29 @@ proxy_protocol_inheritance_test(_Config) ->
             {["listener","http","default"],"127.0.0.1:8888"},
             %% websocket
             {["listener","ws","proxy_protocol"], "on"},
-            {["listener","ws","default"],"127.0.0.1:800"}
+            {["listener","ws","proxy_protocol_trusted_proxy"], "127.0.0.1"},
+            {["listener","ws","default"],"127.0.0.1:800"},
+            %% secure websocket
+            {["listener","wss","proxy_protocol"], "on"},
+            {["listener","wss","proxy_protocol_trusted_proxy"], "127.0.0.2"},
+            {["listener","wss","default"],"127.0.0.1:900"}
             | global_substitutions()
            ],
     true = expect(Conf, [vmq_server, listeners, mqtt,  {{127,0,0,1}, 1884},proxy_protocol]),
+    true = expect(Conf, [vmq_server, listeners, mqtt, {{127,0,0,1}, 1884},proxy_protocol_require_verified_client_cert]),
     "127.0.0.1" = expect(Conf, [vmq_server, listeners, mqtt, {{127,0,0,1}, 1884},proxy_protocol_trusted_proxy]),
     5000 = expect(Conf, [vmq_server, listeners, mqtt, {{127,0,0,1}, 1884},proxy_protocol_timeout]),
     true = expect(Conf, [vmq_server, listeners, mqtts, {{127,0,0,1}, 8884},proxy_protocol]),
+    true = expect(Conf, [vmq_server, listeners, mqtts, {{127,0,0,1}, 8884},proxy_protocol_require_verified_client_cert]),
     "127.0.0.1" = expect(Conf, [vmq_server, listeners, mqtts, {{127,0,0,1}, 8884},proxy_protocol_trusted_proxy]),
     6000 = expect(Conf, [vmq_server, listeners, mqtts, {{127,0,0,1}, 8884},proxy_protocol_timeout]),
     true = expect(Conf, [vmq_server, listeners, http,  {{127,0,0,1}, 8888},proxy_protocol]),
-    true = expect(Conf, [vmq_server, listeners, mqttws,{{127,0,0,1}, 800}, proxy_protocol]).
+    true = expect(Conf, [vmq_server, listeners, mqttws,{{127,0,0,1}, 800}, proxy_protocol]),
+    true = expect(Conf, [vmq_server, listeners, mqttws,{{127,0,0,1}, 800}, proxy_protocol_require_verified_client_cert]),
+    "127.0.0.1" = expect(Conf, [vmq_server, listeners, mqttws,{{127,0,0,1}, 800}, proxy_protocol_trusted_proxy]),
+    true = expect(Conf, [vmq_server, listeners, mqttwss,{{127,0,0,1}, 900}, proxy_protocol]),
+    true = expect(Conf, [vmq_server, listeners, mqttwss,{{127,0,0,1}, 900}, proxy_protocol_require_verified_client_cert]),
+    "127.0.0.2" = expect(Conf, [vmq_server, listeners, mqttwss,{{127,0,0,1}, 900}, proxy_protocol_trusted_proxy]).
 
 proxy_protocol_override_test(_Config) ->
     Conf = [
@@ -256,6 +268,7 @@ proxy_protocol_override_test(_Config) ->
             {["listener","tcp","default"],"127.0.0.1:1884"},
             {["listener","tcp","default","proxy_protocol"], "on"},
             {["listener","tcp","default","proxy_protocol_trusted_proxy"], "127.0.0.1"},
+            {["listener","tcp","default","proxy_protocol_require_verified_client_cert"], "off"},
             {["listener","tcp","default","proxy_protocol_timeout"], "7000"},
             %% ssl/mqtts
             {["listener","ssl","proxy_protocol"], "off"},
@@ -264,6 +277,7 @@ proxy_protocol_override_test(_Config) ->
             {["listener","ssl","default"],"127.0.0.1:8884"},
             {["listener","ssl","default","proxy_protocol"], "on"},
             {["listener","ssl","default","proxy_protocol_trusted_proxy"], "127.0.0.1"},
+            {["listener","ssl","default","proxy_protocol_require_verified_client_cert"], "off"},
             {["listener","ssl","default","proxy_protocol_timeout"], "8000"},
             %% http
             {["listener","http","proxy_protocol"], "off"},
@@ -271,18 +285,35 @@ proxy_protocol_override_test(_Config) ->
             {["listener","http","default","proxy_protocol"], "on"},
             %% websocket
             {["listener","ws","proxy_protocol"], "off"},
+            {["listener","ws","proxy_protocol_trusted_proxy"], "127.0.0.2"},
             {["listener","ws","default"],"127.0.0.1:800"},
-            {["listener","ws","default","proxy_protocol"], "on"}
+            {["listener","ws","default","proxy_protocol"], "on"},
+            {["listener","ws","default","proxy_protocol_trusted_proxy"], "127.0.0.1"},
+            {["listener","ws","default","proxy_protocol_require_verified_client_cert"], "off"},
+            %% secure websocket
+            {["listener","wss","proxy_protocol"], "off"},
+            {["listener","wss","proxy_protocol_trusted_proxy"], "127.0.0.3"},
+            {["listener","wss","default"],"127.0.0.1:900"},
+            {["listener","wss","default","proxy_protocol"], "on"},
+            {["listener","wss","default","proxy_protocol_trusted_proxy"], "127.0.0.4"},
+            {["listener","wss","default","proxy_protocol_require_verified_client_cert"], "off"}
             | global_substitutions()
            ],
     true = expect(Conf, [vmq_server, listeners, mqtt,  {{127,0,0,1}, 1884},proxy_protocol]),
+    false = expect(Conf, [vmq_server, listeners, mqtt, {{127,0,0,1}, 1884},proxy_protocol_require_verified_client_cert]),
     "127.0.0.1" = expect(Conf, [vmq_server, listeners, mqtt, {{127,0,0,1}, 1884},proxy_protocol_trusted_proxy]),
     7000 = expect(Conf, [vmq_server, listeners, mqtt, {{127,0,0,1}, 1884},proxy_protocol_timeout]),
     true = expect(Conf, [vmq_server, listeners, mqtts, {{127,0,0,1}, 8884},proxy_protocol]),
+    false = expect(Conf, [vmq_server, listeners, mqtts, {{127,0,0,1}, 8884},proxy_protocol_require_verified_client_cert]),
     "127.0.0.1" = expect(Conf, [vmq_server, listeners, mqtts, {{127,0,0,1}, 8884},proxy_protocol_trusted_proxy]),
     8000 = expect(Conf, [vmq_server, listeners, mqtts, {{127,0,0,1}, 8884},proxy_protocol_timeout]),
     true = expect(Conf, [vmq_server, listeners, http,  {{127,0,0,1}, 8888},proxy_protocol]),
-    true = expect(Conf, [vmq_server, listeners, mqttws,{{127,0,0,1}, 800}, proxy_protocol]).
+    true = expect(Conf, [vmq_server, listeners, mqttws,{{127,0,0,1}, 800}, proxy_protocol]),
+    false = expect(Conf, [vmq_server, listeners, mqttws,{{127,0,0,1}, 800}, proxy_protocol_require_verified_client_cert]),
+    "127.0.0.1" = expect(Conf, [vmq_server, listeners, mqttws,{{127,0,0,1}, 800}, proxy_protocol_trusted_proxy]),
+    true = expect(Conf, [vmq_server, listeners, mqttwss,{{127,0,0,1}, 900}, proxy_protocol]),
+    false = expect(Conf, [vmq_server, listeners, mqttwss,{{127,0,0,1}, 900}, proxy_protocol_require_verified_client_cert]),
+    "127.0.0.4" = expect(Conf, [vmq_server, listeners, mqttwss,{{127,0,0,1}, 900}, proxy_protocol_trusted_proxy]).
 
 proxy_protocol_invalid_timeout_test(_Config) ->
     Conf = [

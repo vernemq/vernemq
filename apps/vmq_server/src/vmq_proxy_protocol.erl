@@ -15,11 +15,20 @@
 -module(vmq_proxy_protocol).
 
 -export([
+    cn_as_username/2,
     parse_trusted_proxies/1,
     ranch_trusted_proxies/1
 ]).
 
 -type trusted_proxies() :: all | [inet:ip_address()].
+
+-spec cn_as_username(map(), boolean()) -> {ok, binary()} | error.
+cn_as_username(#{ssl := #{cn := CN, verified := true}}, true) ->
+    {ok, CN};
+cn_as_username(#{ssl := #{cn := CN}}, false) ->
+    {ok, CN};
+cn_as_username(_, _) ->
+    error.
 
 -spec parse_trusted_proxies(undefined | string() | binary() | trusted_proxies()) ->
     {ok, trusted_proxies()} | {error, any()}.

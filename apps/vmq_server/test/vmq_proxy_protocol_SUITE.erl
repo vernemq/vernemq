@@ -10,8 +10,10 @@
 
 -export([proxy_test/1,
           proxy_local_command_test/1,
-          proxy_use_cn_as_username_on/1,
-          proxy_use_cn_as_username_off/1,
+           proxy_use_cn_as_username_on/1,
+           proxy_use_cn_as_username_off/1,
+           proxy_unverified_cn_rejected_by_default_test/1,
+           proxy_unverified_cn_compatibility_test/1,
           proxy_forward_connection_opts_test/1,
           proxy_protocol_v2_client_cert_metadata_test/1,
           proxy_trusted_proxy_config_test/1,
@@ -23,6 +25,7 @@
           tls_proxy_protocol_v2_untrusted_proxy_test/1,
           proxy_protocol_v2_malformed_tlv_test/1,
           proxy_protocol_timeout_test/1,
+          ws_proxy_untrusted_proxy_test/1,
           ws_proxy_protocol_v2_use_cn_as_username_on_test/1,
           ws_proxy_protocol_v2_use_cn_as_username_off_test/1]).
 
@@ -102,14 +105,28 @@ init_per_testcase(_Case, Config) ->
         {keyfile, ssl_path("server.key")},
         {tls_version, "tlsv1.2"}
     ]),
-   vmq_server_cmd:listener_start(1891, "127.0.0.1", [{websocket,true}, {proxy_protocol, true},
-                                        {proxy_protocol_use_cn_as_username, true},
+    vmq_server_cmd:listener_start(1891, "127.0.0.1", [{websocket,true}, {proxy_protocol, true},
+                                         {proxy_protocol_trusted_proxy, "127.0.0.1"},
+                                         {proxy_protocol_use_cn_as_username, true},
                                         {allowed_protocol_versions, "3,4,5"}
                                        ]),
-   vmq_server_cmd:listener_start(1892, "127.0.0.1", [{websocket,true}, {proxy_protocol, true},
+    vmq_server_cmd:listener_start(1892, "127.0.0.1", [{websocket,true}, {proxy_protocol, true},
+                                      {proxy_protocol_trusted_proxy, "127.0.0.1"},
                                       {proxy_protocol_use_cn_as_username, false},
                                       {allowed_protocol_versions, "3,4,5"}
                                      ]),
+    vmq_server_cmd:listener_start(1904, "127.0.0.1", [
+        {websocket, true},
+        {proxy_protocol, true},
+        {proxy_protocol_trusted_proxy, "127.0.0.2"},
+        {allowed_protocol_versions, "3,4,5"}
+    ]),
+    vmq_server_cmd:listener_start(1907, "127.0.0.1", [
+        {proxy_protocol, true},
+        {proxy_protocol_trusted_proxy, "127.0.0.1"},
+        {proxy_protocol_use_cn_as_username, true},
+        {proxy_protocol_require_verified_client_cert, false}
+    ]),
     Config.
 
 end_per_testcase(_, Config) ->
@@ -121,6 +138,8 @@ all() ->
      proxy_local_command_test,
      proxy_use_cn_as_username_on,
      proxy_use_cn_as_username_off,
+     proxy_unverified_cn_rejected_by_default_test,
+     proxy_unverified_cn_compatibility_test,
      proxy_forward_connection_opts_test,
      proxy_protocol_v2_client_cert_metadata_test,
      proxy_trusted_proxy_config_test,
@@ -132,6 +151,7 @@ all() ->
      tls_proxy_protocol_v2_untrusted_proxy_test,
      proxy_protocol_v2_malformed_tlv_test,
      proxy_protocol_timeout_test,
+     ws_proxy_untrusted_proxy_test,
      ws_proxy_protocol_v2_use_cn_as_username_on_test,
      ws_proxy_protocol_v2_use_cn_as_username_off_test].
 
@@ -251,6 +271,49 @@ proxy_use_cn_as_username_off(_) ->
       auth_on_register, ?MODULE, hook_proxy_register_use_identity_as_username_off, 5),
     ok = gen_tcp:close(Socket).
 
+proxy_unverified_cn_rejected_by_default_test(_) ->
+    proxy_unverified_cn_test(
+        1889, hook_proxy_register_use_identity_as_username_off, {2,3,4,5}, 6666
+    ).
+
+proxy_unverified_cn_compatibility_test(_) ->
+    proxy_unverified_cn_test(
+        1907, hook_proxy_register_use_identity_as_username_on, {1,2,3,4}, 5555
+    ).
+
+proxy_unverified_cn_test(Port, Hook, SrcAddress, SrcPort) ->
+    Connect = packet:gen_connect("connect-proxy-test", [
+        {keepalive, 10},
+        {username, <<"username">>},
+        {password, <<"password">>}
+    ]),
+    Connack = packet:gen_connack(0),
+    vmq_plugin_mgr:enable_module_plugin(auth_on_register, ?MODULE, Hook, 5),
+    {ok, Socket} = gen_tcp:connect(
+        {127,0,0,1}, Port, [binary, {active, false}, {packet, raw}]
+    ),
+    ProxyInfo = #{
+        version => 2,
+        src_address => SrcAddress,
+        src_port => SrcPort,
+        dest_address => {6,7,8,9},
+        dest_port => Port,
+        command => proxy,
+        ssl => #{
+            client => [ssl, cert_conn],
+            verified => false,
+            version => <<"tlsv1.2">>,
+            cn => <<"sni_hostname">>
+        },
+        transport_family => ipv4,
+        transport_protocol => stream
+    },
+    ok = gen_tcp:send(Socket, ranch_proxy_header:header(ProxyInfo)),
+    ok = gen_tcp:send(Socket, Connect),
+    ok = packet:expect_packet(Socket, connack, Connack),
+    vmq_plugin_mgr:disable_module_plugin(auth_on_register, ?MODULE, Hook, 5),
+    ok = gen_tcp:close(Socket).
+
 proxy_forward_connection_opts_test(_) ->
     Connect = packet:gen_connect("connect-proxy-metadata-test", [{keepalive,10}]),
     Connack = packet:gen_connack(0),
@@ -294,6 +357,14 @@ proxy_protocol_v2_client_cert_metadata_test(_) ->
     ok = gen_tcp:close(Socket).
 
 proxy_trusted_proxy_config_test(_) ->
+    VerifiedProxyInfo = #{ssl => #{cn => <<"verified">>, verified => true}},
+    UnverifiedProxyInfo = #{ssl => #{cn => <<"unverified">>, verified => false}},
+    MissingVerificationProxyInfo = #{ssl => #{cn => <<"missing">>}},
+    {ok, <<"verified">>} = vmq_proxy_protocol:cn_as_username(VerifiedProxyInfo, true),
+    error = vmq_proxy_protocol:cn_as_username(UnverifiedProxyInfo, true),
+    error = vmq_proxy_protocol:cn_as_username(MissingVerificationProxyInfo, true),
+    {ok, <<"unverified">>} = vmq_proxy_protocol:cn_as_username(UnverifiedProxyInfo, false),
+    {ok, <<"missing">>} = vmq_proxy_protocol:cn_as_username(MissingVerificationProxyInfo, false),
     {error, proxy_protocol_trusted_proxy_required} =
         vmq_proxy_protocol:parse_trusted_proxies(undefined),
     {error, proxy_protocol_trusted_proxy_required} =
@@ -314,6 +385,17 @@ proxy_trusted_proxy_config_test(_) ->
         vmq_proxy_protocol:parse_trusted_proxies("127.0.0.1;;127.0.0.2"),
     {error, proxy_protocol_trusted_proxy_required} =
         vmq_ranch_config:start_listener(mqtt, "127.0.0.1", 1899, [{proxy_protocol, true}]),
+    {error, proxy_protocol_trusted_proxy_required} =
+        vmq_ranch_config:start_listener(mqttws, "127.0.0.1", 1905, [
+            {websocket, true},
+            {proxy_protocol, true}
+        ]),
+    {error, proxy_protocol_trusted_proxy_required} =
+        vmq_ranch_config:start_listener(mqttwss, "127.0.0.1", 1906, [
+            {websocket, true},
+            {ssl, true},
+            {proxy_protocol, true}
+        ]),
     {error, {invalid_proxy_protocol_trusted_proxy, "invalid"}} =
         vmq_ranch_config:start_listener(mqtt, "127.0.0.1", 1900, [
             {proxy_protocol, true},
@@ -488,6 +570,33 @@ proxy_protocol_timeout_test(_) ->
     IncompleteHeader = <<"\r\n\r\n\0\r\nQUIT\n", 2:4, 1:4, 1:4, 1:4, 100:16>>,
     ok = gen_tcp:send(Socket, IncompleteHeader),
     {error, closed} = gen_tcp:recv(Socket, 0, 1000).
+
+ws_proxy_untrusted_proxy_test(_) ->
+    Host = {127,0,0,1},
+    Port = 1904,
+    ProxyInfo = #{
+        version => 2,
+        src_address => {1,1,1,1},
+        src_port => 1234,
+        dest_address => {2,2,2,2},
+        dest_port => Port,
+        command => proxy,
+        transport_family => ipv4,
+        transport_protocol => stream
+    },
+    {ok, Socket} = gen_tcp:connect(Host, Port, [binary, {active, false}, {packet, raw}]),
+    ok = gen_tcp:send(Socket, ranch_proxy_header:header(ProxyInfo)),
+    ok = gen_tcp:send(Socket, [
+        "GET /mqtt HTTP/1.1\r\n",
+        "Host: localhost\r\n",
+        "Connection: Upgrade\r\n",
+        "Origin: http://localhost\r\n",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+        "Sec-WebSocket-Protocol: mqtt\r\n",
+        "Sec-WebSocket-Version: 13\r\n",
+        "Upgrade: websocket\r\n\r\n"
+    ]),
+    {error, closed} = gen_tcp:recv(Socket, 0, 6000).
 
 ws_proxy_protocol_v2_use_cn_as_username_on_test(_) ->
   Connect = packet:gen_connect("connect-proxy-test", [{keepalive,60},{username, <<"username">>},

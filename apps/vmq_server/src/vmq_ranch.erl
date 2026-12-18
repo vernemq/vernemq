@@ -148,8 +148,9 @@ peer_info_proxy(
 ) ->
     Peer = {SrcAddr, SrcPort},
     UseCN = proplists:get_value(proxy_protocol_use_cn_as_username, Opts, true),
-    case {maps:get(ssl, ProxyInfo, #{}), UseCN} of
-        {#{cn := CN}, true} ->
+    RequireVerified = proplists:get_value(proxy_protocol_require_verified_client_cert, Opts, true),
+    case {UseCN, vmq_proxy_protocol:cn_as_username(ProxyInfo, RequireVerified)} of
+        {true, {ok, CN}} ->
             {ok, {Peer, [{preauth, CN} | maybe_add_conn_opts(Socket, Transport, Opts, ProxyInfo)]}};
         _ ->
             peer_info_no_proxy(Peer, Socket, Transport, Opts, ProxyInfo)

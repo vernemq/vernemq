@@ -86,6 +86,13 @@ vmq_listener_start_cmd() ->
                 (_) -> false
             end}
         ]},
+        {proxy_protocol_require_verified_client_cert, [
+            {longname, "proxy_protocol_require_verified_client_cert"},
+            {typecast, fun
+                ("false") -> false;
+                (_) -> true
+            end}
+        ]},
         {proxy_protocol_trusted_proxy, [{longname, "proxy_protocol_trusted_proxy"}]},
         {proxy_protocol_timeout, [
             {longname, "proxy_protocol_timeout"},
@@ -551,6 +558,9 @@ vmq_listener_start_usage() ->
         "      If PROXY v2 is enabled for this listener use this flag\n",
         "      to decide if the common name should replace the MQTT username\n",
         "      Enabled by default (use `=false`) to disable\n",
+        "  --proxy_protocol_require_verified_client_cert\n",
+        "      Require verified=true before using the PROXY SSL CN as username\n",
+        "      Enabled by default (use `=false`) for compatibility mode\n",
         "  --proxy_protocol_trusted_proxy=IpAddr[;IpAddr]\n",
         "      Required semicolon-separated list of trusted direct proxy IP addresses\n",
         "      Use `*` to explicitly trust every directly connected peer\n",

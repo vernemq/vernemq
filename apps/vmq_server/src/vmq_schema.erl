@@ -194,6 +194,12 @@ translate_listeners(Conf) ->
     ),
 
     {TCPIPs, TCPProxyProto} = lists:unzip(extract("listener.tcp", "proxy_protocol", BoolVal, Conf)),
+    {TCPIPs, TCPProxyUseCN} = lists:unzip(
+        extract("listener.tcp", "proxy_protocol_use_cn_as_username", BoolVal, Conf)
+    ),
+    {TCPIPs, TCPProxyRequireVerified} = lists:unzip(
+        extract("listener.tcp", "proxy_protocol_require_verified_client_cert", BoolVal, Conf)
+    ),
     {TCPIPs, TCPProxyTrustedProxy} = lists:unzip(
         extract("listener.tcp", "proxy_protocol_trusted_proxy", StrVal, Conf)
     ),
@@ -204,6 +210,9 @@ translate_listeners(Conf) ->
     {SSLIPs, SSLProxyUseCN} = lists:unzip(
         extract("listener.ssl", "proxy_protocol_use_cn_as_username", BoolVal, Conf)
     ),
+    {SSLIPs, SSLProxyRequireVerified} = lists:unzip(
+        extract("listener.ssl", "proxy_protocol_require_verified_client_cert", BoolVal, Conf)
+    ),
     {SSLIPs, SSLProxyTrustedProxy} = lists:unzip(
         extract("listener.ssl", "proxy_protocol_trusted_proxy", StrVal, Conf)
     ),
@@ -211,6 +220,27 @@ translate_listeners(Conf) ->
         extract("listener.ssl", "proxy_protocol_timeout", IntVal, Conf)
     ),
     {WSIPs, WSProxyProto} = lists:unzip(extract("listener.ws", "proxy_protocol", BoolVal, Conf)),
+    {WSIPs, WSProxyTrustedProxy} = lists:unzip(
+        extract("listener.ws", "proxy_protocol_trusted_proxy", StrVal, Conf)
+    ),
+    {WSIPs, WSProxyUseCN} = lists:unzip(
+        extract("listener.ws", "proxy_protocol_use_cn_as_username", BoolVal, Conf)
+    ),
+    {WSIPs, WSProxyRequireVerified} = lists:unzip(
+        extract("listener.ws", "proxy_protocol_require_verified_client_cert", BoolVal, Conf)
+    ),
+    {WS_SSLIPs, WS_SSLProxyProto} = lists:unzip(
+        extract("listener.wss", "proxy_protocol", BoolVal, Conf)
+    ),
+    {WS_SSLIPs, WS_SSLProxyTrustedProxy} = lists:unzip(
+        extract("listener.wss", "proxy_protocol_trusted_proxy", StrVal, Conf)
+    ),
+    {WS_SSLIPs, WS_SSLProxyUseCN} = lists:unzip(
+        extract("listener.wss", "proxy_protocol_use_cn_as_username", BoolVal, Conf)
+    ),
+    {WS_SSLIPs, WS_SSLProxyRequireVerified} = lists:unzip(
+        extract("listener.wss", "proxy_protocol_require_verified_client_cert", BoolVal, Conf)
+    ),
     {WSIPs, WSProxyXFF} = lists:unzip(extract("listener.ws", "proxy_xff_support", BoolVal, Conf)),
     {WSIPs, WSProxyXFFTrusted} = lists:unzip(
         extract("listener.ws", "proxy_xff_trusted_intermediate", StrVal, Conf)
@@ -477,6 +507,8 @@ translate_listeners(Conf) ->
             TCPNrOfAcceptors,
             TCPMountPoint,
             TCPProxyProto,
+            TCPProxyUseCN,
+            TCPProxyRequireVerified,
             TCPProxyTrustedProxy,
             TCPProxyTimeout,
             TCPAllowedProto,
@@ -496,6 +528,9 @@ translate_listeners(Conf) ->
             WSNrOfAcceptors,
             WSMountPoint,
             WSProxyProto,
+            WSProxyTrustedProxy,
+            WSProxyUseCN,
+            WSProxyRequireVerified,
             WSProxyXFF,
             WSProxyXFFTrusted,
             WSProxyXFFCN,
@@ -559,6 +594,7 @@ translate_listeners(Conf) ->
             SSLForwardClientCerts,
             SSLProxyProto,
             SSLProxyUseCN,
+            SSLProxyRequireVerified,
             SSLProxyTrustedProxy,
             SSLProxyTimeout,
             SSLPartialChain,
@@ -582,6 +618,10 @@ translate_listeners(Conf) ->
             WS_SSLNrOfAcceptors,
             WS_SSLTLSHandshakeTimeout,
             WS_SSLMountPoint,
+            WS_SSLProxyProto,
+            WS_SSLProxyTrustedProxy,
+            WS_SSLProxyUseCN,
+            WS_SSLProxyRequireVerified,
             WS_SSLCAFiles,
             WS_SSLDepths,
             WS_SSLCertFiles,

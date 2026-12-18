@@ -1,3 +1,5 @@
+- Security: Require `proxy_protocol_trusted_proxy` when PROXY protocol is enabled on MQTT TCP, TLS, WebSocket, or secure WebSocket listeners. Configure the direct proxy IP addresses, or use `*` to explicitly trust all directly connected peers.
+- Security: Require the PROXY protocol SSL TLV to report `verified=true` before using its client-certificate CN as the MQTT username. Set `proxy_protocol_require_verified_client_cert=off` on a listener only to explicitly retain the previous behavior.
 - Dependency: Update to Cowboy 2.23.0, Cowlib 2.24.0, Ranch 2.5.0
 - Spec compliance: Fix QoS 2 duplicate PUBLISH handling after session resume to avoid duplicate onward delivery when a client retransmits with DUP=1.
 - Spec compliance: Publish the MQTT 5 Will Message when a DISCONNECT is rejected as a protocol error (non-zero Session Expiry Interval on a session that connected with 0), even if its reason code is Normal disconnection.

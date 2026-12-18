@@ -386,8 +386,8 @@ socket_opts(ranch_ssl, Opts) -> vmq_ssl:opts(Opts).
 
 transport_opts_for_type(Type, Opts) ->
     TransportOpts = transport_opts(transport_for_type(Type), Opts),
-    case {protocol_for_type(Type), proplists:get_value(proxy_protocol, Opts, false)} of
-        {vmq_ranch, true} ->
+    case {is_mqtt_listener(Type), proplists:get_value(proxy_protocol, Opts, false)} of
+        {true, true} ->
             TrustedProxies = proplists:get_value(proxy_protocol_trusted_proxy, Opts),
             [
                 {trusted_proxies, vmq_proxy_protocol:ranch_trusted_proxies(TrustedProxies)}
@@ -486,27 +486,32 @@ default_session_opts(Opts) ->
             {_, V1} -> [{proxy_protocol_use_cn_as_username, V1} | MaybeSSLDefaults2]
         end,
     MaybeProxyDefaults2 =
-        case lists:keyfind(proxy_protocol_trusted_proxy, 1, Opts) of
+        case lists:keyfind(proxy_protocol_require_verified_client_cert, 1, Opts) of
             false -> MaybeProxyDefaults;
-            {_, V3} -> [{proxy_protocol_trusted_proxy, V3} | MaybeProxyDefaults]
+            {_, V2} -> [{proxy_protocol_require_verified_client_cert, V2} | MaybeProxyDefaults]
         end,
     MaybeProxyDefaults3 =
-        case lists:keyfind(proxy_protocol_timeout, 1, Opts) of
+        case lists:keyfind(proxy_protocol_trusted_proxy, 1, Opts) of
             false -> MaybeProxyDefaults2;
-            {_, V4} -> [{proxy_protocol_timeout, V4} | MaybeProxyDefaults2]
+            {_, V3} -> [{proxy_protocol_trusted_proxy, V3} | MaybeProxyDefaults2]
         end,
     MaybeProxyDefaults4 =
+        case lists:keyfind(proxy_protocol_timeout, 1, Opts) of
+            false -> MaybeProxyDefaults3;
+            {_, V4} -> [{proxy_protocol_timeout, V4} | MaybeProxyDefaults3]
+        end,
+    MaybeProxyDefaults5 =
         case lists:keyfind(proxy_xff_trusted_intermediate, 1, Opts) of
             false ->
-                MaybeProxyDefaults3;
-            {_, V2} ->
+                MaybeProxyDefaults4;
+            {_, V5} ->
                 [
                     {xff_proxy, proplists:get_value(proxy_xff_support, Opts, false)},
-                    {proxy_xff_trusted_intermediate, V2},
+                    {proxy_xff_trusted_intermediate, V5},
                     {xff_cn_header, proplists:get_value(proxy_xff_cn_header, Opts, undefined)},
                     {xff_use_cn_as_username,
                         proplists:get_value(proxy_xff_use_cn_as_username, Opts, false)}
-                    | MaybeProxyDefaults3
+                    | MaybeProxyDefaults4
                 ]
         end,
     AllowedProtocolVersions = proplists:get_value(allowed_protocol_versions, Opts, [3, 4]),
@@ -525,7 +530,7 @@ default_session_opts(Opts) ->
         {active_n, ActiveN},
         {auth_plugins, AuthPlugins},
         {authz_plugins, AuthzPlugins}
-        | MaybeProxyDefaults4
+        | MaybeProxyDefaults5
     ],
     case proplists:get_value(forward_connection_opts, Opts, false) of
         true ->
@@ -586,8 +591,8 @@ validate_plugin_chain_members(_Key, [], _EnabledPlugins) ->
     ok.
 
 normalize_proxy_protocol_trust(Type, Opts) ->
-    case {protocol_for_type(Type), proplists:get_value(proxy_protocol, Opts, false)} of
-        {vmq_ranch, true} ->
+    case {is_mqtt_listener(Type), proplists:get_value(proxy_protocol, Opts, false)} of
+        {true, true} ->
             TrustedProxy = proplists:get_value(proxy_protocol_trusted_proxy, Opts, undefined),
             case vmq_proxy_protocol:parse_trusted_proxies(TrustedProxy) of
                 {ok, TrustedProxies} ->
@@ -605,6 +610,9 @@ normalize_proxy_protocol_trust(Type, Opts) ->
         _ ->
             {ok, Opts}
     end.
+
+is_mqtt_listener(Type) ->
+    lists:member(Type, [mqtt, mqtts, mqttws, mqttwss]).
 
 normalize_proxy_protocol_timeout(Opts) ->
     case proplists:get_value(proxy_protocol_timeout, Opts, 10000) of

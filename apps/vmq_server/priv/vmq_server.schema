@@ -1118,13 +1118,57 @@
 
 {mapping, "listener.ws.proxy_protocol", "vmq_server.listeners", [
                                                                    {default, off},
-                                                                  {datatype, flag},
-                                                                  hidden
-                                                                 ]}.
+                                                                   {datatype, flag},
+                                                                   hidden
+                                                                  ]}.
 {mapping, "listener.ws.$name.proxy_protocol", "vmq_server.listeners", [
-                                                                        {datatype, flag},
-                                                                        hidden
-                                                                       ]}.
+                                                                         {datatype, flag},
+                                                                         hidden
+                                                                        ]}.
+
+%% @doc listener.ws.proxy_protocol_trusted_proxy configures the list of direct
+%% proxy IP addresses allowed to send PROXY protocol headers to MQTT WebSocket
+%% listeners. The list is semicolon-separated and is required when the PROXY
+%% protocol is enabled. Use "*" to explicitly trust every directly connected
+%% peer. This escape hatch should only be used when network access to the
+%% listener is restricted by other means. CIDR ranges and hostnames are not
+%% supported.
+{mapping, "listener.ws.proxy_protocol_trusted_proxy", "vmq_server.listeners", [
+                                                                   {default, ""},
+                                                                   {datatype, string},
+                                                                   hidden
+                                                                  ]}.
+{mapping, "listener.ws.$name.proxy_protocol_trusted_proxy", "vmq_server.listeners", [
+                                                                           {datatype, string},
+                                                                           hidden
+                                                                          ]}.
+
+{mapping, "listener.wss.proxy_protocol", "vmq_server.listeners", [
+                                                                    {default, off},
+                                                                    {datatype, flag},
+                                                                    hidden
+                                                                   ]}.
+{mapping, "listener.wss.$name.proxy_protocol", "vmq_server.listeners", [
+                                                                          {datatype, flag},
+                                                                          hidden
+                                                                         ]}.
+
+%% @doc listener.wss.proxy_protocol_trusted_proxy configures the list of direct
+%% proxy IP addresses allowed to send PROXY protocol headers to secure MQTT
+%% WebSocket listeners. The list is semicolon-separated and is required when
+%% the PROXY protocol is enabled. Use "*" to explicitly trust every directly
+%% connected peer. This escape hatch should only be used when network access to
+%% the listener is restricted by other means. CIDR ranges and hostnames are not
+%% supported.
+{mapping, "listener.wss.proxy_protocol_trusted_proxy", "vmq_server.listeners", [
+                                                                    {default, ""},
+                                                                    {datatype, string},
+                                                                    hidden
+                                                                   ]}.
+{mapping, "listener.wss.$name.proxy_protocol_trusted_proxy", "vmq_server.listeners", [
+                                                                           {datatype, string},
+                                                                           hidden
+                                                                          ]}.
 {mapping, "listener.http.proxy_protocol", "vmq_server.listeners", [
                                                                   {default, off},
                                                                   {datatype, flag},
@@ -1222,9 +1266,67 @@
                                                                           ]}.
 
 {mapping, "listener.ws.$name.proxy_protocol_use_cn_as_username", "vmq_server.listeners", [
-                                                                                 {datatype, flag},
-                                                                                 hidden
-                                                                                ]}.
+                                                                                  {datatype, flag},
+                                                                                  hidden
+                                                                                 ]}.
+
+{mapping, "listener.wss.proxy_protocol_use_cn_as_username", "vmq_server.listeners", [
+                                                                              {default, on},
+                                                                              {datatype, flag},
+                                                                              hidden
+                                                                             ]}.
+
+{mapping, "listener.wss.$name.proxy_protocol_use_cn_as_username", "vmq_server.listeners", [
+                                                                                    {datatype, flag},
+                                                                                    hidden
+                                                                                   ]}.
+
+%% @doc Require the PROXY protocol SSL TLV to report that the client
+%% certificate was successfully verified before using its CN as the MQTT
+%% username. This is enabled by default. Disable it only when certificate
+%% verification is enforced by another trusted component and the proxy cannot
+%% set the verified flag correctly.
+{mapping, "listener.proxy_protocol_require_verified_client_cert", "vmq_server.listeners", [
+                                                                                  {default, on},
+                                                                                  {datatype, flag},
+                                                                                  hidden
+                                                                                 ]}.
+{mapping, "listener.tcp.proxy_protocol_require_verified_client_cert", "vmq_server.listeners", [
+                                                                                      {default, on},
+                                                                                      {datatype, flag},
+                                                                                      hidden
+                                                                                     ]}.
+{mapping, "listener.tcp.$name.proxy_protocol_require_verified_client_cert", "vmq_server.listeners", [
+                                                                                            {datatype, flag},
+                                                                                            hidden
+                                                                                           ]}.
+{mapping, "listener.ssl.proxy_protocol_require_verified_client_cert", "vmq_server.listeners", [
+                                                                                      {default, on},
+                                                                                      {datatype, flag},
+                                                                                      hidden
+                                                                                     ]}.
+{mapping, "listener.ssl.$name.proxy_protocol_require_verified_client_cert", "vmq_server.listeners", [
+                                                                                            {datatype, flag},
+                                                                                            hidden
+                                                                                           ]}.
+{mapping, "listener.ws.proxy_protocol_require_verified_client_cert", "vmq_server.listeners", [
+                                                                                     {default, on},
+                                                                                     {datatype, flag},
+                                                                                     hidden
+                                                                                    ]}.
+{mapping, "listener.ws.$name.proxy_protocol_require_verified_client_cert", "vmq_server.listeners", [
+                                                                                           {datatype, flag},
+                                                                                           hidden
+                                                                                          ]}.
+{mapping, "listener.wss.proxy_protocol_require_verified_client_cert", "vmq_server.listeners", [
+                                                                                      {default, on},
+                                                                                      {datatype, flag},
+                                                                                      hidden
+                                                                                     ]}.
+{mapping, "listener.wss.$name.proxy_protocol_require_verified_client_cert", "vmq_server.listeners", [
+                                                                                            {datatype, flag},
+                                                                                            hidden
+                                                                                           ]}.
 {mapping, "listener.http.proxy_protocol_use_cn_as_username", "vmq_server.listeners", [
                                                                              {default, on},
                                                                              {datatype, flag},
