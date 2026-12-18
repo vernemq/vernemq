@@ -217,7 +217,29 @@
                      Val -> Val
                  end
          end
- end}.
+  end}.
+
+%% @doc Reapply the current subscription authorization hooks when a persistent
+%% session reconnects. Subscriptions that are no longer authorized are removed
+%% from the session before the connection completes. This re-runs the configured
+%% hooks but does not bypass authorization caches maintained by plugins.
+%%
+%% In particular, vmq_webhooks cache entries remain valid across disconnects and
+%% reconnects until their HTTP Cache-Control max-age expires. To make subscription
+%% reauthorization consult the webhook endpoint on reconnect, return Cache-Control:
+%% no-store or no-cache from auth_on_subscribe and auth_on_subscribe_m5 endpoints.
+%% Alternatively, use a short max-age that reflects the acceptable authorization
+%% revocation delay, or run `vmq-admin webhooks cache clear` on every relevant
+%% cluster node after changing ACLs. The same guidance applies to auth_on_publish
+%% and auth_on_publish_m5 when fresh publish authorization is required, although
+%% publish authorization is evaluated when a client publishes rather than as part
+%% of subscription reauthorization.
+{mapping, "reauthorize_persistent_subscriptions_on_reconnect",
+ "vmq_server.reauthorize_persistent_subscriptions_on_reconnect", [
+    {default, off},
+    {commented, off},
+    {datatype, flag}
+ ]}.
 
 %% @doc The maximum delay for a last will message. This setting
 %% applies only to MQTTv5 sessions and can be used to override the
@@ -322,6 +344,22 @@
                                                               {datatype, integer}
                                                              ]}.
 
+%% @doc Maximum number of retained messages stored for one mountpoint.
+%% Setting to 0 disables the limit. Changing between enabled and disabled
+%% requires a restart so retained-message usage can be rebuilt safely.
+{mapping, "max_retained_messages_per_mountpoint", "vmq_server.max_retained_messages_per_mountpoint", [
+                                                              {default, 0},
+                                                              {datatype, integer}
+                                                             ]}.
+
+%% @doc Maximum logical size in bytes of retained messages stored for one mountpoint.
+%% The size includes the topic, payload, and MQTT properties. Setting to 0 disables the limit.
+%% Changing between enabled and disabled requires a restart.
+{mapping, "max_retained_bytes_per_mountpoint", "vmq_server.max_retained_bytes_per_mountpoint", [
+                                                              {default, 0},
+                                                              {datatype, integer}
+                                                             ]}.
+
 %% @doc If a message is published with a QoS lower than the QoS of the subscription it is
 %% delivered to, VerneMQ can upgrade the outgoing QoS. This is a non-standard option.
 {mapping, "upgrade_outgoing_qos", "vmq_server.upgrade_outgoing_qos", [
@@ -369,10 +407,18 @@
 %% during cluster readiness checks. This is a total timeout for all nodes,
 %% not per-node. The previous sequential approach had no timeout (infinity).
 {mapping, "cluster_ready_rpc_timeout", "vmq_server.cluster_ready_rpc_timeout", [
-                                                                                 {default, 5000},
-                                                                                 {datatype, integer},
-                                                                                 hidden
-                                                                                ]}.
+                                                                                  {default, 5000},
+                                                                                  {datatype, integer},
+                                                                                  hidden
+                                                                                 ]}.
+
+%% @doc specifies the total timeout in milliseconds for moving a subscriber
+%% queue from its old node while registering the subscriber on another node.
+{mapping, "subscriber_migration_timeout", "vmq_server.subscriber_migration_timeout", [
+                                                                                         {default, 5000},
+                                                                                         {datatype, integer},
+                                                                                         hidden
+                                                                                        ]}.
 
 %% @doc specifies the connect timeout.
 {mapping, "mqtt_connect_timeout", "vmq_server.mqtt_connect_timeout", [
@@ -382,12 +428,12 @@
                                                             ]}.
 
 %% @doc specifies the modules to be enabled by the http(s) listeners. Overriding this setting is possible for specific listeners.
+%% To enable the HTTP APIs, add vmq_http_mgmt_api and/or vmq_http_v2_api to http_modules.
 {mapping, "http_modules", "vmq_server.http_modules", [
-                                                      {default, "[vmq_metrics_http,vmq_http_mgmt_api, vmq_status_http, vmq_health_http,
-                                                                vmq_http_v2_api]"},
-                                                      {datatype, string},
-                                                      hidden
-                                                     ]}.
+                                                       {default, "[vmq_metrics_http, vmq_status_http, vmq_health_http]"},
+                                                       {datatype, string},
+                                                       hidden
+                                                      ]}.
 
 {translation, "vmq_server.http_modules",
  fun(Conf) ->
@@ -772,6 +818,22 @@
                                                                   {default, {{ max_nr_of_acceptors}} },
                                                                   {datatype, integer}
                                                                  ]}.
+
+%% @doc Maximum time in milliseconds that MQTT connection processes are given
+%% to terminate when their listener is stopped. During a graceful broker stop,
+%% this allows sessions to persist in-flight messages and publish or schedule
+%% Will messages before Ranch forcefully terminates them. This applies to TCP,
+%% TLS, WebSocket and secure WebSocket MQTT listeners.
+{mapping, "listener.shutdown_timeout", "vmq_server.mqtt_listener_shutdown_timeout", [
+                                                                                       {default, 30000},
+                                                                                       {datatype, integer},
+                                                                                       {validators, ["positive-integer"]}
+                                                                                      ]}.
+
+{validator, "positive-integer", "must be a positive integer",
+ fun(Integer) ->
+         Integer > 0
+ end}.
 
 {mapping, "listener.tcp.nr_of_acceptors", "vmq_server.listeners", [
                                                                       {default, -1},
@@ -2642,4 +2704,18 @@
                                                              {default, 0},
                                                              {commented, 0},
                                                              {datatype, integer}
+                                                            ]}.
+
+%% @doc Number of retained entries inspected in one expiry cleanup batch.
+{mapping, "retain_expiry_batch_size", "vmq_server.retain_expiry_batch_size", [
+                                                             {default, 1000},
+                                                             {datatype, integer},
+                                                             hidden
+                                                            ]}.
+
+%% @doc Maximum number of dirty retained entries persisted in one batch.
+{mapping, "retain_persist_batch_size", "vmq_server.retain_persist_batch_size", [
+                                                             {default, 100},
+                                                             {datatype, integer},
+                                                             hidden
                                                             ]}.

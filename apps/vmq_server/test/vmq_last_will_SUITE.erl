@@ -66,8 +66,10 @@ groups() ->
     [
      {mqttv4, [shuffle], Tests ++ []},
      {mqttv5, [shuffle], Tests ++ [will_delay_v5_test,
-                                   disconnect_with_will_msg_test,
-                                   invalid_disconnect_rc_delivers_will_test]}
+                                    resumed_session_clears_delayed_will_test,
+                                    disconnect_with_will_msg_test,
+                                    invalid_disconnect_rc_delivers_will_test,
+                                    protocol_error_disconnect_delivers_will_test]}
     ].
 
 
@@ -217,6 +219,60 @@ will_delay_v5_test(_Config) ->
     disable_on_publish(),
     disable_on_subscribe().
 
+resumed_session_clears_delayed_will_test(_Config) ->
+    %% [MQTT-3.1.2-8] Opening a new Network Connection for a ClientID
+    %% before its Will Delay Interval elapses deletes the Will Message.
+    ClientId = "will-delay-resume",
+    SubClientId = ClientId ++ "-sub",
+    WillTopic = <<"will/delay/resume">>,
+    WillMsg = <<"stale-delayed-will">>,
+    SessionProperties = #{p_session_expiry_interval => 10},
+    LastWill = #mqtt5_lwt{
+        will_properties = #{p_will_delay_interval => 1},
+        will_retain = false,
+        will_qos = 0,
+        will_topic = WillTopic,
+        will_msg = WillMsg
+    },
+    InitialConnect = packetv5:gen_connect(ClientId, [
+        {keepalive, 60},
+        {clean_start, true},
+        {lwt, LastWill},
+        {properties, SessionProperties}
+    ]),
+    ResumeConnect = packetv5:gen_connect(ClientId, [
+        {keepalive, 60},
+        {clean_start, false},
+        {properties, SessionProperties}
+    ]),
+    Connack = packetv5:gen_connack(0, ?M5_CONNACK_ACCEPT, #{}),
+    ConnackSessionPresent = packetv5:gen_connack(1, ?M5_CONNACK_ACCEPT, #{}),
+
+    enable_on_subscribe(),
+    enable_on_publish(),
+
+    SubConnect = packetv5:gen_connect(SubClientId, [{keepalive, 60}]),
+    {ok, SubSocket} = packetv5:do_client_connect(SubConnect, Connack, []),
+    Subscribe = packetv5:gen_subscribe(53, [packetv5:gen_subtopic(WillTopic, 0)], #{}),
+    ok = gen_tcp:send(SubSocket, Subscribe),
+    ok = packetv5:expect_frame(SubSocket, packetv5:gen_suback(53, [0], #{})),
+
+    {ok, InitialSocket} = packetv5:do_client_connect(InitialConnect, Connack, []),
+    ok = gen_tcp:close(InitialSocket),
+    timer:sleep(100),
+
+    %% Resume without a Will before the old Will Delay elapses, then end the
+    %% resumed connection normally. The Will from InitialSocket must stay deleted.
+    {ok, ResumedSocket} =
+        packetv5:do_client_connect(ResumeConnect, ConnackSessionPresent, []),
+    ok = gen_tcp:send(ResumedSocket, packetv5:gen_disconnect()),
+    ok = gen_tcp:close(ResumedSocket),
+    {error, timeout} = gen_tcp:recv(SubSocket, 0, 1200),
+
+    disable_on_publish(),
+    disable_on_subscribe(),
+    ok = gen_tcp:close(SubSocket).
+
 assert_ge(V1, V2) when V1 >= V2 -> true.
 
 ts() ->
@@ -323,6 +379,44 @@ invalid_disconnect_rc_delivers_will_test(Config) ->
 
     {ok, LWTSocket} = do_client_connect(Connect, Connack, [], Config),
     ok = gen_tcp:send(LWTSocket, <<16#E0, 1, 16#FF>>),
+
+    ok = expect_packet(Socket, "publish", ExpLWTPublish, Config),
+    ok = gen_tcp:close(Socket),
+
+    disable_on_subscribe(),
+    disable_on_publish().
+
+protocol_error_disconnect_delivers_will_test(Config) ->
+    %% A Normal disconnection that sets a Session Expiry Interval on a
+    %% session connected with 0 is a protocol error, so the server must
+    %% publish the Will Message instead of deleting it [MQTT-3.1.2-8].
+    enable_on_subscribe(),
+    enable_on_publish(),
+
+    Topic = "disconnect/protocol/error/will",
+    Msg = <<"protocol-error-disconnect-will-msg">>,
+    ClientIdLWTSub = vmq_cth:ustr(Config) ++ "subscriber",
+
+    ConnectSub = gen_connect(ClientIdLWTSub, [{keepalive,60}], Config),
+    Connack = gen_connack(success, Config),
+    Subscribe = gen_subscribe(53, Topic, 0, Config),
+    Suback = gen_suback(53, 0, Config),
+    {ok, Socket} = do_client_connect(ConnectSub, Connack, [], Config),
+    ok = gen_tcp:send(Socket, Subscribe),
+    ok = expect_packet(Socket, "suback", Suback, Config),
+
+    ExpLWTPublish = gen_publish(Topic, 0, Msg, [], Config),
+    ClientId = vmq_cth:ustr(Config),
+    Connect = gen_connect(ClientId,
+                          [{keepalive,60}, {will_topic, Topic}, {will_msg, Msg}],
+                          Config),
+
+    {ok, LWTSocket} = do_client_connect(Connect, Connack, [], Config),
+    Disconnect = packetv5:gen_disconnect(?M5_NORMAL_DISCONNECT,
+                                         #{p_session_expiry_interval => 10}),
+    ok = gen_tcp:send(LWTSocket, Disconnect),
+    DisconnectProtoErr = packetv5:gen_disconnect(?M5_PROTOCOL_ERROR, #{}),
+    ok = packetv5:expect_frame(LWTSocket, DisconnectProtoErr),
 
     ok = expect_packet(Socket, "publish", ExpLWTPublish, Config),
     ok = gen_tcp:close(Socket),

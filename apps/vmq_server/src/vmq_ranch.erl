@@ -367,12 +367,23 @@ handle_data(Data, Proto, FsmMod, FsmState0, Socket, Pending, Buffer, State) ->
         end,
     case FsmMod:data_in(DataIn, FsmState0) of
         {switch_fsm, NewFsmMod, FsmState1, Rest, Out} ->
-            maybe_flush(State#st{
+            %% The bytes in Rest arrived before the CONNECT was acknowledged.
+            %% Flush the CONNACK (or MQTT 5 AUTH response) before passing them
+            %% to the newly selected FSM. In particular, this prevents a
+            %% pipelined packet from changing session state before the
+            %% connection response has been handed to the transport.
+            State1 = State#st{
                 fsm_mod = NewFsmMod,
                 fsm_state = FsmState1,
                 pending = [Pending | Out],
                 buffer = Rest
-            });
+            },
+            case internal_flush(State1) of
+                #st{} = State2 ->
+                    process_buffer(Proto, State2);
+                Other ->
+                    Other
+            end;
         {ok, FsmState1, Rest, Out} ->
             maybe_flush(State#st{
                 fsm_state = FsmState1,
@@ -403,6 +414,29 @@ handle_data(Data, Proto, FsmMod, FsmState0, Socket, Pending, Buffer, State) ->
             ),
             {exit, Reason, State}
     end.
+
+process_buffer(_Proto, #st{buffer = <<>>} = State) ->
+    State;
+process_buffer(
+    Proto,
+    #st{
+        fsm_mod = FsmMod,
+        fsm_state = FsmState,
+        socket = Socket,
+        pending = Pending,
+        buffer = Buffer
+    } = State
+) ->
+    handle_data(
+        Buffer,
+        Proto,
+        FsmMod,
+        FsmState,
+        Socket,
+        Pending,
+        <<>>,
+        State#st{buffer = <<>>}
+    ).
 
 %% This magic number is the tcp-over-ethernet MSS (1460)
 %% The idea is that we want to flush just before exceeding the MSS.

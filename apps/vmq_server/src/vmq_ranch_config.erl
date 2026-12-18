@@ -152,8 +152,9 @@ start_listener(Type, Addr, Port, {SocketOpts, Opts}) ->
                             {socket_opts, [{ip, AAddr}, {port, Port} | SocketOpts]},
                             {num_acceptors, NrOfAcceptors},
                             {max_connections, MaxConns}
-                            | transport_opts_for_type(Type, ListenerOpts)
-                        ]
+                        ] ++
+                            shutdown_opts_for_type(Type) ++
+                            transport_opts_for_type(Type, ListenerOpts)
                     ),
                     case protocol_for_type(Type) of
                         cowboy_clear ->
@@ -404,6 +405,13 @@ transport_opts(ranch_ssl, Opts) ->
         vmq_config:get_env(tls_handshake_timeout, 5000)
     ),
     [{handshake_timeout, HandshakeTimeout}].
+
+shutdown_opts_for_type(Type) when
+    Type =:= mqtt; Type =:= mqtts; Type =:= mqttws; Type =:= mqttwss
+->
+    [{shutdown, vmq_config:get_env(mqtt_listener_shutdown_timeout, 30000)}];
+shutdown_opts_for_type(_) ->
+    [].
 
 protocol_opts_for_type(Type, Opts) ->
     protocol_opts(protocol_for_type(Type), Type, Opts).

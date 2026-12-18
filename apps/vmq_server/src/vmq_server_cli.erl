@@ -528,23 +528,90 @@ vmq_cluster_join_cmd() ->
             end}
         ]}
     ],
-    FlagSpecs = [],
+    FlagSpecs = [
+        {wait, [
+            {longname, "wait"}
+        ]},
+        {timeout, [
+            {shortname, "t"},
+            {longname, "timeout"},
+            {typecast, fun(StrI) ->
+                case catch list_to_integer(StrI) of
+                    I when is_integer(I), I > 0 ->
+                        I * 1000;
+                    _ ->
+                        {error, {invalid_flag_value, {timeout, StrI}}}
+                end
+            end}
+        ]}
+    ],
     Callback = fun
-        (_, [], []) ->
+        (_, [], _) ->
             Text = clique_status:text(
                 "You have to provide a discovery node (example discovery-node=vernemq1@127.0.0.1)"
             ),
             [clique_status:alert([Text])];
-        (_, [{'discovery-node', Node}], _) ->
+        (_, [{'discovery-node', Node}], Flags) ->
             case vmq_peer_service:join(Node) of
                 ok ->
                     vmq_cluster:recheck(),
-                    [clique_status:text("Done")];
+                    case lists:keymember(wait, 1, Flags) of
+                        true ->
+                            Timeout = proplists:get_value(timeout, Flags, 300000),
+                            case wait_for_cluster_join(Node, Timeout) of
+                                ok -> [clique_status:text("Done")];
+                                {error, Reason} -> {error, {{badrpc, Reason}, Node}}
+                            end;
+                        false ->
+                            [clique_status:text("Done")]
+                    end;
                 {error, Reason} ->
                     {error, {{badrpc, Reason}, Node}}
             end
     end,
     clique:register_command(Cmd, KeySpecs, FlagSpecs, Callback).
+
+wait_for_cluster_join(DiscoveryNode, Timeout) ->
+    Deadline = erlang:monotonic_time(millisecond) + Timeout,
+    wait_for_cluster_join(DiscoveryNode, Deadline, 100).
+
+wait_for_cluster_join(DiscoveryNode, Deadline, Sleep) ->
+    Ready =
+        try
+            cluster_join_ready(DiscoveryNode)
+        catch
+            _:_ -> false
+        end,
+    case Ready of
+        true ->
+            ok;
+        false ->
+            case erlang:monotonic_time(millisecond) >= Deadline of
+                true ->
+                    {error, join_timeout};
+                false ->
+                    timer:sleep(Sleep),
+                    wait_for_cluster_join(DiscoveryNode, Deadline, Sleep)
+            end
+    end.
+
+cluster_join_ready(DiscoveryNode) ->
+    case
+        lists:member(DiscoveryNode, vmq_peer_service:members()) andalso
+            vmq_metadata:is_ready() =:= true
+    of
+        true ->
+            %% Membership propagation and the cluster monitor run independently.
+            %% Recheck both ends after membership is visible so an old standalone
+            %% readiness value cannot satisfy --wait before transport is up.
+            ok = vmq_cluster:recheck(),
+            ok = rpc:call(DiscoveryNode, vmq_cluster, recheck, []),
+            vmq_cluster:is_ready() =:= true andalso
+                vmq_cluster_node_sup:node_status(DiscoveryNode) =:= up andalso
+                rpc:call(DiscoveryNode, vmq_cluster_node_sup, node_status, [node()]) =:= up;
+        false ->
+            false
+    end.
 
 vmq_cluster_upgrade_cmd() ->
     Cmd = ["vmq-admin", "node", "upgrade"],
@@ -742,9 +809,16 @@ stop_usage() ->
 
 join_usage() ->
     [
-        "vmq-admin cluster join discovery-node=<Node>\n\n",
+        "vmq-admin cluster join discovery-node=<Node> [--wait] [--timeout=<Seconds>]\n\n",
         "  The discovery node will be used to find out about the \n",
-        "  nodes in the cluster.\n\n"
+        "  nodes in the cluster. By default the command returns after the join\n",
+        "  has been initiated. Use --wait to wait until metadata bootstrap and\n",
+        "  cluster transport are ready.\n\n",
+        "  --wait\n",
+        "      Wait until the joining node is ready.\n",
+        "  --timeout=<Seconds>, -t\n",
+        "      Stop waiting after this many seconds; defaults to 300. The join\n",
+        "      continues in the background after a timeout.\n\n"
     ].
 
 leave_usage() ->
