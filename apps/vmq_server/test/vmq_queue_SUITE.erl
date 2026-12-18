@@ -32,6 +32,7 @@
          queue_force_disconnect_test/1,
          queue_force_disconnect_cleanup_test/1,
          queue_info_timeout_test/1,
+         queue_inbound_qos2_waiting_acks_ignore_offline_limit_test/1,
          queue_wait_for_offline_change_state_test/1]).
 
 -export([hook_auth_on_publish/6,
@@ -78,6 +79,7 @@ all() ->
      queue_force_disconnect_test,
      queue_force_disconnect_cleanup_test,
      queue_info_timeout_test,
+     queue_inbound_qos2_waiting_acks_ignore_offline_limit_test,
      queue_wait_for_offline_change_state_test
     ].
 
@@ -623,6 +625,27 @@ queue_force_disconnect_cleanup_test(_) ->
     false = is_process_alive(QPid0),
 
     {ok, []} = vmq_message_store:find(SubscriberId, other).
+
+queue_inbound_qos2_waiting_acks_ignore_offline_limit_test(_) ->
+    Parent = self(),
+    SubscriberId = {"", <<"mock-qos2-waiting-acks-offline-limit">>},
+    QueueOpts = maps:merge(vmq_queue:default_opts(), #{
+        cleanup_on_disconnect => false,
+        max_offline_messages => 0
+    }),
+    {ok, false, QPid} = vmq_queue_sup_sup:start_queue(SubscriberId),
+    SessionPid1 = spawn(fun() -> mock_session(Parent) end),
+    {ok, _} = vmq_queue:add_session(QPid, SessionPid1, QueueOpts),
+
+    PubRec = #mqtt5_pubrec{message_id = 7, reason_code = ?M5_SUCCESS, properties = #{}},
+    WaitingAcks = #{{qos2, 7} => PubRec},
+    ok = vmq_queue:set_last_waiting_acks(QPid, [{{qos2, 7}, PubRec}], 1),
+    teardown_session(SessionPid1),
+
+    SessionPid2 = spawn(fun() -> mock_session(Parent) end),
+    {ok, #{waiting_acks := WaitingAcks}} = vmq_queue:add_session(
+        QPid, SessionPid2, QueueOpts
+    ).
 
 %% Regression test for the wait_for_offline session-takeover wedge (#571, #1369):
 %% if the draining old session reports a state change (change_state via active/1)
