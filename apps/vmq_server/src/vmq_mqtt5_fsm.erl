@@ -666,6 +666,23 @@ connected(#mqtt5_pubrel{message_id = MessageId, reason_code = RC}, State) ->
                 })
                 | Msgs
             ]};
+        PubRec when is_record(PubRec, mqtt5_pubrec) ->
+            Cnt = fc_decr_cnt(State#state.fc_receive_cnt, pubrel),
+            {NewState, Msgs} =
+                handle_waiting_msgs(
+                    State#state{
+                        fc_receive_cnt = Cnt,
+                        waiting_acks = maps:remove({qos2, MessageId}, WAcks)
+                    }
+                ),
+            _ = vmq_metrics:incr({?MQTT5_PUBCOMP_SENT, ?SUCCESS}),
+            {NewState, [
+                serialise_frame(#mqtt5_pubcomp{
+                    message_id = MessageId,
+                    reason_code = ?M5_SUCCESS
+                })
+                | Msgs
+            ]};
         not_found ->
             _ = vmq_metrics:incr({?MQTT5_PUBCOMP_SENT, ?PACKET_ID_NOT_FOUND}),
             {State, [
@@ -943,12 +960,12 @@ queue_down_terminate(Reason, #state{queue_pid = QPid} = State) ->
 terminate_by_client(RC, Props0, #state{queue_pid = QPid} = State) ->
     OldSInt = State#state.session_expiry_interval,
     NewSInt = maps:get(p_session_expiry_interval, Props0, 0),
-    {Out, NewState} =
+    {Out, NewState, ProtocolError} =
         case {OldSInt, NewSInt} of
             {0, NewSInt} when NewSInt > 0 ->
-                {[gen_disconnect(?PROTOCOL_ERROR, #{})], State};
+                {[gen_disconnect(?PROTOCOL_ERROR, #{})], State, true};
             {0, 0} ->
-                {[], State};
+                {[], State, false};
             _ ->
                 %% the session expiry is legal, use the one we just
                 %% received or fall back to the one from the connect
@@ -958,9 +975,14 @@ terminate_by_client(RC, Props0, #state{queue_pid = QPid} = State) ->
                 QueueOpts = queue_opts_from_properties(Props1),
                 vmq_queue:set_opts(QPid, QueueOpts),
                 handle_waiting_acks_and_msgs(State),
-                {[], State#state{session_expiry_interval = SInt}}
+                {[], State#state{session_expiry_interval = SInt}, false}
         end,
     case RC of
+        _ when ProtocolError ->
+            %% A DISCONNECT that is a protocol error isn't a valid
+            %% DISCONNECT, so it can't delete the Will Message
+            %% [MQTT-3.1.2-8], whatever its reason code.
+            schedule_last_will_msg(NewState);
         ?M5_NORMAL_DISCONNECT ->
             do_nothing;
         ?M5_DISCONNECT_WITH_WILL_MSG ->
@@ -1207,11 +1229,12 @@ register_subscriber(
             QueueOpts
         )
     of
-        {ok, #{
-            session_present := SessionPresent,
-            initial_msg_id := MsgId,
-            queue_pid := QPid
-        }} ->
+        {ok,
+            #{
+                session_present := SessionPresent,
+                initial_msg_id := MsgId,
+                queue_pid := QPid
+            } = SessionOpts} ->
             monitor(process, QPid),
             _ = vmq_plugin:all(on_register_m5, [
                 Peer,
@@ -1225,7 +1248,11 @@ register_subscriber(
                 F,
                 SessionPresent,
                 OutProps1,
-                State#state{queue_pid = QPid, next_msg_id = MsgId}
+                State#state{
+                    queue_pid = QPid,
+                    next_msg_id = MsgId,
+                    waiting_acks = maps:get(waiting_acks, SessionOpts, #{})
+                }
             );
         {error, Reason} ->
             ?LOG_WARNING(
@@ -1932,6 +1959,8 @@ handle_waiting_acks_and_msgs(State) ->
         lists:foldl(
             fun
                 ({{qos2, MsgId}, #mqtt5_pubrec{} = Frame}, Acc) ->
+                    [{{qos2, MsgId}, Frame} | Acc];
+                ({{qos2, MsgId}, {#mqtt5_pubrec{} = Frame, _Msg}}, Acc) ->
                     [{{qos2, MsgId}, Frame} | Acc];
                 ({{qos2, _}, _}, Acc) ->
                     Acc;

@@ -156,12 +156,29 @@ validate_subscribe_topic(<<Codepoint/utf8, Rest/binary>>, WordAcc, TopicAcc) ->
 validate_subscribe_topic(<<_/binary>>, _WordAcc, _TopicAcc) ->
     {error, non_utf8_character}.
 
-validate_shared_subscription([<<"$share">>, _Group, _FirstWord | _] = Topic) ->
-    validate_topic_depth(Topic);
+validate_shared_subscription([<<"$share">>, Group | Filter] = Topic) ->
+    case valid_share_name(Group) andalso valid_shared_filter(Filter) of
+        true -> validate_topic_depth(Topic);
+        false -> {error, invalid_shared_subscription}
+    end;
 validate_shared_subscription([<<"$share">> | _] = _Topic) ->
     {error, invalid_shared_subscription};
 validate_shared_subscription(Topic) ->
     validate_topic_depth(Topic).
+
+valid_share_name(<<>>) ->
+    false;
+valid_share_name(Group) ->
+    binary:match(Group, [<<"/">>, <<"+">>, <<"#">>]) =:= nomatch.
+
+%% An empty level is valid in a Topic Filter, but a single empty level here
+%% represents the absence of a filter after "$share/{ShareName}/".
+valid_shared_filter([]) ->
+    false;
+valid_shared_filter([<<>>]) ->
+    false;
+valid_shared_filter(_) ->
+    true.
 
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").
@@ -267,8 +284,18 @@ validate_wildcard_test() ->
 
 validate_shared_subscription_test() ->
     {error, invalid_shared_subscription} = validate_topic(subscribe, <<"$share/mygroup">>),
+    {error, invalid_shared_subscription} = validate_topic(subscribe, <<"$share//a/b">>),
+    {error, invalid_shared_subscription} = validate_topic(subscribe, <<"$share/+/a/b">>),
+    {error, 'no_#_allowed_in_word'} = validate_topic(subscribe, <<"$share/#/a/b">>),
+    {error, invalid_shared_subscription} = validate_topic(subscribe, <<"$share/mygroup/">>),
     {ok, [<<"$share">>, <<"mygroup">>, <<"a">>, <<"b">>]} = validate_topic(
         subscribe, <<"$share/mygroup/a/b">>
+    ),
+    {ok, [<<"$share">>, <<"mygroup">>, <<>>, <<"finance">>]} = validate_topic(
+        subscribe, <<"$share/mygroup//finance">>
+    ),
+    {ok, [<<"$share">>, <<"mygroup">>, <<>>, <<>>]} = validate_topic(
+        subscribe, <<"$share/mygroup//">>
     ).
 
 validate_unword_test() ->
