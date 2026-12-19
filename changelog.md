@@ -1,6 +1,7 @@
 - Spec compliance: Fix QoS 2 duplicate PUBLISH handling after session resume to avoid duplicate onward delivery when a client retransmits with DUP=1.
 - Spec compliance: Publish a pending MQTT 5 delayed Will when Clean Start discards its old session.
 - Spec compliance: Store each subscriber's MQTT 5 Subscription Identifiers in its message store index entry, so offline subscribers with different identifiers no longer get the identifier of whichever subscriber stored the message first.
+- Spec compliance: Keep the Subscription Identifier and QoS of each copy of a message queued for an offline MQTT 5 session with overlapping subscriptions, instead of storing one copy over the other.
 - Spec compliance: Publish the MQTT 5 Will Message when a DISCONNECT is rejected as a protocol error (non-zero Session Expiry Interval on a session that connected with 0), even if its reason code is Normal disconnection.
 - Spec compliance: Reject shared subscriptions with an empty or invalid ShareName, or without a Topic Filter.
 - Spec compliance: End an MQTT 5 session with Session Expiry Interval 0 when its connection is taken over, so the replacement receives Session Present 0 and does not inherit subscriptions.

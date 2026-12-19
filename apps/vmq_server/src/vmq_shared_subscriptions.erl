@@ -16,10 +16,17 @@
 -include("vmq_server.hrl").
 -include_lib("kernel/include/logger.hrl").
 
--export([publish/5]).
+-export([publish/5, publish/6]).
 
 publish(Msg, Policy, SubscriberGroups, LocalMatches, RemoteMatches) ->
-    publish(Msg, Policy, SubscriberGroups, {LocalMatches, RemoteMatches}).
+    publish(Msg, Policy, SubscriberGroups, LocalMatches, RemoteMatches, #{}).
+
+%% Delivered holds the local subscribers that already got a copy of the
+%% message, see vmq_reg:unique_msg_ref/3.
+publish(Msg, Policy, SubscriberGroups, LocalMatches, RemoteMatches, Delivered) ->
+    {Local, Remote, _} =
+        publish(Msg, Policy, SubscriberGroups, {LocalMatches, RemoteMatches, Delivered}),
+    {Local, Remote}.
 
 publish(_, _, undefined, Acc) ->
     Acc;
@@ -87,16 +94,19 @@ publish_any(Msg, [Subscriber | Subscribers], Acc0) ->
             publish_any(Msg, Subscribers, Acc0)
     end.
 
-publish_(Msg0, {Node, SubscriberId, SubInfo}, QState, {Local, Remote}) when Node == node() ->
+publish_(Msg0, {Node, SubscriberId, SubInfo}, QState, {Local, Remote, Delivered0}) when
+    Node == node()
+->
     case vmq_reg:get_queue_pid(SubscriberId) of
         not_found ->
             {error, not_found};
         QPid ->
             try
                 {QoS, Msg1} = maybe_add_sub_id(SubInfo, Msg0),
-                case vmq_queue:enqueue_many(QPid, [{deliver, QoS, Msg1}], #{states => [QState]}) of
+                {Msg2, Delivered} = vmq_reg:unique_msg_ref(SubscriberId, Msg1, Delivered0),
+                case vmq_queue:enqueue_many(QPid, [{deliver, QoS, Msg2}], #{states => [QState]}) of
                     ok ->
-                        {ok, {Local + 1, Remote}};
+                        {ok, {Local + 1, Remote, Delivered}};
                     E ->
                         E
                 end
@@ -105,12 +115,12 @@ publish_(Msg0, {Node, SubscriberId, SubInfo}, QState, {Local, Remote}) when Node
                     {error, cant_enqueue}
             end
     end;
-publish_(Msg0, {Node, SubscriberId, SubInfo}, QState, {Local, Remote}) ->
+publish_(Msg0, {Node, SubscriberId, SubInfo}, QState, {Local, Remote, Delivered}) ->
     {QoS, Msg1} = maybe_add_sub_id(SubInfo, Msg0),
     Term = {enqueue_many, SubscriberId, [{deliver, QoS, Msg1}], #{states => [QState]}},
     case vmq_cluster:remote_enqueue(Node, Term, true) of
         ok ->
-            {ok, {Local, Remote + 1}};
+            {ok, {Local, Remote + 1, Delivered}};
         E ->
             E
     end.
