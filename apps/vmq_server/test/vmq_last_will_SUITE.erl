@@ -66,10 +66,11 @@ groups() ->
     [
      {mqttv4, [shuffle], Tests ++ []},
      {mqttv5, [shuffle], Tests ++ [will_delay_v5_test,
-                                    resumed_session_clears_delayed_will_test,
-                                    disconnect_with_will_msg_test,
-                                    invalid_disconnect_rc_delivers_will_test,
-                                    protocol_error_disconnect_delivers_will_test]}
+                                     resumed_session_clears_delayed_will_test,
+                                     clean_start_publishes_delayed_will_test,
+                                     disconnect_with_will_msg_test,
+                                     invalid_disconnect_rc_delivers_will_test,
+                                     protocol_error_disconnect_delivers_will_test]}
     ].
 
 
@@ -220,7 +221,7 @@ will_delay_v5_test(_Config) ->
     disable_on_subscribe().
 
 resumed_session_clears_delayed_will_test(_Config) ->
-    %% [MQTT-3.1.2-8] Opening a new Network Connection for a ClientID
+    %% [MQTT-3.1.3-9] Opening a new Network Connection to this Session
     %% before its Will Delay Interval elapses deletes the Will Message.
     ClientId = "will-delay-resume",
     SubClientId = ClientId ++ "-sub",
@@ -269,6 +270,63 @@ resumed_session_clears_delayed_will_test(_Config) ->
     ok = gen_tcp:close(ResumedSocket),
     {error, timeout} = gen_tcp:recv(SubSocket, 0, 1200),
 
+    disable_on_publish(),
+    disable_on_subscribe(),
+    ok = gen_tcp:close(SubSocket).
+
+clean_start_publishes_delayed_will_test(_Config) ->
+    %% Clean Start discards the old Session [MQTT-3.1.2-4]. A pending Will
+    %% must be published when that Session ends, before its delay elapses
+    %% [MQTT-3.1.2-8]. The replacement connection starts a different Session,
+    %% so the suppression rule in [MQTT-3.1.3-9] does not apply.
+    ClientId = "will-delay-clean-start",
+    SubClientId = ClientId ++ "-sub",
+    WillTopic = <<"will/delay/clean-start">>,
+    WillMsg = <<"old-session-will">>,
+    WillDelay = 10,
+    SessionProperties = #{p_session_expiry_interval => 60},
+    LastWill = #mqtt5_lwt{
+        will_properties = #{p_will_delay_interval => WillDelay},
+        will_retain = false,
+        will_qos = 0,
+        will_topic = WillTopic,
+        will_msg = WillMsg
+    },
+    InitialConnect = packetv5:gen_connect(ClientId, [
+        {keepalive, 60},
+        {clean_start, true},
+        {lwt, LastWill},
+        {properties, SessionProperties}
+    ]),
+    CleanStartConnect = packetv5:gen_connect(ClientId, [
+        {keepalive, 60},
+        {clean_start, true},
+        {properties, SessionProperties}
+    ]),
+    Connack = packetv5:gen_connack(0, ?M5_CONNACK_ACCEPT, #{}),
+
+    enable_on_subscribe(),
+    enable_on_publish(),
+
+    SubConnect = packetv5:gen_connect(SubClientId, [{keepalive, 60}]),
+    {ok, SubSocket} = packetv5:do_client_connect(SubConnect, Connack, []),
+    Subscribe = packetv5:gen_subscribe(53, [packetv5:gen_subtopic(WillTopic, 0)], #{}),
+    ok = gen_tcp:send(SubSocket, Subscribe),
+    ok = packetv5:expect_frame(SubSocket, packetv5:gen_suback(53, [0], #{})),
+
+    {ok, InitialSocket} = packetv5:do_client_connect(InitialConnect, Connack, []),
+    ok = gen_tcp:close(InitialSocket),
+    timer:sleep(100),
+
+    T1 = ts(),
+    {ok, ReplacementSocket} = packetv5:do_client_connect(CleanStartConnect, Connack, []),
+    LastWillPub = packetv5:gen_publish(WillTopic, 0, WillMsg, []),
+    ok = packetv5:expect_frame(SubSocket, LastWillPub),
+    T2 = ts(),
+    true = T2 - T1 < WillDelay * 1000,
+
+    ok = gen_tcp:send(ReplacementSocket, packetv5:gen_disconnect()),
+    ok = gen_tcp:close(ReplacementSocket),
     disable_on_publish(),
     disable_on_subscribe(),
     ok = gen_tcp:close(SubSocket).
