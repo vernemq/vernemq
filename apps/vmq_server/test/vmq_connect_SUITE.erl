@@ -109,7 +109,8 @@ groups() ->
      {mqttv4, [shuffle,sequence],
       [auth_on_register_change_username_test, auth_on_register_default_off_test | Tests]},
      {mqtts, [], Tests},
-     {mqttws, [], [ws_protocols_list_test, ws_no_known_protocols_test] ++ Tests},
+     {mqttws, [], [ws_protocols_list_test, ws_no_known_protocols_test,
+                   ws_oversized_connect_test, ws_oversized_publish_test] ++ Tests},
      {mqttws_allow_anonymous_override, [], [anon_success_test]},
      {mqttwss_allow_anonymous_override, [], [anon_success_test]},
      {mqttwsp, [], [ws_proxy_protocol_v1_test, ws_proxy_protocol_v2_test,
@@ -412,6 +413,49 @@ ws_no_known_protocols_test(Config) ->
     ConnOpts = [WSOpt | conn_opts(Config)],
     {error, unknown_websocket_protocol} = packet:do_client_connect(Connect, Connack, ConnOpts),
     ok.
+
+ws_oversized_connect_test(Config) ->
+    %% A CONNECT with a Remaining Length over max_message_size, before any
+    %% session exists.
+    with_max_message_size(
+      1024,
+      fun() ->
+              {port, Port} = lists:keyfind(port, 1, Config),
+              {ok, Socket} = vmq_ws_transport:connect(
+                               "127.0.0.1", Port, [binary, {active, false}, {packet, raw}], 5000),
+              ok = vmq_ws_transport:send(Socket, <<16#10, 16#80, 16#10, 0, 4, "MQTT", 5>>),
+              expect_ws_normal_close(Socket)
+      end).
+
+ws_oversized_publish_test(Config) ->
+    %% A PUBLISH with a Remaining Length over max_message_size on an
+    %% established session.
+    vmq_server_cmd:set_config(allow_anonymous, true),
+    vmq_config:configure_node(),
+    with_max_message_size(
+      1024,
+      fun() ->
+              Connect = packet:gen_connect("ws-oversized-pub", [{keepalive, 10}]),
+              Connack = packet:gen_connack(0),
+              {ok, Socket} = packet:do_client_connect(Connect, Connack, conn_opts(Config)),
+              ok = vmq_ws_transport:send(Socket, <<16#30, 16#80, 16#10, 0, 1, "a">>),
+              expect_ws_normal_close(Socket)
+      end).
+
+with_max_message_size(Size, Fun) ->
+    OldLimit = vmq_config:get_env(max_message_size),
+    vmq_config:set_env(max_message_size, Size, false),
+    try
+        Fun()
+    after
+        vmq_config:set_env(max_message_size, OldLimit, false)
+    end.
+
+%% The broker closes the WebSocket with 1000 (Normal Closure), not with 1011
+%% (Internal Error) from a crashed connection process.
+expect_ws_normal_close(Socket) ->
+    {ok, <<16#88, 2, 1000:16>>} = gen_tcp:recv(Socket, 4, 5000),
+    ok = gen_tcp:close(Socket).
 
 ws_proxy_protocol_v1_test(Config) ->
     ProxyInfo = 

@@ -1,3 +1,4 @@
+- Bugfix: Close a WebSocket connection cleanly when a packet exceeds `max_message_size`, instead of crashing the connection process and closing with 1011 (Internal Error).
 - Spec compliance: Fix QoS 2 duplicate PUBLISH handling after session resume to avoid duplicate onward delivery when a client retransmits with DUP=1.
 - Spec compliance: Publish a pending MQTT 5 delayed Will when Clean Start discards its old session.
 - Spec compliance: Store each subscriber's MQTT 5 Subscription Identifiers in its message store index entry, so offline subscribers with different identifiers no longer get the identifier of whichever subscriber stored the message first.
