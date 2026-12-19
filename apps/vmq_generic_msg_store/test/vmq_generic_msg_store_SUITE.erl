@@ -15,6 +15,7 @@
 -export([
     insert_delete_test/1,
     ref_delete_test/1,
+    sub_ids_per_subscriber_test/1,
     message_compat_pre_test/1,
     idx_compat_pre_test/1
 ]).
@@ -64,6 +65,7 @@ groups() ->
     StorageTests = [
         insert_delete_test,
         ref_delete_test,
+        sub_ids_per_subscriber_test,
         message_compat_pre_test,
         idx_compat_pre_test
     ],
@@ -253,7 +255,9 @@ idx_compat_pre_test(_Cfg) ->
             %% qos = 2
             2,
             %% retain = false
-            false},
+            false,
+            %% sub_ids = undefined
+            undefined},
     PreVersionSerialized =
         {p_idx_val,
             %% ts = {1529,586954,257209}
@@ -266,7 +270,27 @@ idx_compat_pre_test(_Cfg) ->
         vmq_generic_msg_store:serialize_p_idx_val_pre(PreVersionSerialized)
     ),
 
-    %% We can serialize and parse the current idx val including retain.
+    %% We can serialize and parse a version 1 idx val including retain.
+    Version1 =
+        {p_idx_val,
+            %% ts = {1529,586954,257209}
+            {1529, 586954, 257209},
+            %% dup = false
+            false,
+            %% qos = 2
+            2,
+            %% retain = true
+            true,
+            %% sub_ids = undefined
+            undefined},
+    Version1 = vmq_generic_msg_store:parse_p_idx_val_pre(
+        vmq_generic_msg_store:serialize_p_idx_val_pre(Version1)
+    ),
+    Version1 = vmq_generic_msg_store:parse_p_idx_val_pre(
+        term_to_binary({p_idx_val, 1, {1529, 586954, 257209}, false, 2, true})
+    ),
+
+    %% We can serialize and parse the current idx val including sub_ids.
     CurrentVersion =
         {p_idx_val,
             %% ts = {1529,586954,257209}
@@ -276,16 +300,20 @@ idx_compat_pre_test(_Cfg) ->
             %% qos = 2
             2,
             %% retain = true
-            true},
+            true,
+            %% sub_ids = [11, 22]
+            [11, 22]},
     CurrentVersion = vmq_generic_msg_store:parse_p_idx_val_pre(
         vmq_generic_msg_store:serialize_p_idx_val_pre(CurrentVersion)
     ),
+    {p_idx_val, 2, {1529, 586954, 257209}, false, 2, true, [11, 22]} =
+        binary_to_term(vmq_generic_msg_store:serialize_p_idx_val_pre(CurrentVersion)),
 
     %% We can also serialize / parse something from the future:
     FutureVersion =
         {p_idx_val,
-            %% version = 2
-            2,
+            %% version = 3
+            3,
             %% ts = {1529,586954,257209}
             {1529, 586954, 257209},
             %% dup = false
@@ -293,12 +321,39 @@ idx_compat_pre_test(_Cfg) ->
             %% qos = 2
             2,
             %% retain = true
-            true, "something unknown1", "something unknown2"},
+            true,
+            %% sub_ids = [11, 22]
+            [11, 22], "something unknown1", "something unknown2"},
 
     CurrentVersion = vmq_generic_msg_store:parse_p_idx_val_pre(
         vmq_generic_msg_store:serialize_p_idx_val_pre(FutureVersion)
     ),
     ok.
+
+sub_ids_per_subscriber_test(Config) ->
+    %% Subscribers share the stored message of a msg_ref, but each one
+    %% reads back its own Subscription Identifiers (or none).
+    [Msg] = generate_msgs(1, []),
+    Props = Msg#vmq_msg.properties,
+    ok = vmq_generic_msg_store:msg_store_write(
+        {"", "sub1"}, Msg#vmq_msg{properties = Props#{p_subscription_id => [11]}}
+    ),
+    ok = vmq_generic_msg_store:msg_store_write(
+        {"", "sub2"}, Msg#vmq_msg{properties = Props#{p_subscription_id => [22, 33]}}
+    ),
+    ok = vmq_generic_msg_store:msg_store_write({"", "sub3"}, Msg),
+    Ref = Msg#vmq_msg.msg_ref,
+    {ok, #vmq_msg{properties = Props1}} = vmq_generic_msg_store:msg_store_read({"", "sub1"}, Ref),
+    {ok, #vmq_msg{properties = Props2}} = vmq_generic_msg_store:msg_store_read({"", "sub2"}, Ref),
+    {ok, #vmq_msg{properties = Props3}} = vmq_generic_msg_store:msg_store_read({"", "sub3"}, Ref),
+    Props1 = Props#{p_subscription_id => [11]},
+    Props2 = Props#{p_subscription_id => [22, 33]},
+    Props3 = Props,
+    ok = delete_msgs({"", "sub1"}, [Msg]),
+    ok = delete_msgs({"", "sub2"}, [Msg]),
+    ok = delete_msgs({"", "sub3"}, [Msg]),
+    {0, 0} = store_summary(),
+    Config.
 
 generate_msgs(0, Acc) ->
     Acc;

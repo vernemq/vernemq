@@ -56,6 +56,8 @@
 }).
 
 -define(P_IDX_PRE, 1).
+%% idx version that also carries the subscriber's Subscription Identifiers
+-define(P_IDX_SUB_IDS, 2).
 -define(P_MSG_PRE, 0).
 
 %% Subsequent formats should always extend by adding new elements to
@@ -65,7 +67,11 @@
     ts :: erlang:timestamp(),
     dup :: flag(),
     qos :: qos(),
-    retain = false :: flag()
+    retain = false :: flag(),
+    %% Subscription Identifiers of this subscriber's copy, the message
+    %% properties are shared by all subscribers of a msg_ref. undefined for
+    %% idx values written before ?P_IDX_SUB_IDS.
+    sub_ids = undefined :: undefined | [non_neg_integer()]
 }).
 -type p_idx_val_pre() :: #p_idx_val{}.
 
@@ -317,7 +323,11 @@ handle_req(
     MsgKey = sext:encode({msg, MsgRef, {MP, ''}}),
     IdxKey = sext:encode({idx, SubscriberId, MsgRef}),
     IdxVal = serialize_p_idx_val_pre(#p_idx_val{
-        ts = os:timestamp(), dup = Dup, qos = QoS, retain = Retain
+        ts = os:timestamp(),
+        dup = Dup,
+        qos = QoS,
+        retain = Retain,
+        sub_ids = maps:get(p_subscription_id, Properties, [])
     }),
     case incr_ref(Refs, MsgRef) of
         1 ->
@@ -354,7 +364,8 @@ handle_req(
 
             case apply(EngineModule, read, [EngineState, IdxKey]) of
                 {ok, IdxVal} ->
-                    #p_idx_val{dup = Dup, qos = QoS, retain = Retain} = parse_p_idx_val_pre(IdxVal),
+                    #p_idx_val{dup = Dup, qos = QoS, retain = Retain, sub_ids = SubIds} =
+                        parse_p_idx_val_pre(IdxVal),
                     Msg = #vmq_msg{
                         msg_ref = MsgRef,
                         mountpoint = MP,
@@ -362,7 +373,7 @@ handle_req(
                         qos = QoS,
                         retain = Retain,
                         routing_key = RoutingKey,
-                        properties = Properties,
+                        properties = with_sub_ids(SubIds, Properties),
                         payload = Payload,
                         persisted = true
                     },
@@ -467,10 +478,27 @@ decr_ref(Refs, MsgRef) ->
 select_table(SubscriberId) ->
     persistent_term:get({?TBL_MSG_INIT, erlang:phash2(SubscriberId, ?NR_OF_BUCKETS) + 1}).
 
+%% The stored properties belong to whichever subscriber wrote the msg_ref
+%% first, so a subscriber's own Subscription Identifiers come from its idx.
+with_sub_ids(undefined, Properties) ->
+    Properties;
+with_sub_ids([], Properties) when is_map(Properties) ->
+    maps:remove(p_subscription_id, Properties);
+with_sub_ids([], Properties) ->
+    Properties;
+with_sub_ids(SubIds, Properties) when is_map(Properties) ->
+    Properties#{p_subscription_id => SubIds};
+with_sub_ids(SubIds, _Properties) ->
+    #{p_subscription_id => SubIds}.
+
 %% pre version idx:
 %% {p_idx_val, ts, dup, qos}
+%% version 1:
+%% {p_idx_val, 1, ts, dup, qos, retain}
+%% version 2:
+%% {p_idx_val, 2, ts, dup, qos, retain, sub_ids}
 %% future version:
-%% {p_idx_val, version, ts, dup, qos, retain, ...}
+%% {p_idx_val, version, ts, dup, qos, retain, sub_ids, ...}
 
 %% current version of the index value
 -spec parse_p_idx_val_pre(binary()) -> p_idx_val_pre().
@@ -481,31 +509,41 @@ parse_p_idx_val_pre_({TS, Dup, QoS}) ->
     #p_idx_val{ts = TS, dup = Dup, qos = QoS};
 parse_p_idx_val_pre_({p_idx_val, ?P_IDX_PRE, TS, Dup, QoS, Retain}) ->
     #p_idx_val{ts = TS, dup = Dup, qos = QoS, retain = Retain};
+parse_p_idx_val_pre_({p_idx_val, ?P_IDX_SUB_IDS, TS, Dup, QoS, Retain, SubIds}) ->
+    #p_idx_val{ts = TS, dup = Dup, qos = QoS, retain = Retain, sub_ids = SubIds};
 %% newer versions of the store -> downgrade
 parse_p_idx_val_pre_(T) when
     element(1, T) =:= p_idx_val,
     is_integer(element(2, T)),
-    element(2, T) > ?P_IDX_PRE
+    element(2, T) > ?P_IDX_SUB_IDS
 ->
     TS = element(3, T),
     Dup = element(4, T),
     QoS = element(5, T),
     Retain = element(6, T),
-    #p_idx_val{ts = TS, dup = Dup, qos = QoS, retain = Retain}.
+    SubIds = element(7, T),
+    #p_idx_val{ts = TS, dup = Dup, qos = QoS, retain = Retain, sub_ids = SubIds}.
 
 %% current version of the index value
 -spec serialize_p_idx_val_pre(p_idx_val_pre()) -> binary().
-serialize_p_idx_val_pre(#p_idx_val{ts = TS, dup = Dup, qos = QoS, retain = Retain}) ->
+serialize_p_idx_val_pre(#p_idx_val{
+    ts = TS, dup = Dup, qos = QoS, retain = Retain, sub_ids = undefined
+}) ->
     term_to_binary({p_idx_val, ?P_IDX_PRE, TS, Dup, QoS, Retain});
+serialize_p_idx_val_pre(#p_idx_val{
+    ts = TS, dup = Dup, qos = QoS, retain = Retain, sub_ids = SubIds
+}) ->
+    term_to_binary({p_idx_val, ?P_IDX_SUB_IDS, TS, Dup, QoS, Retain, SubIds});
 serialize_p_idx_val_pre({p_idx_val, TS, Dup, QoS}) ->
     term_to_binary({TS, Dup, QoS});
 serialize_p_idx_val_pre(T) when
     element(1, T) =:= p_idx_val,
     is_integer(element(2, T)),
-    element(2, T) > ?P_IDX_PRE
+    element(2, T) > ?P_IDX_SUB_IDS
 ->
     term_to_binary(
-        {p_idx_val, ?P_IDX_PRE, element(3, T), element(4, T), element(5, T), element(6, T)}
+        {p_idx_val, ?P_IDX_SUB_IDS, element(3, T), element(4, T), element(5, T), element(6, T),
+            element(7, T)}
     ).
 
 %% pre msg version:
