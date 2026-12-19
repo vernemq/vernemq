@@ -1,3 +1,4 @@
+- Enhancement: Add ChaCha20-Poly1305 and DHE-RSA AES-GCM cipher suites, plus DHE-PSK AES-GCM when PSK is enabled.
 - Spec compliance: Fix QoS 2 duplicate PUBLISH handling after session resume to avoid duplicate onward delivery when a client retransmits with DUP=1.
 - Spec compliance: Publish the MQTT 5 Will Message when a DISCONNECT is rejected as a protocol error (non-zero Session Expiry Interval on a session that connected with 0), even if its reason code is Normal disconnection.
 - Spec compliance: Reject shared subscriptions with an empty or invalid ShareName, or without a Topic Filter.
