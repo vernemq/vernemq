@@ -1,3 +1,4 @@
+- Spec compliance: Reject an MQTT 5 SUBSCRIBE containing more than one Subscription Identifier with a Protocol Error DISCONNECT instead of silently discarding the identifiers.
 - Bugfix: Close a WebSocket connection cleanly when a packet exceeds `max_message_size`, instead of crashing the connection process and closing with 1011 (Internal Error).
 - Spec compliance: Fix QoS 2 duplicate PUBLISH handling after session resume to avoid duplicate onward delivery when a client retransmits with DUP=1.
 - Spec compliance: Publish a pending MQTT 5 delayed Will when Clean Start discards its old session.
