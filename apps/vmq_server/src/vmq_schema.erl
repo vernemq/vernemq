@@ -768,6 +768,8 @@ extract(Prefix, Suffix, Val, Conf) ->
             "allowed_protocol_versions",
             %% other
             "proxy_protocol",
+            "proxy_protocol_use_cn_as_username",
+            "proxy_protocol_require_verified_client_cert",
             "proxy_protocol_trusted_proxy",
             "proxy_protocol_timeout",
             "proxy_xff_support",
