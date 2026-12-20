@@ -1,3 +1,4 @@
+- Shared subscriptions: Pick one random subscriber before shuffling fallback candidates and avoid duplicate delivery after a remote enqueue timeout.
 - Bugfix: Fix persistent sessions losing unacknowledged QoS 1/2 messages when socket writes fail, socket errors occur, or malformed packets are received.
 - Enhancement: Add modern Prometheus alert rules and Grafana overview and cluster dashboards for monitoring VerneMQ health, traffic, node balance, message loss, and cluster reliability.
 - Spec compliance: Do not send MQTT 5 Topic Aliases to clients that omit Topic Alias Maximum or advertise a maximum of zero.

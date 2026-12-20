@@ -92,6 +92,7 @@ all() ->
      register_while_old_node_hangs_test,
      refuse_register_while_old_node_hangs_test,
      shared_subs_random_policy_test,
+     shared_subs_enqueue_timeout_test,
      shared_subs_prefer_local_policy_test,
      shared_subs_prefer_local_ignores_stale_local_subscribers,
      shared_subs_local_only_policy_test,
@@ -916,6 +917,40 @@ shared_subs_local_only_policy_test(Config) ->
 
     %% cleanup
     [ok = gen_tcp:close(S) || S <- RemoteSubscriberSockets],
+    ok.
+
+shared_subs_enqueue_timeout_test(Config) ->
+    ok = ensure_cluster(Config),
+    [{_, Source, PubPort}, {_, Target, SubPort} | _] = Nodes = nodes_(Config),
+    ok = rpc:call(Source, vmq_config, set_env, [remote_enqueue_timeout, 200, false]),
+    Options = [{keepalive, 60}, {clean_session, true}],
+    Publisher = connect(PubPort, "shared-publisher", Options),
+    Subscribers = [begin
+        Socket = connect(SubPort, Id, Options),
+        ok = subscribe(Socket, "$share/group/slow", 1),
+        Queue = rpc:call(Target, vmq_reg, get_queue_pid, [{"", list_to_binary(Id)}]),
+        {Socket, Queue}
+    end || Id <- ["slow-1", "slow-2"]],
+    ok = wait_until_converged(Nodes,
+        fun(N) -> rpc:call(N, vmq_reg, total_subscriptions, []) end, [{total, 2}]),
+    ok = vmq_cluster_test_utils:wait_until(fun() ->
+        rpc:call(Source, vmq_cluster_node_sup, node_status, [Target]) =:= up
+    end, 100, 100),
+    %% The remote enqueue is in flight when its caller times out. Both
+    %% queues are paused so either random choice exercises the same path.
+    [ok = sys:suspend(Q) || {_, Q} <- Subscribers],
+    try
+        Publish = packet:gen_publish("slow", 1, <<"once">>, [{mid, 1}]),
+        ok = gen_tcp:send(Publisher, Publish),
+        ok = packet:expect_packet(Publisher, "puback", packet:gen_puback(1))
+    after
+        [ok = sys:resume(Q) || {_, Q} <- Subscribers]
+    end,
+    Sockets = [S || {S, _} <- Subscribers],
+    spawn_receivers(Sockets),
+    ok = receive_msgs([<<"once">>], 5000),
+    ok = receive_nothing(500),
+    [ok = gen_tcp:close(S) || S <- [Publisher | Sockets]],
     ok.
 
 shared_subs_random_policy_test(Config) ->
