@@ -53,11 +53,13 @@
     flush_threshold,
     reconnect_tref,
     async_connect_pid,
+    backoff_count = 0,
     bytes_dropped = {os:timestamp(), 0},
     bytes_send = {os:timestamp(), 0}
 }).
 
--define(RECONNECT, 1000).
+-define(DEFAULT_RECONNECT_BASE, 1000).
+-define(DEFAULT_RECONNECT_MAX, 10000).
 -define(CONNECT_ACK, <<"vmq-connect-ack">>).
 
 %%%===================================================================
@@ -126,12 +128,13 @@ status(Pid) ->
 init([Parent, RemoteNode]) ->
     MaxQueueSize = vmq_config:get_env(outgoing_clustering_buffer_size),
     FlushThreshold = vmq_config:get_env(outgoing_clustering_flush_threshold, 65536),
-    proc_lib:init_ack(Parent, {ok, self()}),
     % Delay the initial connect attempt, this is useful when automating
     % cluster node setup, where multiple nodes are concurrently setup.
     % Without a delay a node may try to connect to a cluster node that
     % hasn't finished setting up the vmq cluster listener.
-    erlang:send_after(1000, self(), reconnect),
+    {InitDelay, _} = reconnect_limits(),
+    erlang:send_after(InitDelay, self(), reconnect),
+    proc_lib:init_ack(Parent, {ok, self()}),
     loop(#state{
         parent = Parent,
         node = RemoteNode,
@@ -290,10 +293,7 @@ handle_message({NetEvClosed, Socket}, #state{node = RemoteNode, socket = Socket}
     NetEvClosed == tcp_closed;
     NetEvClosed == ssl_closed
 ->
-    ?LOG_WARNING(
-        "connection to node ~p has been closed, reconnect in ~pms",
-        [RemoteNode, ?RECONNECT]
-    ),
+    ?LOG_WARNING("connection to node ~p has been closed", [RemoteNode]),
     close_reconnect(State);
 handle_message(
     {NetEvError, Socket, Reason}, #state{node = RemoteNode, socket = Socket} = State
@@ -301,10 +301,7 @@ handle_message(
     NetEvError == tcp_error;
     NetEvError == ssl_error
 ->
-    ?LOG_WARNING(
-        "connection to node ~p has been closed due to error ~p, reconnect in ~pms",
-        [RemoteNode, Reason, ?RECONNECT]
-    ),
+    ?LOG_WARNING("connection to node ~p has been closed due to error ~p", [RemoteNode, Reason]),
     close_reconnect(State);
 handle_message(Msg, #state{node = Node, reachable = Reachable} = State) ->
     ?LOG_WARNING(
@@ -412,9 +409,15 @@ connect_async(ParentPid, RemoteNode) ->
         end,
     ParentPid ! {connect_async_done, self(), Reply}.
 
-close_reconnect(#state{transport = Transport, socket = Socket} = State) ->
+close_reconnect(#state{transport = Transport, socket = Socket, backoff_count = Count} = State) ->
     cancel_timer(State#state.handshake_tref),
     close(Transport, Socket),
+    %% After 32 doublings even a 1 ms base exceeds the largest timer.
+    NewCount = min(Count + 1, 33),
+    {Base, Max} = reconnect_limits(),
+    {Low, High} = reconnect_window(Base, Max, NewCount),
+    Delay = Low + rand:uniform(High - Low + 1) - 1,
+    ?LOG_DEBUG("reconnecting to node ~p in ~pms", [State#state.node, Delay]),
     State#state{
         async_connect_pid = undefined,
         reachable = false,
@@ -422,11 +425,27 @@ close_reconnect(#state{transport = Transport, socket = Socket} = State) ->
         handshake = none,
         handshake_tref = undefined,
         handshake_buffer = <<>>,
-        reconnect_tref = reconnect_timer()
+        backoff_count = NewCount,
+        reconnect_tref = erlang:send_after(Delay, self(), reconnect)
     }.
 
-reconnect_timer() ->
-    erlang:send_after(?RECONNECT, self(), reconnect).
+reconnect_limits() ->
+    Base = timer_setting(outgoing_clustering_reconnect_base_delay, ?DEFAULT_RECONNECT_BASE),
+    Max = timer_setting(outgoing_clustering_reconnect_max_delay, ?DEFAULT_RECONNECT_MAX),
+    {min(Base, Max), Max}.
+
+timer_setting(Key, Default) ->
+    case vmq_config:get_env(Key, Default) of
+        Ms when is_integer(Ms), Ms > 0, Ms =< 16#FFFFFFFF -> Ms;
+        _ -> Default
+    end.
+
+%% Sample only legal delays. Clamping after sampling would synchronize
+%% half the retries at the configured maximum.
+reconnect_window(Base, Max, Count) ->
+    Delay = min(Base bsl (Count - 1), Max),
+    Jitter = Delay div 5,
+    {Delay - Jitter, min(Max, Delay + Jitter)}.
 
 handshake_timer() ->
     Timeout = vmq_config:get_env(outgoing_cluster_handshake_ack_timeout, 250),
@@ -451,6 +470,7 @@ handshake_complete(Handshake, #state{} = State) ->
     ),
     maybe_flush(State#state{
         reachable = true,
+        backoff_count = 0,
         handshake = Handshake,
         handshake_tref = undefined,
         handshake_buffer = <<>>,
@@ -557,3 +577,15 @@ system_terminate(Reason, _, _, State) -> teardown(State, Reason).
 
 system_code_change(Misc, _, _, _) ->
     {ok, Misc}.
+
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+
+reconnect_window_test() ->
+    ?assertEqual({80, 120}, reconnect_window(100, 800, 1)),
+    ?assertEqual({320, 480}, reconnect_window(100, 800, 3)),
+    ?assertEqual({640, 800}, reconnect_window(100, 800, 4)),
+    ?assertEqual({640, 800}, reconnect_window(100, 800, 33)),
+    ?assertEqual({1, 1}, reconnect_window(1, 1, 1)),
+    ?assertEqual({800000, 1000000}, reconnect_window(1, 1000000, 33)).
+-endif.
