@@ -1,3 +1,4 @@
+- vmq_swc: Retry membership broadcasts for a short period after a cluster change so peers that missed the first broadcast can catch up.
 - Enhancement: SWC gossip no longer rewrites the cluster state or notifies membership handlers when a peer sends an older view.
 - Bugfix: Fix persistent sessions losing unacknowledged QoS 1/2 messages when socket writes fail, socket errors occur, or malformed packets are received.
 - Enhancement: Add modern Prometheus alert rules and Grafana overview and cluster dashboards for monitoring VerneMQ health, traffic, node balance, message loss, and cluster reliability.
