@@ -1,3 +1,4 @@
+- New feature: Enable `balance_enabled` to have `/api/balance-health` return 503 on overloaded cluster nodes so load balancers can steer new connections elsewhere. Disabled by default.
 - Bugfix: Fix persistent sessions losing unacknowledged QoS 1/2 messages when socket writes fail, socket errors occur, or malformed packets are received.
 - Enhancement: Add modern Prometheus alert rules and Grafana overview and cluster dashboards for monitoring VerneMQ health, traffic, node balance, message loss, and cluster reliability.
 - Spec compliance: Do not send MQTT 5 Topic Aliases to clients that omit Topic Alias Maximum or advertise a maximum of zero.
