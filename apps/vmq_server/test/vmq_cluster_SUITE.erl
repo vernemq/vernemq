@@ -103,6 +103,7 @@ all() ->
      concurrent_retained_put_put_metadata_test,
      concurrent_subscriber_metadata_lww_test,
      concurrent_subscriber_unsubscribe_test,
+     unsubscribe_before_partitioned_reconnect_test,
      concurrent_durable_config_lww_test,
      restarted_node_has_no_stale_sessions,
      routing_table_survives_node_restart,
@@ -1334,6 +1335,64 @@ concurrent_subscriber_unsubscribe_test(Config) ->
     end, 180, 100),
     [?assertEqual(Expected, Read(Node)) || Node <- Nodes],
     ok.
+
+unsubscribe_before_partitioned_reconnect_test(Config) ->
+    ok = ensure_cluster(Config),
+    [{_, NodeA, PortA}, {_, NodeB, PortB} | _] = Nodes = nodes_(Config),
+    NodeNames = nodenames(Config),
+    OtherNodes = NodeNames -- [NodeA],
+    ok = allow_metadata_writes_during_netsplit(Nodes),
+    ok = set_config(Nodes, allow_unsubscribe_during_netsplit, true),
+    ok = set_local_config(Nodes, allow_unsubscribe_during_netsplit, true),
+
+    ClientId = "concurrent-unsubscribe",
+    Id = {"", list_to_binary(ClientId)},
+    Read = fun(Node) -> rpc:call(Node, vmq_subscriber_db, read, [Id]) end,
+    Opts = [{clean_session, false}, {keepalive, 60}],
+    Keep = <<"metadata/keep">>,
+    Old = <<"metadata/old">>,
+    NewA = <<"metadata/new/a">>,
+    NewB = <<"metadata/new/b">>,
+    Connect = packet:gen_connect(ClientId, Opts),
+    Resume = packet:gen_connack(1, 0),
+    SocketA = connect(PortA, ClientId, Opts),
+    ok = subscribe_many(SocketA, [Keep, Old], 1),
+    Initial = [{NodeA, false, [{topic_words(Keep), 1}, {topic_words(Old), 1}]}],
+    {ok, Initial} = wait_until_consumer_value(NodeNames, Read, [Initial]),
+
+    ok = vmq_cluster_test_utils:partition_cluster([NodeA], OtherNodes),
+    try
+        ok = gen_tcp:send(SocketA, packet:gen_unsubscribe(2, Old)),
+        ok = packet:expect_packet(SocketA, "unsuback", packet:gen_unsuback(2)),
+        ok = subscribe(SocketA, NewA, 1),
+        ok = gen_tcp:send(SocketA, packet:gen_disconnect()),
+        ok = gen_tcp:close(SocketA),
+
+        %% The same client reconnects on the side that missed the unsubscribe.
+        ?assertEqual(Initial, Read(NodeB)),
+        {ok, SocketB} = packet:do_client_connect(Connect, Resume, [{port, PortB}]),
+        ok = subscribe(SocketB, NewB, 2),
+        ok = gen_tcp:send(SocketB, packet:gen_disconnect()),
+        ok = gen_tcp:close(SocketB)
+    after
+        ok = vmq_cluster_test_utils:heal_cluster([NodeA], OtherNodes)
+    end,
+    Topics = [{topic_words(Keep), 1}, {topic_words(NewA), 1}, {topic_words(NewB), 2}],
+    Expected = [{NodeB, false, Topics}],
+    {ok, Expected} = wait_until_consumer_value(NodeNames, Read, [Expected]),
+
+    {ok, Socket} = packet:do_client_connect(Connect, Resume, [{port, PortB}]),
+    %% Publish the removed topic first so a stale delivery fails the next read.
+    ok = gen_tcp:send(Socket, packet:gen_publish(Old, 0, Old, [])),
+    lists:foreach(
+        fun(Topic) ->
+            Publish = packet:gen_publish(Topic, 0, Topic, []),
+            ok = gen_tcp:send(Socket, Publish),
+            ok = packet:expect_packet(Socket, "publish", Publish)
+        end,
+        [Keep, NewA, NewB]
+    ),
+    gen_tcp:close(Socket).
 
 concurrent_subscriber_metadata_lww_test(Config) ->
     ok = ensure_cluster(Config),
