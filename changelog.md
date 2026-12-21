@@ -1,3 +1,4 @@
+- Enhancement: Add ChaCha20-Poly1305 and DHE-RSA AES-GCM cipher suites, plus DHE-PSK AES-GCM when PSK is enabled.
 - Bugfix: Start configured listeners after plugins are loaded so per-listener authentication and authorization plugin chains work from static config.
 - Bugfix: Close a WebSocket connection cleanly when a packet exceeds `max_message_size`, instead of crashing the connection process and closing with 1011 (Internal Error).
 - Spec compliance: Fix QoS 2 duplicate PUBLISH handling after session resume to avoid duplicate onward delivery when a client retransmits with DUP=1.
