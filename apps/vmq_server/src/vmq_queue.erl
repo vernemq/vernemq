@@ -646,7 +646,7 @@ offline({enqueue_many, Msgs, Opts}, _From, State) ->
 offline({cleanup, _Reason}, _From, #state{id = SId, offline = #queue{queue = Q}} = State) ->
     cleanup_queue(SId, Q),
     _ = vmq_metrics:incr_queue_unhandled(queue:len(Q)),
-    {stop, normal, ok, State};
+    {stop, normal, ok, publish_last_will(State)};
 offline(Event, _From, State) ->
     ?LOG_ERROR("got unknown sync event in offline state ~p", [Event]),
     {reply, {error, offline}, offline, State}.
@@ -1033,7 +1033,7 @@ handle_session_down(
             _ = vmq_metrics:incr_queue_unhandled(queue:len(Q)),
             gen_fsm:reply(From, ok),
             _ = vmq_plugin:all(on_client_gone, [SId]),
-            {stop, normal, NewState};
+            {stop, normal, publish_last_will(NewState)};
         {0, _, _} when DeletedSession#session.cleanup_on_disconnect ->
             %% last session gone
             %% ... we've to cleanup and go down

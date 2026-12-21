@@ -286,6 +286,10 @@ handle_fsm_return({stop, Reason, Out}, #state{fsm_mod = FsmMod, fsm_state = FsmS
     ]),
     self() ! {?MODULE, terminate},
     maybe_reply(Out, State#state{fsm_state = terminated});
+handle_fsm_return({error, Reason}, State) ->
+    %% The FSMs return this without output, e.g. for a packet larger than
+    %% max_message_size. Close the connection like the TCP listener does.
+    handle_fsm_return({error, Reason, []}, State);
 handle_fsm_return({error, Reason, Out}, #state{fsm_mod = FsmMod, fsm_state = FsmState} = State) ->
     SubscriberId = apply(FsmMod, subscriber, [FsmState]),
     ?LOG_WARNING("ws session error for client ~p, force terminate due to '~p'", [

@@ -2,7 +2,13 @@
 - Security: Require the PROXY protocol SSL TLV to report `verified=true` before using its client-certificate CN as the MQTT username. Set `proxy_protocol_require_verified_client_cert=off` on a listener only to explicitly retain the previous behavior.
 - New feature: Support PROXY protocol v2 TLS and client-certificate metadata on MQTT TCP and TLS listeners, and forward the decoded metadata to registration hooks when `forward_connection_opts` is enabled.
 - Dependency: Update to Cowboy 2.23.0, Cowlib 2.24.0, Ranch 2.5.0
+- Enhancement: Add ChaCha20-Poly1305 and DHE-RSA AES-GCM cipher suites, plus DHE-PSK AES-GCM when PSK is enabled.
+- Bugfix: Start configured listeners after plugins are loaded so per-listener authentication and authorization plugin chains work from static config.
+- Bugfix: Close a WebSocket connection cleanly when a packet exceeds `max_message_size`, instead of crashing the connection process and closing with 1011 (Internal Error).
 - Spec compliance: Fix QoS 2 duplicate PUBLISH handling after session resume to avoid duplicate onward delivery when a client retransmits with DUP=1.
+- Spec compliance: Publish a pending MQTT 5 delayed Will when Clean Start discards its old session.
+- Spec compliance: Store each subscriber's MQTT 5 Subscription Identifiers in its message store index entry, so offline subscribers with different identifiers no longer get the identifier of whichever subscriber stored the message first.
+- Spec compliance: Keep the Subscription Identifier and QoS of each copy of a message queued for an offline MQTT 5 session with overlapping subscriptions, instead of storing one copy over the other.
 - Spec compliance: Publish the MQTT 5 Will Message when a DISCONNECT is rejected as a protocol error (non-zero Session Expiry Interval on a session that connected with 0), even if its reason code is Normal disconnection.
 - Spec compliance: Reject shared subscriptions with an empty or invalid ShareName, or without a Topic Filter.
 - Spec compliance: End an MQTT 5 session with Session Expiry Interval 0 when its connection is taken over, so the replacement receives Session Present 0 and does not inherit subscriptions.
