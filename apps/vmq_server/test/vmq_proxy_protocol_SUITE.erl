@@ -28,6 +28,7 @@
            ws_proxy_untrusted_proxy_test/1,
            ws_proxy_protocol_v2_use_cn_as_username_on_test/1,
            ws_proxy_protocol_v2_use_cn_as_username_off_test/1,
+           ws_proxy_unverified_cn_does_not_fallback_to_xff_test/1,
            wss_proxy_protocol_v2_use_cn_as_username_test/1]).
 
 -export([hook_proxy_register/5,
@@ -109,6 +110,10 @@ init_per_testcase(_Case, Config) ->
     vmq_server_cmd:listener_start(1891, "127.0.0.1", [{websocket,true}, {proxy_protocol, true},
                                          {proxy_protocol_trusted_proxy, "127.0.0.1"},
                                          {proxy_protocol_use_cn_as_username, true},
+                                         {proxy_xff_support, true},
+                                         {proxy_xff_trusted_intermediate, "127.0.0.1"},
+                                         {proxy_xff_use_cn_as_username, true},
+                                         {proxy_xff_cn_header, "x-ssl-client-cn"},
                                         {allowed_protocol_versions, "3,4,5"}
                                        ]),
     vmq_server_cmd:listener_start(1892, "127.0.0.1", [{websocket,true}, {proxy_protocol, true},
@@ -167,6 +172,7 @@ all() ->
      ws_proxy_untrusted_proxy_test,
      ws_proxy_protocol_v2_use_cn_as_username_on_test,
      ws_proxy_protocol_v2_use_cn_as_username_off_test,
+     ws_proxy_unverified_cn_does_not_fallback_to_xff_test,
      wss_proxy_protocol_v2_use_cn_as_username_test].
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
@@ -638,8 +644,9 @@ ws_proxy_protocol_v2_use_cn_as_username_on_test(_) ->
       transport_protocol => stream},
   WSProtocols = ["mqtt", "mqtt3.1"],
   {ok, Socket} = vmq_ws_transport:connect(Host, Port,
-                                 [binary, {active, false}, {packet, raw}, {proxy_info, ProxyInfo},
-                                  {ws_protocols, WSProtocols}], 6000),
+                                  [binary, {active, false}, {packet, raw}, {proxy_info, ProxyInfo},
+                                   {xff_username, "xff_user"},
+                                   {ws_protocols, WSProtocols}], 6000),
 
   vmq_ws_transport:send(Socket, Connect),
   ok = packet:expect_packet(vmq_ws_transport, Socket, connack, Connack),
@@ -650,7 +657,7 @@ ws_proxy_protocol_v2_use_cn_as_username_on_test(_) ->
 
 
 
-  ws_proxy_protocol_v2_use_cn_as_username_off_test(_) ->
+ws_proxy_protocol_v2_use_cn_as_username_off_test(_) ->
     Connect = packet:gen_connect("connect-proxy-test", [{keepalive,60},{username, <<"username">>},
       {password, <<"password">>}]),
     Connack = packet:gen_connack(0),
@@ -684,6 +691,54 @@ ws_proxy_protocol_v2_use_cn_as_username_on_test(_) ->
     vmq_plugin_mgr:disable_module_plugin(
          auth_on_register, ?MODULE, hook_proxy_register_use_identity_as_username_off, 5),
     ok = gen_tcp:close(Socket).
+
+ws_proxy_unverified_cn_does_not_fallback_to_xff_test(_) ->
+    Connect = packet:gen_connect("connect-proxy-test", [
+        {keepalive, 60},
+        {username, <<"username">>},
+        {password, <<"password">>}
+    ]),
+    Connack = packet:gen_connack(0),
+    Host = {127,0,0,1},
+    Port = 1891,
+    vmq_plugin_mgr:enable_module_plugin(
+        auth_on_register, ?MODULE, hook_proxy_register_use_identity_as_username_off, 5
+    ),
+    ProxyInfo = #{
+        version => 2,
+        src_address => {2,3,4,5},
+        src_port => 6666,
+        dest_address => {6,7,8,9},
+        dest_port => Port,
+        command => proxy,
+        ssl => #{
+            client => [ssl, cert_conn],
+            verified => false,
+            version => <<"tlsv1.2">>,
+            cn => <<"unverified_proxy_cn">>
+        },
+        transport_family => ipv4,
+        transport_protocol => stream
+    },
+    {ok, Socket} = vmq_ws_transport:connect(
+        Host,
+        Port,
+        [
+            binary,
+            {active, false},
+            {packet, raw},
+            {proxy_info, ProxyInfo},
+            {xff_username, "xff_user"},
+            {ws_protocols, ["mqtt"]}
+        ],
+        6000
+    ),
+    ok = vmq_ws_transport:send(Socket, Connect),
+    ok = packet:expect_packet(vmq_ws_transport, Socket, connack, Connack),
+    vmq_plugin_mgr:disable_module_plugin(
+        auth_on_register, ?MODULE, hook_proxy_register_use_identity_as_username_off, 5
+    ),
+    ok = vmq_ws_transport:close(Socket).
 
 wss_proxy_protocol_v2_use_cn_as_username_test(_) ->
     Connect = packet:gen_connect("connect-proxy-test", [

@@ -22,7 +22,7 @@
 
 -type trusted_proxies() :: all | [inet:ip_address()].
 
--spec cn_as_username(map(), boolean()) -> {ok, binary()} | error.
+-spec cn_as_username(map() | error, boolean()) -> {ok, binary()} | error.
 cn_as_username(#{ssl := #{cn := CN, verified := true}}, true) ->
     {ok, CN};
 cn_as_username(#{ssl := #{cn := CN}}, false) ->
