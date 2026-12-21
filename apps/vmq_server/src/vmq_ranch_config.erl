@@ -575,8 +575,6 @@ validate_plugin_chain_members(_Key, [], _EnabledPlugins) ->
 %%--------------------------------------------------------------------
 init([]) ->
     process_flag(trap_exit, true),
-    Env = vmq_config:get_all_env(vmq_server),
-    _ = configure_listeners(Env, []),
     {ok, #state{}}.
 
 %%--------------------------------------------------------------------
@@ -670,18 +668,6 @@ code_change(_OldVsn, State, _Extra) ->
 %%%===================================================================
 %%% Internal functions
 %%%===================================================================
-configure_listeners([{listeners, _} = Item | Rest], Acc) ->
-    configure_listeners(Rest, [Item | Acc]);
-configure_listeners([{tcp_listen_options, _} = Item | Rest], Acc) ->
-    configure_listeners(Rest, [Item | Acc]);
-configure_listeners([_ | Rest], Acc) ->
-    configure_listeners(Rest, Acc);
-configure_listeners([], []) ->
-    %% no need to reconfigure listeners
-    ok;
-configure_listeners([], Acc) ->
-    vmq_ranch_config:reconfigure_listeners(Acc).
-
 dispatch(Type, Opts) ->
     maybe_proxy(proplists:get_value(proxy_protocol, Opts, false), Type, Opts).
 maybe_proxy(false, Type, Opts) ->
