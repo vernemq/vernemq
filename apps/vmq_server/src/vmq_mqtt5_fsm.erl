@@ -2452,6 +2452,7 @@ frame_error_rcn('no_+_allowed_in_word') -> ?TOPIC_FILTER_INVALID;
 frame_error_rcn('no_#_allowed_in_word') -> ?TOPIC_FILTER_INVALID;
 frame_error_rcn('no_+_allowed_in_publish') -> ?TOPIC_NAME_INVALID;
 frame_error_rcn('no_#_allowed_in_publish') -> ?TOPIC_NAME_INVALID;
+frame_error_rcn(duplicate_subscription_id) -> ?PROTOCOL_ERROR;
 frame_error_rcn(_) -> ?MALFORMED_PACKET.
 
 msg_expiration(#{p_message_expiry_interval := ExpireAfter}) ->
@@ -2550,6 +2551,8 @@ filter_outgoing_pub_props(#vmq_msg{properties = Props} = Msg) ->
 
 get_sub_id(#{p_subscription_id := [SubId]}) ->
     SubId;
+get_sub_id(#{p_subscription_id := SubIds}) ->
+    error({invalid_subscription_ids, SubIds});
 get_sub_id(_) ->
     undefined.
 

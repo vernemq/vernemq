@@ -244,6 +244,8 @@ variable(<<?PUBCOMP:4, 0:4>>, <<MessageId:16/big, ReasonCode:8, Rest/binary>>) w
     end;
 variable(<<?SUBSCRIBE:4, 0:2, 1:1, 0:1>>, <<MessageId:16/big, Rest/binary>>) when MessageId > 0 ->
     case parse_properties(Rest, ?allowedSubProps) of
+        {ok, #{p_subscription_id := [_, _ | _]}, _Topics} ->
+            {error, duplicate_subscription_id};
         {ok, Properties, Topics} ->
             case parse_topics(Topics, ?SUBSCRIBE, []) of
                 {ok, ParsedTopics} ->
