@@ -26,7 +26,9 @@ start_endpoint_clear(HTTPPort) ->
 
 route() -> cowboy_router:compile(
                  [{'_', [{"/", ?MODULE, []},
-                          {"/cache", ?MODULE, []},
+                           {"/auth-next", ?MODULE, []},
+                           {"/auth-owner", ?MODULE, []},
+                           {"/cache", ?MODULE, []},
                            {"/cache1s", ?MODULE, []},
                            {"/cache_no_store", ?MODULE, []},
                            {"/cache_no_cache", ?MODULE, []},
@@ -51,6 +53,20 @@ init(Req, State) ->
                 cowboy_req:reply(Code,
                                  #{<<"content-type">> => <<"text/json">>},
                                  encode(Resp), Req1),
+            {ok, Req2, State};
+        <<"/auth-next">> ->
+            Auth = vmq_json:decode(Body, [{labels, atom}, return_maps]),
+            {Code, Resp} = auth_next_endpoint(Hook, Auth),
+            Req2 = cowboy_req:reply(Code,
+                                    #{<<"content-type">> => <<"text/json">>},
+                                    encode(Resp), Req1),
+            {ok, Req2, State};
+        <<"/auth-owner">> ->
+            Auth = vmq_json:decode(Body, [{labels, atom}, return_maps]),
+            {Code, Resp} = auth_owner_endpoint(Hook, Auth),
+            Req2 = cowboy_req:reply(Code,
+                                    #{<<"content-type">> => <<"text/json">>},
+                                    encode(Resp), Req1),
             {ok, Req2, State};
         <<"/cache">> ->
             {Code, Resp} = process_cache_hook(Hook, vmq_json:decode(Body, [{labels, atom}, return_maps])),
@@ -245,6 +261,9 @@ auth_on_register_m5(#{peer_addr := ?PEER_BIN,
                       listener_type := <<"mqtt">>,
                       tls_sni := <<"mqtt.example.com">>
                      }) ->
+    {200, #{result => <<"ok">>}};
+auth_on_register_m5(#{client_id := <<"enhanced-webhook-client">>,
+                      username := ?USERNAME}) ->
     {200, #{result => <<"ok">>}};
 auth_on_register_m5(#{peer_addr := ?PEER_BIN,
                       peer_port := ?PEERPORT,
@@ -609,18 +628,161 @@ on_session_expired(#{mountpoint := ?MOUNTPOINT_BIN,
     Pid ! on_session_expired_ok,
     {200, #{}}.
 
-on_auth_m5(#{properties :=
-                 #{?P_AUTHENTICATION_METHOD := <<"AUTH_METHOD">>,
-                   ?P_AUTHENTICATION_DATA := <<"QVVUSF9EQVRBMA==">>}, %% b64(<<"AUTH_DATA0">>)
-             username := ?USERNAME,
-             mountpoint := ?MOUNTPOINT_BIN,
-             client_id := ?ALLOWED_CLIENT_ID}) ->
-    Props = #{?P_AUTHENTICATION_METHOD => <<"AUTH_METHOD">>,
-              ?P_AUTHENTICATION_DATA => base64:encode(<<"AUTH_DATA1">>)},
+on_auth_m5(#{client := #{username := ?USERNAME, mountpoint := <<>>,
+                         client_id := <<"enhanced-webhook-client">>},
+             mqtt := #{method := <<"AUTH_METHOD">>, properties :=
+                 #{?P_AUTHENTICATION_DATA := <<"Q2xpZW50MQ==">>}}}) ->
     {200, #{result => <<"ok">>,
             modifiers =>
-                #{properties => Props,
+                #{authentication_data => base64:encode(<<"Server1">>),
+                  plugin_state => #{step => 1},
+                  reason_code => 16#18}}};
+on_auth_m5(#{client := #{username := ?USERNAME, mountpoint := <<>>,
+                         client_id := <<"enhanced-webhook-client">>},
+             plugin_state := #{step := 1},
+             mqtt := #{method := <<"AUTH_METHOD">>, properties :=
+                 #{?P_AUTHENTICATION_DATA := <<"Q2xpZW50Mg==">>}}}) ->
+    {200, #{result => <<"ok">>,
+            modifiers =>
+                #{authentication_data => base64:encode(<<"ServerFinal">>),
+                  reason_code => 0}}};
+on_auth_m5(#{client := #{username := ?USERNAME, mountpoint := <<>>,
+                         client_id := <<"enhanced-webhook-client">>},
+             mqtt := #{method := <<"AUTH_METHOD">>, properties :=
+                 #{?P_AUTHENTICATION_DATA := <<"UmVhdXRoMQ==">>}}}) ->
+    {200, #{result => <<"ok">>,
+            modifiers =>
+                #{authentication_data => base64:encode(<<"ReauthChallenge">>),
+                  plugin_state => #{step => <<"reauth-mqtt">>},
+                  reason_code => 16#18}}};
+on_auth_m5(#{client := #{username := ?USERNAME, mountpoint := <<>>,
+                         client_id := <<"enhanced-webhook-client">>},
+             plugin_state := #{step := <<"reauth-mqtt">>},
+             mqtt := #{method := <<"AUTH_METHOD">>, properties :=
+                 #{?P_AUTHENTICATION_DATA := <<"UmVhdXRoMg==">>}}}) ->
+    {200, #{result => <<"ok">>,
+            modifiers =>
+                #{authentication_data => base64:encode(<<"ReauthFinal">>),
+                  reason_code => 0}}};
+on_auth_m5(#{client := #{username := ?USERNAME, mountpoint := <<>>,
+                         client_id := <<"enhanced-webhook-client">>},
+             mqtt := #{method := <<"AUTH_METHOD">>, properties :=
+                 #{?P_AUTHENTICATION_DATA := <<"UmVqZWN0">>}}}) ->
+    {200, #{result =>
+                #{error =>
+                    #{reason_code => 16#87,
+                      reason_string => <<"rejected">>}}}};
+on_auth_m5(#{client := #{username := ?USERNAME, mountpoint := <<>>,
+                         client_id := <<"enhanced-webhook-client">>},
+             mqtt := #{method := <<"AUTH_METHOD">>, properties :=
+                 #{?P_AUTHENTICATION_DATA := <<"SW52YWxpZFJlYXNvbg==">>}}}) ->
+    {200, #{result => <<"ok">>,
+            modifiers => #{reason_code => 999}}};
+on_auth_m5(#{client := #{username := ?USERNAME, mountpoint := ?MOUNTPOINT_BIN,
+                         client_id := ?ALLOWED_CLIENT_ID},
+             mqtt := #{method := <<"AUTH_METHOD">>, properties :=
+                 #{?P_AUTHENTICATION_DATA := <<"QVVUSF9DT05USU5VRQ==">>}}}) ->
+    {200, #{result => <<"ok">>,
+            modifiers =>
+                #{authentication_data => base64:encode(<<"AUTH_CHALLENGE">>),
+                  plugin_state => #{step => <<"initial">>},
+                  reason_code => 16#18}}};
+on_auth_m5(#{client := #{username := ?USERNAME, mountpoint := ?MOUNTPOINT_BIN,
+                         client_id := ?ALLOWED_CLIENT_ID},
+             plugin_state := #{step := <<"initial">>},
+             mqtt := #{method := <<"AUTH_METHOD">>, properties :=
+                 #{?P_AUTHENTICATION_DATA := <<"QVVUSF9EQVRBMg==">>}}}) ->
+    {200, #{result => <<"ok">>,
+            modifiers =>
+                #{authentication_data => base64:encode(<<"AUTH_FINAL">>),
+                  reason_code => 0}}};
+on_auth_m5(#{client := #{username := ?USERNAME, mountpoint := ?MOUNTPOINT_BIN,
+                         client_id := ?ALLOWED_CLIENT_ID},
+             mqtt := #{method := <<"AUTH_METHOD">>, properties :=
+                 #{?P_AUTHENTICATION_DATA := <<"UkVBVVRIX0NPTlRJTlVF">>}}}) ->
+    {200, #{result => <<"ok">>,
+            modifiers =>
+                #{authentication_data => base64:encode(<<"REAUTH_CHALLENGE">>),
+                  plugin_state => #{step => <<"reauth">>},
+                  reason_code => 16#18}}};
+on_auth_m5(#{client := #{username := ?USERNAME, mountpoint := ?MOUNTPOINT_BIN,
+                         client_id := ?ALLOWED_CLIENT_ID},
+             plugin_state := #{step := <<"reauth">>},
+             mqtt := #{method := <<"AUTH_METHOD">>, properties :=
+                 #{?P_AUTHENTICATION_DATA := <<"UkVBVVRIX0RBVEEy">>}}}) ->
+    {200, #{result => <<"ok">>,
+            modifiers =>
+                #{authentication_data => base64:encode(<<"REAUTH_FINAL">>),
+                  reason_code => 0}}};
+on_auth_m5(#{client := #{username := ?USERNAME, mountpoint := ?MOUNTPOINT_BIN,
+                         client_id := ?ALLOWED_CLIENT_ID},
+             mqtt := #{method := <<"AUTH_METHOD">>, properties :=
+                 #{?P_AUTHENTICATION_DATA := <<"QVVUSF9SRUpFQ1Q=">>}}}) ->
+    {200, #{result =>
+                #{error =>
+                    #{reason_code => 16#87,
+                      reason_string => <<"rejected">>}}}};
+on_auth_m5(#{client := #{username := ?USERNAME, mountpoint := ?MOUNTPOINT_BIN,
+                          client_id := ?ALLOWED_CLIENT_ID},
+              mqtt := #{method := <<"AUTH_METHOD">>, properties :=
+                  #{?P_AUTHENTICATION_DATA := <<"QVVUSF9SRUdJU1RSQVRJT04=">>}}}) ->
+    {200, #{result => <<"ok">>,
+            modifiers =>
+                #{authentication_data => base64:encode(<<"AUTH_REGISTERED">>),
+                  principal => #{username => <<"authenticated-webhook-user">>},
+                  registration => #{max_message_size => 2048},
+                  reason_code => 0}}};
+on_auth_m5(#{client := #{username := ?USERNAME, mountpoint := ?MOUNTPOINT_BIN,
+                          client_id := ?ALLOWED_CLIENT_ID},
+              mqtt := #{method := <<"AUTH_METHOD">>, properties :=
+                  #{?P_AUTHENTICATION_DATA := <<"QVVUSF9EQVRBMA==">>}}}) ->
+    {200, #{result => <<"ok">>,
+            modifiers =>
+                #{authentication_data => base64:encode(<<"AUTH_DATA1">>),
                   reason_code => 0}}}.
+
+auth_next_endpoint(Hook, #{mqtt := #{properties := Props}})
+    when Hook =:= <<"on_auth_m5">>; Hook =:= <<"on_reauth_m5">> ->
+    case base64:decode(maps:get(?P_AUTHENTICATION_DATA, Props)) of
+        <<"OWNER_FINISH">> ->
+            {200, #{result => #{error => #{reason_code => 16#87,
+                                           reason_string => <<"selection restarted">>}}}};
+        <<"SELECT_ERROR">> ->
+            {200, #{result => #{error => #{reason_code => 16#87,
+                                           reason_string => <<"selection failed">>}}}};
+        _ ->
+            {200, #{result => <<"next">>}}
+    end.
+
+auth_owner_endpoint(Hook, #{mqtt := #{properties := Props}} = Auth)
+    when Hook =:= <<"on_auth_m5">>; Hook =:= <<"on_reauth_m5">> ->
+    case {base64:decode(maps:get(?P_AUTHENTICATION_DATA, Props)),
+          maps:get(plugin_state, Auth, undefined)} of
+        {<<"OWNER_START">>, undefined} ->
+            {200, #{result => <<"ok">>,
+                    modifiers => #{reason_code => 16#18,
+                                   authentication_data => base64:encode(<<"OWNER_CHALLENGE">>),
+                                   plugin_state => #{owner => <<"selected">>}}}};
+        {<<"OWNER_FINISH">>, #{owner := <<"selected">>}} ->
+            {200, #{result => <<"ok">>,
+                    modifiers => #{reason_code => 0,
+                                   authentication_data => base64:encode(<<"OWNER_FINAL">>)}}};
+        {<<"PIN_NEXT_START">>, undefined} ->
+            {200, #{result => <<"ok">>,
+                    modifiers => #{reason_code => 16#18,
+                                   plugin_state => #{owner => <<"next">>}}}};
+        {<<"PIN_NEXT">>, #{owner := <<"next">>}} ->
+            {200, #{result => <<"next">>}};
+        {<<"PIN_INVALID_START">>, undefined} ->
+            {200, #{result => <<"ok">>,
+                    modifiers => #{reason_code => 16#18,
+                                   plugin_state => #{owner => <<"invalid">>}}}};
+        {<<"PIN_INVALID">>, #{owner := <<"invalid">>}} ->
+            {200, #{result => <<"ok">>,
+                    modifiers => #{reason_code => 999}}};
+        {<<"SELECT_ERROR">>, undefined} ->
+            {200, #{result => <<"ok">>, modifiers => #{reason_code => 0}}}
+    end.
 
 terminate(_Reason, _Req, _State) ->
 	ok.
@@ -669,4 +831,6 @@ process_hook(<<"on_unsubscribe_m5">>, Body) ->
 process_hook(<<"on_deliver_m5">>, Body) ->
     on_deliver_m5(Body);
 process_hook(<<"on_auth_m5">>, Body) ->
+    on_auth_m5(Body);
+process_hook(<<"on_reauth_m5">>, Body) ->
     on_auth_m5(Body).

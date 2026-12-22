@@ -844,11 +844,19 @@ compile_hooks(CheckedPlugins) ->
     {ok, M4} = smerl:add_func(M3, {function, 1, all_till_ok, 2, AllTillOkClauses}),
     AllTillOkPluginClauses = all_till_ok_plugin_clauses(1, Hooks, []),
     {ok, M4a} = smerl:add_func(M4, {function, 1, all_till_ok, 4, AllTillOkPluginClauses}),
+    AllTillOkWithOwnerClauses = all_till_ok_with_owner_clauses(1, Hooks, []),
+    {ok, M4b} = smerl:add_func(
+        M4a, {function, 1, all_till_ok_with_owner, 2, AllTillOkWithOwnerClauses}
+    ),
+    AllTillOkWithOwnerPluginClauses = all_till_ok_with_owner_plugin_clauses(1, Hooks, []),
+    {ok, M4c} = smerl:add_func(
+        M4b, {function, 1, all_till_ok_with_owner, 4, AllTillOkWithOwnerPluginClauses}
+    ),
     InfoOnlyClause = info_only_clause(OnlyInfo),
     InfoAllClause = info_all_clause(AllInfo),
     InfoRawClause = info_raw_clause(CheckedPlugins),
     {ok, M5} = smerl:add_func(
-        M4a, {function, 1, info, 1, [InfoOnlyClause, InfoAllClause, InfoRawClause]}
+        M4c, {function, 1, info, 1, [InfoOnlyClause, InfoAllClause, InfoRawClause]}
     ),
     smerl:compile(M5).
 
@@ -945,6 +953,26 @@ all_till_ok_clauses(I, [_ | _] = Hooks, Acc) ->
 all_till_ok_clauses(I, [], Acc) ->
     lists:reverse([not_found_clause(I) | Acc]).
 
+all_till_ok_with_owner_clauses(I, [_ | _] = Hooks, Acc) ->
+    {Name, Arity, EmbedHooks} = partition_hooks(Hooks),
+    Clause =
+        clause(
+            I,
+            Name,
+            Arity,
+            [
+                {call, 1, {atom, 1, apply}, [
+                    {atom, 1, vmq_plugin_helper},
+                    {atom, 1, all_till_ok_with_owner},
+                    {cons, 1, list_const(with_plugin, embed_hooks(EmbedHooks)),
+                        {cons, 1, {var, 1, 'Params'}, {nil, 1}}}
+                ]}
+            ]
+        ),
+    all_till_ok_with_owner_clauses(I + 1, Hooks -- EmbedHooks, [Clause | Acc]);
+all_till_ok_with_owner_clauses(I, [], Acc) ->
+    lists:reverse([not_found_clause(I) | Acc]).
+
 all_till_ok_plugin_clauses(I, [_ | _] = Hooks, Acc) ->
     {Name, Arity, EmbedHooks} = partition_hooks(Hooks),
     Clause =
@@ -965,6 +993,28 @@ all_till_ok_plugin_clauses(I, [_ | _] = Hooks, Acc) ->
         ),
     all_till_ok_plugin_clauses(I + 1, Hooks -- EmbedHooks, [Clause | Acc]);
 all_till_ok_plugin_clauses(I, [], Acc) ->
+    lists:reverse([not_found_clause_all_till_ok_plugin(I) | Acc]).
+
+all_till_ok_with_owner_plugin_clauses(I, [_ | _] = Hooks, Acc) ->
+    {Name, Arity, EmbedHooks} = partition_hooks(Hooks),
+    Clause =
+        clause_all_till_ok_plugin(
+            I,
+            Name,
+            Arity,
+            [
+                {call, 1, {atom, 1, apply}, [
+                    {atom, 1, vmq_plugin_helper},
+                    {atom, 1, all_till_ok_with_owner},
+                    {cons, 1, list_const(with_plugin, embed_hooks(EmbedHooks)),
+                        {cons, 1, {var, 1, 'Params'},
+                            {cons, 1, {var, 1, 'Plugins'},
+                                {cons, 1, {var, 1, 'NonMatchingResponse'}, {nil, 1}}}}}
+                ]}
+            ]
+        ),
+    all_till_ok_with_owner_plugin_clauses(I + 1, Hooks -- EmbedHooks, [Clause | Acc]);
+all_till_ok_with_owner_plugin_clauses(I, [], Acc) ->
     lists:reverse([not_found_clause_all_till_ok_plugin(I) | Acc]).
 
 partition_hooks([#hook{compat = {Name, _, _, Arity}} | _] = Hooks) ->

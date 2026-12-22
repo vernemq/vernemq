@@ -42,6 +42,7 @@
 -behaviour(on_unsubscribe_m5_hook).
 -behaviour(on_deliver_m5_hook).
 -behaviour(on_auth_m5_hook).
+-behaviour(on_reauth_m5_hook).
 
 -dialyzer({nowarn_function, ssl_options/1}).
 
@@ -70,7 +71,8 @@
     on_subscribe_m5/4,
     on_unsubscribe_m5/4,
     on_deliver_m5/7,
-    on_auth_m5/3
+    on_auth_m5/1,
+    on_reauth_m5/1
 ]).
 
 %% API
@@ -598,16 +600,36 @@ on_deliver_m5(UserName, SubscriberId, QoS, Topic, Payload, IsRetain, Props) ->
         {properties, Props}
     ]).
 
--spec on_auth_m5(username(), subscriber_id(), properties()) ->
-    'next' | {'error', any()} | {'ok', on_auth_m5_hook:auth_modifiers()}.
-on_auth_m5(UserName, SubscriberId, Props) ->
-    {MP, ClientId} = subscriber_id(SubscriberId),
-    all_till_ok(on_auth_m5, [
-        {username, nullify(UserName)},
-        {mountpoint, MP},
-        {client_id, ClientId},
-        {properties, Props}
-    ]).
+-spec on_auth_m5(map()) -> 'next' | {'error', any()} | {'ok', map()}.
+on_auth_m5(Context) ->
+    enhanced_auth_all_till_ok(on_auth_m5, Context).
+
+-spec on_reauth_m5(map()) -> 'next' | {'error', any()} | {'ok', map()}.
+on_reauth_m5(Context) ->
+    enhanced_auth_all_till_ok(on_reauth_m5, Context).
+
+webhook_auth_context(
+    #{exchange := Exchange0, client := Client0, connection := Connection0} = Context
+) ->
+    {Mountpoint, ClientId} = subscriber_id(maps:get(subscriber_id, Client0)),
+    Client = (maps:remove(subscriber_id, Client0))#{
+        mountpoint => Mountpoint,
+        client_id => ClientId,
+        username => nullify(maps:get(username, Client0))
+    },
+    {PeerAddr, PeerPort} = peer(maps:get(peer, Connection0)),
+    Connection = (maps:remove(peer, Connection0))#{
+        peer_addr => PeerAddr,
+        peer_port => PeerPort,
+        listener_addr => listener_addr(maps:get(listener_addr, Connection0, undefined)),
+        listener_port => nullify(maps:get(listener_port, Connection0, undefined)),
+        listener_type => listener_type(maps:get(listener_type, Connection0, undefined))
+    },
+    Context#{
+        exchange => Exchange0#{id => base64:encode(maps:get(id, Exchange0))},
+        client => Client,
+        connection => Connection
+    }.
 
 -spec on_offline_message(subscriber_id(), qos(), topic(), payload(), flag()) -> 'next'.
 on_offline_message(SubscriberId, QoS, Topic, Payload, IsRetain) ->
@@ -752,6 +774,77 @@ all_till_ok([{Endpoint, EOpts} | Rest], HookName, Args) ->
     end;
 all_till_ok([], _, _) ->
     next.
+
+enhanced_auth_all_till_ok(
+    HookName,
+    #{plugin_state := #{vmq_webhooks_owner := {Endpoint, EOpts}} = InternalState} = Context
+) ->
+    case ets:lookup(?TBL, HookName) of
+        [{_, Endpoints}] ->
+            case lists:member({Endpoint, EOpts}, Endpoints) of
+                true ->
+                    RemoteContext = restore_webhook_plugin_state(Context, InternalState),
+                    case call_enhanced_auth_endpoint(Endpoint, EOpts, HookName, RemoteContext) of
+                        next -> {error, pinned_webhook_returned_next};
+                        Response -> wrap_webhook_plugin_state(Response, Endpoint, EOpts)
+                    end;
+                false ->
+                    {error, pinned_webhook_disappeared}
+            end;
+        [] ->
+            {error, pinned_webhook_disappeared}
+    end;
+enhanced_auth_all_till_ok(HookName, Context) ->
+    case ets:lookup(?TBL, HookName) of
+        [] -> next;
+        [{_, Endpoints}] -> select_enhanced_auth_endpoint(Endpoints, HookName, Context)
+    end.
+
+select_enhanced_auth_endpoint([{Endpoint, EOpts} | Rest], HookName, Context) ->
+    case call_enhanced_auth_endpoint(Endpoint, EOpts, HookName, Context) of
+        next -> select_enhanced_auth_endpoint(Rest, HookName, Context);
+        Response -> wrap_webhook_plugin_state(Response, Endpoint, EOpts)
+    end;
+select_enhanced_auth_endpoint([], _, _) ->
+    next.
+
+call_enhanced_auth_endpoint(Endpoint, EOpts, HookName, Context) ->
+    case
+        maybe_call_endpoint(
+            Endpoint, EOpts, HookName, [webhook_auth_context(Context)]
+        )
+    of
+        #{} = Modifiers when map_size(Modifiers) =:= 0 ->
+            ok;
+        Modifiers when is_map(Modifiers) ->
+            case vmq_plugin_util:check_modifiers(HookName, maps:to_list(Modifiers)) of
+                error -> {error, invalid_modifiers};
+                ValidatedModifiers -> {ok, maps:from_list(ValidatedModifiers)}
+            end;
+        {error, Reason} ->
+            {error, Reason};
+        next ->
+            next;
+        Other ->
+            {error, {invalid_webhook_response, Other}}
+    end.
+
+wrap_webhook_plugin_state(
+    {ok, #{reason_code := ?CONTINUE_AUTHENTICATION} = Result}, Endpoint, EOpts
+) ->
+    RemoteState = maps:get(plugin_state, Result, undefined),
+    InternalState = #{
+        vmq_webhooks_owner => {Endpoint, EOpts},
+        remote_plugin_state => RemoteState
+    },
+    {ok, Result#{plugin_state => InternalState}};
+wrap_webhook_plugin_state(Response, _Endpoint, _EOpts) ->
+    Response.
+
+restore_webhook_plugin_state(Context, #{remote_plugin_state := undefined}) ->
+    maps:remove(plugin_state, Context);
+restore_webhook_plugin_state(Context, #{remote_plugin_state := RemoteState}) ->
+    Context#{plugin_state => RemoteState}.
 
 -spec convert_subscriber_id(maybe_improper_list()) -> maybe_improper_list().
 %% Collect client_id and mountpoint if they exist and move them in to
@@ -1341,13 +1434,23 @@ handle_response(Hook, _, Decoded, EOpts) ->
 -spec handle_response(
     hook_name(), 'false' | 'null' | 'true' | binary() | [any()] | number() | map(), map()
 ) -> any().
+handle_response(Hook, Decoded, EOpts) when Hook =:= on_auth_m5; Hook =:= on_reauth_m5 ->
+    case proplists:get_value(<<"result">>, Decoded) of
+        <<"ok">> ->
+            normalize_modifiers(
+                Hook, proplists:get_value(<<"modifiers">>, Decoded, []), EOpts
+            );
+        <<"next">> ->
+            next;
+        Result when is_list(Result) ->
+            normalize_auth_error(proplists:get_value(<<"error">>, Result, unknown_error), EOpts)
+    end;
 handle_response(Hook, Decoded, EOpts) when
     Hook =:= auth_on_register_m5;
     Hook =:= auth_on_publish_m5;
     Hook =:= auth_on_subscribe_m5;
     Hook =:= on_unsubscribe_m5;
     Hook =:= on_deliver_m5;
-    Hook =:= on_auth_m5;
     Hook =:= auth_on_register;
     Hook =:= auth_on_publish;
     Hook =:= on_deliver
@@ -1377,6 +1480,40 @@ handle_response(Hook, Decoded, EOpts) when
 handle_response(_Hook, _Decoded, _) ->
     next.
 
+-spec normalize_auth_error(any(), map()) -> {decoded_error, any()}.
+normalize_auth_error(Error, Opts) when is_list(Error) ->
+    Mods0 = normalize_properties(atomize_keys(Error), Opts),
+    case lists:keyfind(reason_code, 1, Mods0) of
+        {reason_code, ReasonCode} when is_integer(ReasonCode) ->
+            case auth_error_reason_code(ReasonCode) of
+                {ok, ReasonCodeName} ->
+                    Mods1 = lists:keyreplace(
+                        reason_code, 1, Mods0, {reason_code, ReasonCodeName}
+                    ),
+                    {decoded_error, maps:from_list(Mods1)};
+                error ->
+                    {decoded_error, invalid_auth_reason_code}
+            end;
+        _ ->
+            {decoded_error, maps:from_list(Mods0)}
+    end;
+normalize_auth_error(Error, _Opts) ->
+    {decoded_error, Error}.
+
+auth_error_reason_code(ReasonCode) ->
+    try vmq_parser_mqtt5:rc2rcn(ReasonCode) of
+        ReasonCodeName when
+            ReasonCodeName =/= ?SUCCESS,
+            ReasonCodeName =/= ?CONTINUE_AUTHENTICATION,
+            ReasonCodeName =/= reauthenticate
+        ->
+            {ok, ReasonCodeName};
+        _ ->
+            error
+    catch
+        error:function_clause -> error
+    end.
+
 -spec atomize_keys([any()]) -> [{atom(), _}].
 atomize_keys(Mods) ->
     lists:map(
@@ -1393,10 +1530,15 @@ atomize_keys(Mods) ->
 normalize_modifiers(Hook, Mods, Opts) when
     Hook =:= auth_on_register_m5;
     Hook =:= auth_on_unsubscribe_m5;
-    Hook =:= on_unsubscribe_m5;
-    Hook =:= on_auth_m5
+    Hook =:= on_unsubscribe_m5
 ->
     NMods0 = normalize_properties(atomize_keys(Mods), Opts),
+    maps:from_list(NMods0);
+normalize_modifiers(Hook, Mods, Opts) when
+    Hook =:= on_auth_m5;
+    Hook =:= on_reauth_m5
+->
+    NMods0 = normalize_auth_modifiers(atomize_keys(Mods), Opts),
     maps:from_list(NMods0);
 normalize_modifiers(Hook, Mods, Opts) when
     Hook =:= auth_on_publish_m5;
@@ -1442,6 +1584,25 @@ normalize_properties(Modifiers, Opts) ->
                 ),
             lists:keyreplace(properties, 1, Modifiers, {properties, NewProps})
     end.
+
+normalize_auth_modifiers(Modifiers, Opts) ->
+    lists:map(
+        fun
+            ({authentication_data, Value}) ->
+                {authentication_data, base64:decode(Value)};
+            ({user_properties, Values}) ->
+                {_, UserProperties} = normalize_property(?P_USER_PROPERTY, Values, Opts),
+                {user_properties, UserProperties};
+            ({principal, Principal}) ->
+                {principal, maps:from_list(atomize_keys(Principal))};
+            ({registration, Registration}) ->
+                Normalized = normalize_modifiers(auth_on_register_m5, Registration, Opts),
+                {registration, maps:from_list(convert_subscriber_id(maps:to_list(Normalized)))};
+            (Modifier) ->
+                Modifier
+        end,
+        Modifiers
+    ).
 
 -spec normalize_property(atom(), _, map()) -> {atom(), _}.
 normalize_property(?P_PAYLOAD_FORMAT_INDICATOR, Val, _Opts) ->
@@ -1526,6 +1687,11 @@ filter_args(Args, _, _) ->
     Args.
 
 -spec encode_payload(hook_name(), [any()], map()) -> binary().
+encode_payload(Hook, [#{mqtt := Mqtt0} = Context], Opts) when
+    Hook =:= on_auth_m5; Hook =:= on_reauth_m5
+->
+    Mqtt = Mqtt0#{properties => encode_props(maps:get(properties, Mqtt0), Opts)},
+    vmq_json:encode(Context#{mqtt => Mqtt});
 encode_payload(Hook, Args, Opts) when
     Hook =:= auth_on_subscribe_m5;
     Hook =:= on_subscribe_m5

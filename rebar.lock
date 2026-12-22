@@ -100,10 +100,6 @@
   0},
  {<<"syslog">>,{pkg,<<"syslog_app">>,<<"4.0.0">>},0},
  {<<"systemd">>,{pkg,<<"systemd">>,<<"0.6.2">>},0},
- {<<"vernemq_dev">>,
-  {git,"https://github.com/vernemq/vernemq_dev.git",
-       {ref,"6246074ae587b269eb5aeeca72303c2e944561e4"}},
-  0},
  {<<"webtransport">>,{pkg,<<"webtransport">>,<<"0.5.14">>},1}]}.
 [
 {pkg_hash,[

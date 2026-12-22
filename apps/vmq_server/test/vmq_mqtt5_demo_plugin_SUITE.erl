@@ -252,7 +252,7 @@ auth_with_properties(Cfg) ->
 
 
     %% re-do the auth... because it's allowed:
-    AuthOut0 = packetv5:gen_auth(?M5_CONTINUE_AUTHENTICATION,
+    AuthOut0 = packetv5:gen_auth(?M5_REAUTHENTICATE,
                                  #{?P_AUTHENTICATION_METHOD => <<"method1">>,
                                    ?P_AUTHENTICATION_DATA => <<"client1">>}),
     AuthIn2 = packetv5:gen_auth(?M5_SUCCESS,
@@ -266,7 +266,7 @@ auth_with_properties(Cfg) ->
     ok = packetv5:expect_frame(Socket, AuthIn2),
 
     %% let's try to authentication with 'bad' data
-    AuthOutWrong = packetv5:gen_auth(?M5_CONTINUE_AUTHENTICATION,
+    AuthOutWrong = packetv5:gen_auth(?M5_REAUTHENTICATE,
                                      #{?P_AUTHENTICATION_METHOD => <<"method1">>,
                                        ?P_AUTHENTICATION_DATA => <<"baddata">>}),
     DisconnectWrongAuth =

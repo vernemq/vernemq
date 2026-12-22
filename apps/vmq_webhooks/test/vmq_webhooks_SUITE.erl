@@ -1,5 +1,6 @@
 -module(vmq_webhooks_SUITE).
 -include_lib("common_test/include/ct.hrl").
+-include_lib("vmq_commons/include/vmq_types.hrl").
 -include_lib("vernemq_dev/include/vernemq_dev.hrl").
 -include_lib("vmq_server/include/vmq_metrics.hrl").
 -include("vmq_webhooks_test.hrl").
@@ -85,6 +86,8 @@ http() ->
      on_deliver_m5_test,
      on_deliver_m5_modify_props_test,
      on_auth_m5_test,
+     on_auth_m5_internal_owner_pinning_test,
+     on_auth_m5_mqtt_flow_test,
 
 
      auth_on_register_test,
@@ -627,14 +630,235 @@ on_deliver_m5_modify_props_test(_) ->
 
 on_auth_m5_test(_) ->
     register_hook(on_auth_m5, ?ENDPOINT),
+    register_hook(on_reauth_m5, ?ENDPOINT),
     {ok,
-     #{properties := #{?P_AUTHENTICATION_METHOD := <<"AUTH_METHOD">>,
-                       ?P_AUTHENTICATION_DATA := <<"AUTH_DATA1">>}}}
+     #{reason_code := ?SUCCESS,
+       authentication_data := <<"AUTH_DATA1">>}}
         = vmq_plugin:all_till_ok(on_auth_m5,
-                                 [?USERNAME, {?MOUNTPOINT, ?ALLOWED_CLIENT_ID},
-                                  #{?P_AUTHENTICATION_METHOD => <<"AUTH_METHOD">>,
-                                    ?P_AUTHENTICATION_DATA => <<"AUTH_DATA0">>}]),
+                                   [enhanced_auth_context(<<"AUTH_DATA0">>)]),
+    {ok,
+     #{reason_code := ?SUCCESS,
+       authentication_data := <<"AUTH_REGISTERED">>,
+       principal := #{username := <<"authenticated-webhook-user">>},
+       registration := #{max_message_size := 2048}}}
+        = vmq_plugin:all_till_ok(on_auth_m5,
+                                  [enhanced_auth_context(<<"AUTH_REGISTRATION">>)]),
+    {ok,
+     #{reason_code := ?CONTINUE_AUTHENTICATION,
+       authentication_data := <<"AUTH_CHALLENGE">>,
+       plugin_state := #{vmq_webhooks_owner := {Endpoint, _},
+                         remote_plugin_state := [{<<"step">>, <<"initial">>}]} = AuthState}}
+        = vmq_plugin:all_till_ok(on_auth_m5,
+                                  [enhanced_auth_context(<<"AUTH_CONTINUE">>)]),
+    true = list_to_binary(?ENDPOINT) =:= Endpoint,
+    {ok, #{reason_code := ?SUCCESS, authentication_data := <<"AUTH_FINAL">>}} =
+        vmq_plugin:all_till_ok(on_auth_m5,
+          [continuation_context(enhanced_auth_context(<<"AUTH_DATA2">>), AuthState)]),
+    {error,
+     #{reason_code := ?NOT_AUTHORIZED,
+       reason_string := <<"rejected">>}}
+        = vmq_plugin:all_till_ok(on_auth_m5,
+                                  [enhanced_auth_context(<<"AUTH_REJECT">>)]),
+    {ok, #{reason_code := ?SUCCESS, authentication_data := <<"AUTH_DATA1">>}} =
+        vmq_plugin:all_till_ok(on_reauth_m5, [reauth_context(<<"AUTH_DATA0">>)]),
+    {ok, #{reason_code := ?CONTINUE_AUTHENTICATION,
+           authentication_data := <<"REAUTH_CHALLENGE">>,
+           plugin_state := #{vmq_webhooks_owner := {Endpoint, _},
+                             remote_plugin_state := [{<<"step">>, <<"reauth">>}]} = ReauthState}} =
+        vmq_plugin:all_till_ok(on_reauth_m5,
+          [reauth_context(<<"REAUTH_CONTINUE">>)]),
+    {ok, #{reason_code := ?SUCCESS,
+           authentication_data := <<"REAUTH_FINAL">>}} =
+        vmq_plugin:all_till_ok(on_reauth_m5,
+          [continuation_context(reauth_context(<<"REAUTH_DATA2">>), ReauthState)]),
+    ok = clique:run(["vmq-admin", "webhooks", "deregister",
+                     "hook=on_reauth_m5", "endpoint=" ++ ?ENDPOINT]),
     deregister_hook(on_auth_m5, ?ENDPOINT).
+
+on_auth_m5_internal_owner_pinning_test(_) ->
+    NextEndpoint = ?ENDPOINT ++ "/auth-next",
+    OwnerEndpoint = ?ENDPOINT ++ "/auth-owner",
+    register_hook(on_auth_m5, NextEndpoint),
+    register_hook(on_auth_m5, OwnerEndpoint),
+
+    {ok, #{reason_code := ?CONTINUE_AUTHENTICATION,
+           plugin_state := #{vmq_webhooks_owner := {Owner, _},
+                             remote_plugin_state := [{<<"owner">>, <<"selected">>}]} = State}} =
+        vmq_plugin:all_till_ok(on_auth_m5,
+          [enhanced_auth_context(<<"OWNER_START">>)]),
+    true = Owner =:= list_to_binary(OwnerEndpoint),
+    {ok, #{reason_code := ?SUCCESS,
+           authentication_data := <<"OWNER_FINAL">>}} =
+        vmq_plugin:all_till_ok(on_auth_m5,
+          [continuation_context(enhanced_auth_context(<<"OWNER_FINISH">>), State)]),
+
+    {ok, #{reason_code := ?CONTINUE_AUTHENTICATION,
+           plugin_state := NextState}} =
+        vmq_plugin:all_till_ok(on_auth_m5,
+          [enhanced_auth_context(<<"PIN_NEXT_START">>)]),
+    {error, pinned_webhook_returned_next} =
+        vmq_plugin:all_till_ok(on_auth_m5,
+          [continuation_context(enhanced_auth_context(<<"PIN_NEXT">>), NextState)]),
+
+    {ok, #{reason_code := ?CONTINUE_AUTHENTICATION,
+           plugin_state := InvalidState}} =
+        vmq_plugin:all_till_ok(on_auth_m5,
+          [enhanced_auth_context(<<"PIN_INVALID_START">>)]),
+    {error, invalid_modifiers} =
+        vmq_plugin:all_till_ok(on_auth_m5,
+          [continuation_context(enhanced_auth_context(<<"PIN_INVALID">>), InvalidState)]),
+
+    {error, #{reason_code := ?NOT_AUTHORIZED,
+              reason_string := <<"selection failed">>}} =
+        vmq_plugin:all_till_ok(on_auth_m5,
+          [enhanced_auth_context(<<"SELECT_ERROR">>)]),
+
+    {ok, #{reason_code := ?CONTINUE_AUTHENTICATION,
+           plugin_state := UnavailableState}} =
+        vmq_plugin:all_till_ok(on_auth_m5,
+          [enhanced_auth_context(<<"OWNER_START">>)]),
+    ok = webhooks_handler:stop_endpoint_clear(),
+    try
+        {error, _} = vmq_plugin:all_till_ok(on_auth_m5,
+          [continuation_context(
+             enhanced_auth_context(<<"OWNER_FINISH">>), UnavailableState)])
+    after
+        {ok, _} = webhooks_handler:start_endpoint_clear(?HTTP_PORT)
+    end,
+
+    ok = vmq_webhooks_plugin:deregister_endpoint(
+           list_to_binary(OwnerEndpoint), on_auth_m5),
+    {error, pinned_webhook_disappeared} =
+        vmq_plugin:all_till_ok(on_auth_m5,
+          [continuation_context(
+             enhanced_auth_context(<<"OWNER_FINISH">>), UnavailableState)]),
+    ok = vmq_webhooks_plugin:deregister_endpoint(
+           list_to_binary(NextEndpoint), on_auth_m5),
+    [] = vmq_webhooks_plugin:all_hooks().
+
+on_auth_m5_mqtt_flow_test(_) ->
+    Port = 38889,
+    vmq_server_cmd:listener_start(Port, [{allowed_protocol_versions, "5"}]),
+    register_hook(on_auth_m5, ?ENDPOINT),
+    register_hook(on_reauth_m5, ?ENDPOINT),
+    register_hook(auth_on_register_m5, ?ENDPOINT),
+
+    Props0 = #{?P_AUTHENTICATION_METHOD => <<"AUTH_METHOD">>,
+               ?P_AUTHENTICATION_DATA => <<"Client1">>},
+    Connect = packetv5:gen_connect(<<"enhanced-webhook-client">>,
+                                  [{username, ?USERNAME}, {properties, Props0}]),
+    AuthIn = packetv5:gen_auth(?M5_CONTINUE_AUTHENTICATION,
+                               #{?P_AUTHENTICATION_METHOD => <<"AUTH_METHOD">>,
+                                 ?P_AUTHENTICATION_DATA => <<"Server1">>}),
+    {ok, Socket} = packetv5:do_client_connect(Connect, AuthIn, [{port, Port}]),
+    AuthOut = packetv5:gen_auth(?M5_CONTINUE_AUTHENTICATION,
+                                #{?P_AUTHENTICATION_METHOD => <<"AUTH_METHOD">>,
+                                  ?P_AUTHENTICATION_DATA => <<"Client2">>}),
+    ok = gen_tcp:send(Socket, AuthOut),
+    Connack = packetv5:gen_connack(0, ?M5_SUCCESS,
+                                   #{?P_AUTHENTICATION_METHOD => <<"AUTH_METHOD">>,
+                                     ?P_AUTHENTICATION_DATA => <<"ServerFinal">>}),
+    ok = packetv5:expect_frame(Socket, Connack),
+
+    ReauthOut1 = packetv5:gen_auth(
+                   ?M5_REAUTHENTICATE,
+                   #{?P_AUTHENTICATION_METHOD => <<"AUTH_METHOD">>,
+                     ?P_AUTHENTICATION_DATA => <<"Reauth1">>}),
+    ok = gen_tcp:send(Socket, ReauthOut1),
+    ReauthIn1 = packetv5:gen_auth(
+                  ?M5_CONTINUE_AUTHENTICATION,
+                  #{?P_AUTHENTICATION_METHOD => <<"AUTH_METHOD">>,
+                    ?P_AUTHENTICATION_DATA => <<"ReauthChallenge">>}),
+    ok = packetv5:expect_frame(Socket, ReauthIn1),
+    ReauthOut2 = packetv5:gen_auth(
+                   ?M5_CONTINUE_AUTHENTICATION,
+                   #{?P_AUTHENTICATION_METHOD => <<"AUTH_METHOD">>,
+                     ?P_AUTHENTICATION_DATA => <<"Reauth2">>}),
+    ok = gen_tcp:send(Socket, ReauthOut2),
+    ReauthIn2 = packetv5:gen_auth(
+                  ?M5_SUCCESS,
+                  #{?P_AUTHENTICATION_METHOD => <<"AUTH_METHOD">>,
+                    ?P_AUTHENTICATION_DATA => <<"ReauthFinal">>}),
+    ok = packetv5:expect_frame(Socket, ReauthIn2),
+    ok = gen_tcp:close(Socket),
+
+    RejectConnect = packetv5:gen_connect(
+                      <<"enhanced-webhook-client">>,
+                      [{username, ?USERNAME},
+                       {properties,
+                        #{?P_AUTHENTICATION_METHOD => <<"AUTH_METHOD">>,
+                          ?P_AUTHENTICATION_DATA => <<"Reject">>}}]),
+    RejectConnack = packetv5:gen_connack(
+                      0, ?M5_NOT_AUTHORIZED,
+                      #{?P_REASON_STRING => <<"rejected">>}),
+    {ok, RejectSocket} = packetv5:do_client_connect(
+                           RejectConnect, RejectConnack, [{port, Port}]),
+    {error, closed} = gen_tcp:recv(RejectSocket, 0, 1000),
+
+    InvalidConnect = packetv5:gen_connect(
+                       <<"enhanced-webhook-client">>,
+                       [{username, ?USERNAME},
+                        {properties,
+                         #{?P_AUTHENTICATION_METHOD => <<"AUTH_METHOD">>,
+                           ?P_AUTHENTICATION_DATA => <<"InvalidReason">>}}]),
+    InvalidConnack = packetv5:gen_connack(0, ?M5_IMPL_SPECIFIC_ERROR, #{}),
+    {ok, InvalidSocket} = packetv5:do_client_connect(
+                            InvalidConnect, InvalidConnack, [{port, Port}]),
+    {error, closed} = gen_tcp:recv(InvalidSocket, 0, 1000),
+
+    ok = vmq_webhooks_plugin:deregister_endpoint(
+           list_to_binary(?ENDPOINT), auth_on_register_m5),
+    ok = vmq_webhooks_plugin:deregister_endpoint(
+           list_to_binary(?ENDPOINT), on_reauth_m5),
+    ok = vmq_webhooks_plugin:deregister_endpoint(
+           list_to_binary(?ENDPOINT), on_auth_m5),
+    [] = vmq_webhooks_plugin:all_hooks(),
+    {ok, _} = vmq_server_cmd:listener_stop(Port, "127.0.0.1", false).
+
+enhanced_auth_context(AuthenticationData) ->
+    #{
+        version => 1,
+        exchange => #{
+            id => crypto:strong_rand_bytes(16),
+            flow => initial_authentication,
+            stage => connect,
+            round => 0
+        },
+        client => #{
+            subscriber_id => {?MOUNTPOINT, ?ALLOWED_CLIENT_ID},
+            username => ?USERNAME
+        },
+        connection => #{
+            peer => ?PEER,
+            listener_addr => {127, 0, 0, 1},
+            listener_port => 1883,
+            listener_type => mqtt,
+            conn_opts => #{}
+        },
+        mqtt => #{
+            method => <<"AUTH_METHOD">>,
+            properties => #{
+                ?P_AUTHENTICATION_METHOD => <<"AUTH_METHOD">>,
+                ?P_AUTHENTICATION_DATA => AuthenticationData
+            }
+        }
+    }.
+
+reauth_context(AuthenticationData) ->
+    Context = enhanced_auth_context(AuthenticationData),
+    Context#{exchange := #{
+        id => crypto:strong_rand_bytes(16),
+        flow => reauthentication,
+        stage => reauthenticate,
+        round => 0
+    }}.
+
+continuation_context(Context, PluginState) ->
+    Exchange = maps:get(exchange, Context),
+    Context#{
+        exchange := Exchange#{stage => continue_authentication, round => 1},
+        plugin_state => PluginState
+    }.
 
 on_offline_message_test(_) ->
     register_hook(on_offline_message, ?ENDPOINT),

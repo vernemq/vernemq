@@ -30,6 +30,10 @@ check_modifiers(on_unsubscribe, Modifiers) ->
         false -> error;
         {ok, NewMods} -> NewMods
     end;
+check_modifiers(enhanced_auth_m5_registration, Modifiers) when
+    Modifiers =:= []; Modifiers =:= #{}
+->
+    Modifiers;
 check_modifiers(Hook, [{_, _} | _] = Modifiers) ->
     AllowedModifiers = modifiers(Hook),
     lists:foldl(
@@ -120,12 +124,44 @@ modifiers(on_deliver_m5) ->
     ];
 modifiers(on_auth_m5) ->
     [
+        {authentication_data, fun val_binary/1},
+        {reason_string, fun val_utf8/1},
+        {user_properties, fun user_property/1},
+        {plugin_state, fun(_) -> true end},
+        {principal, fun val_auth_principal/1},
+        {registration, fun val_auth_registration/1},
+        {reason_code, fun val_auth_success_reason_code/1}
+    ];
+modifiers(on_reauth_m5) ->
+    modifiers(on_auth_m5);
+modifiers(enhanced_auth_m5_registration) ->
+    [
+        {allow_register, fun val_bool/1},
+        {allow_publish, fun val_bool/1},
+        {allow_subscribe, fun val_bool/1},
+        {allow_unsubscribe, fun val_bool/1},
+        {max_message_size, fun val_non_neg_int/1},
+        {max_connection_lifetime, fun val_non_neg_int/1},
+        {subscriber_id, fun val_enhanced_auth_subscriber_id/1},
+        {username, fun val_binary/1},
+        {clean_start, fun val_bool/1},
+        {max_message_rate, fun val_non_neg_int/1},
+        {max_inflight_messages, fun val_non_neg_int/1},
+        {shared_subscription_policy,
+            val_enum_atom_fun([
+                prefer_local, local_only, random, prefer_online_before_local
+            ])},
+        {retry_interval, fun val_non_neg_int/1},
+        {upgrade_qos, fun val_bool/1},
+        {max_online_messages, fun val_non_neg_int/1},
+        {max_offline_messages, fun val_non_neg_int/1},
+        {queue_type, val_enum_atom_fun([fifo, lifo])},
+        {max_drain_time, fun val_non_neg_int/1},
+        {max_msgs_per_drain_step, fun val_non_neg_int/1},
         {properties,
             val_properties_fun([
-                {?P_AUTHENTICATION_METHOD, fun val_binary/1},
-                {?P_AUTHENTICATION_DATA, fun val_binary/1}
-            ])},
-        {reason_code, fun val_int/1}
+                {?P_SESSION_EXPIRY_INTERVAL, fun val_non_neg_int/1}
+            ])}
     ];
 modifiers(auth_on_register) ->
     [
@@ -191,6 +227,39 @@ val_int(I) when is_integer(I) -> true;
 val_int(N) when is_number(N) -> {ok, round(N)};
 val_int(_) -> false.
 
+val_non_neg_int(I) when is_integer(I), I >= 0 -> true;
+val_non_neg_int(N) when is_number(N), N >= 0 -> {ok, round(N)};
+val_non_neg_int(_) -> false.
+
+%% MQTT reason codes are integers at JSON/webhook boundaries, while the
+%% session FSM uses reason-code names internally. Only these two reason codes
+%% are valid successful outcomes from on_auth_m5.
+val_auth_success_reason_code(0) ->
+    {ok, ?SUCCESS};
+val_auth_success_reason_code(16#18) ->
+    {ok, ?CONTINUE_AUTHENTICATION};
+val_auth_success_reason_code(?SUCCESS) ->
+    true;
+val_auth_success_reason_code(?CONTINUE_AUTHENTICATION) ->
+    true;
+val_auth_success_reason_code(_) ->
+    false.
+
+val_auth_principal(#{username := Username} = Principal) when
+    is_binary(Username), map_size(Principal) =:= 1
+->
+    true;
+val_auth_principal(_) ->
+    false.
+
+val_auth_registration(Registration) when is_map(Registration) ->
+    case check_modifiers(enhanced_auth_m5_registration, Registration) of
+        ValidRegistration when is_map(ValidRegistration) -> true;
+        _ -> false
+    end;
+val_auth_registration(_) ->
+    false.
+
 val_subscriber_id([{_, _} | _] = SubscriberIdModifier) ->
     case
         {
@@ -206,6 +275,26 @@ val_subscriber_id([{_, _} | _] = SubscriberIdModifier) ->
 val_subscriber_id(_) ->
     false.
 
+val_enhanced_auth_subscriber_id(SubscriberIdModifier) when
+    is_list(SubscriberIdModifier), length(SubscriberIdModifier) =:= 2
+->
+    case
+        {
+            lists:keyfind(client_id, 1, SubscriberIdModifier),
+            lists:keyfind(mountpoint, 1, SubscriberIdModifier),
+            lists:sort([Key || {Key, _} <- SubscriberIdModifier])
+        }
+    of
+        {{_, ClientId}, {_, Mountpoint}, [client_id, mountpoint]} when
+            is_binary(ClientId), is_binary(Mountpoint)
+        ->
+            {ok, {binary_to_list(Mountpoint), ClientId}};
+        _ ->
+            false
+    end;
+val_enhanced_auth_subscriber_id(_) ->
+    false.
+
 -spec val_properties_fun([{atom(), fun()}]) -> fun().
 val_properties_fun(AllowedProperties) ->
     fun(Properties) when is_map(Properties) ->
@@ -219,6 +308,24 @@ val_properties_fun(AllowedProperties) ->
 val_atoms_fun(Atoms) ->
     fun(Val) ->
         lists:member(Val, Atoms)
+    end.
+
+val_enum_atom_fun(Atoms) ->
+    fun
+        (Val) when is_atom(Val) ->
+            lists:member(Val, Atoms);
+        (Val) when is_binary(Val) ->
+            try binary_to_existing_atom(Val, utf8) of
+                Atom ->
+                    case lists:member(Atom, Atoms) of
+                        true -> {ok, Atom};
+                        false -> false
+                    end
+            catch
+                error:badarg -> false
+            end;
+        (_) ->
+            false
     end.
 
 val_properties([], _AllowedProperties) ->
@@ -249,7 +356,7 @@ val_properties(Props, AllowedProperties) ->
         Props
     ).
 
-user_property(Vals) ->
+user_property(Vals) when is_list(Vals) ->
     %% check that val is a list of {binary(), binary()}.
     lists:all(
         fun
@@ -259,7 +366,9 @@ user_property(Vals) ->
                 false
         end,
         Vals
-    ).
+    );
+user_property(_) ->
+    false.
 
 val_pub_topic(B) when is_binary(B) ->
     case vmq_topic:validate_topic(publish, B) of

@@ -50,7 +50,12 @@
 
 -record(auth_data, {
     method :: binary(),
-    data :: any()
+    data :: any(),
+    phase = authenticated :: initial | authenticated | reauthenticating,
+    exchange_id :: undefined | binary(),
+    round = 0 :: non_neg_integer(),
+    plugin_state :: term(),
+    owner :: undefined | tuple()
 }).
 
 -type auth_data() :: auth_data().
@@ -88,6 +93,7 @@
     %% Data used for enhanced authentication and
     %% re-authentication. TODOv5: move this to pdict?
     enhanced_auth :: undefined | auth_data(),
+    connect_out_props = #{} :: map(),
 
     %% config
     allow_anonymous = false :: boolean(),
@@ -416,69 +422,61 @@ maybe_initiate_trace(Frame, TraceFun) ->
     | {stop, any(), [binary()]}.
 pre_connect_auth(
     #mqtt5_auth{
-        properties =
-            #{
-                p_authentication_method := AuthMethod,
-                p_authentication_data := _
-            } = Props,
+        properties = #{p_authentication_method := AuthMethod} = Props,
         reason_code = RC
     },
     #state{
-        enhanced_auth = #auth_data{
-            method = AuthMethod,
-            data = ConnectFrame
-        },
-        subscriber_id = SubscriberId,
-        username = UserName
+        enhanced_auth =
+            #auth_data{
+                method = AuthMethod,
+                data = ConnectFrame,
+                phase = initial
+            } = AuthData
     } = State
-) ->
-    FilterProps =
-        fun(M) ->
-            maps:with(
-                [
-                    ?P_AUTHENTICATION_METHOD,
-                    ?P_AUTHENTICATION_DATA,
-                    ?P_REASON_STRING
-                ],
-                M
-            )
-        end,
+) when RC =:= ?M5_CONTINUE_AUTHENTICATION ->
     _ = vmq_metrics:incr({?MQTT5_AUTH_RECEIVED, rc2rcn(RC)}),
-    case plugin_all_till_ok_auth(on_auth_m5, [UserName, SubscriberId, Props], State) of
-        {ok, #{
-            reason_code := ?SUCCESS,
-            properties := #{?P_AUTHENTICATION_METHOD := AuthMethod} = Res
-        }} ->
+    Context = enhanced_auth_context(
+        initial_authentication, continue_authentication, Props, AuthData, State
+    ),
+    {AuthResponse, SelectedAuthData} = invoke_enhanced_auth(
+        on_auth_m5, Context, AuthData, State
+    ),
+    case AuthResponse of
+        {ok, #{reason_code := ?SUCCESS} = Res} ->
             %% we're done with enhanced auth on connect.
-            NewAuthData = #auth_data{method = AuthMethod},
-            check_connect(
+            NewAuthData = #auth_data{method = AuthMethod, phase = authenticated},
+            check_enhanced_connect(
                 ConnectFrame,
-                FilterProps(Res),
+                auth_result_properties(AuthMethod, Res),
+                Res,
                 State#state{enhanced_auth = NewAuthData}
             );
-        {ok, #{
-            reason_code := ?CONTINUE_AUTHENTICATION,
-            properties := #{?P_AUTHENTICATION_METHOD := AuthMethod} = Res
-        }} ->
+        {ok, #{reason_code := ?CONTINUE_AUTHENTICATION} = Res} ->
             _ = vmq_metrics:incr({?MQTT5_AUTH_SENT, ?CONTINUE_AUTHENTICATION}),
             Frame = #mqtt5_auth{
                 reason_code = ?M5_CONTINUE_AUTHENTICATION,
-                properties = FilterProps(Res)
+                properties = auth_result_properties(AuthMethod, Res)
             },
-            {pre_connect_auth, State, [serialise_frame(Frame)]};
+            {pre_connect_auth,
+                State#state{enhanced_auth = continue_auth_data(SelectedAuthData, Res)}, [
+                    serialise_frame(Frame)
+                ]};
         {error, #{reason_code := RCN} = Res} ->
-            Props0 = maps:with([?P_REASON_STRING], maps:get(properties, Res, #{})),
+            Props0 = auth_error_properties(Res),
             ?LOG_WARNING(
                 "can't continue enhanced auth with client ~p due to ~p",
                 [State#state.subscriber_id, RCN]
             ),
-            terminate(RCN, Props0, State);
-        {error, Reason} = E ->
+            connack_terminate(RCN, Props0, State);
+        {error, Reason} ->
             ?LOG_WARNING(
                 "can't continue enhanced auth with client ~p due to ~p",
                 [State#state.subscriber_id, Reason]
             ),
-            terminate(E, State)
+            connack_terminate(?IMPL_SPECIFIC_ERROR, State);
+        _Other ->
+            ?LOG_WARNING("invalid on_auth_m5 response", []),
+            connack_terminate(?IMPL_SPECIFIC_ERROR, State)
     end;
 pre_connect_auth(
     #mqtt5_disconnect{
@@ -490,7 +488,7 @@ pre_connect_auth(
     _ = vmq_metrics:incr({?MQTT5_DISCONNECT_RECEIVED, disconnect_rc2rcn(RC)}),
     terminate_by_client(RC, Properties, State);
 pre_connect_auth(_, State) ->
-    terminate(?PROTOCOL_ERROR, State).
+    connack_terminate(?PROTOCOL_ERROR, State).
 
 -spec connected(mqtt5_frame(), state()) ->
     {state(), [binary()]}
@@ -809,68 +807,78 @@ connected(
         reason_code = RC
     },
     #state{
-        enhanced_auth = #auth_data{method = AuthMethod},
-        subscriber_id = SubscriberId,
-        username = UserName
+        enhanced_auth = #auth_data{method = AuthMethod, phase = Phase} = CurrentAuthData
     } = State
-) ->
-    FilterProps =
-        fun(M) ->
-            maps:with(
-                [
-                    ?P_AUTHENTICATION_METHOD,
-                    ?P_AUTHENTICATION_DATA,
-                    ?P_REASON_STRING
-                ],
-                M
-            )
-        end,
+) when
+    (Phase =:= authenticated andalso RC =:= ?M5_REAUTHENTICATE) orelse
+        (Phase =:= reauthenticating andalso RC =:= ?M5_CONTINUE_AUTHENTICATION)
+->
     _ = vmq_metrics:incr({?MQTT5_AUTH_RECEIVED, rc2rcn(RC)}),
-    case plugin_all_till_ok_auth(on_auth_m5, [UserName, SubscriberId, Props], State) of
-        {ok, #{
-            reason_code := ?SUCCESS,
-            properties :=
-                #{?P_AUTHENTICATION_METHOD := AuthMethod} = Res
-        }} ->
+    {Stage, AuthData} =
+        case Phase of
+            authenticated ->
+                {reauthenticate, new_auth_exchange(AuthMethod, reauthenticating, undefined)};
+            reauthenticating ->
+                {continue_authentication, CurrentAuthData}
+        end,
+    Context = enhanced_auth_context(reauthentication, Stage, Props, AuthData, State),
+    {AuthResponse, SelectedAuthData} = invoke_enhanced_auth(
+        on_reauth_m5, Context, AuthData, State
+    ),
+    case AuthResponse of
+        {ok, #{reason_code := ?SUCCESS} = Res} ->
+            _ = vmq_metrics:incr({?MQTT5_AUTH_SENT, ?SUCCESS}),
             Frame = #mqtt5_auth{
                 reason_code = ?M5_SUCCESS,
-                properties = FilterProps(Res)
+                properties = auth_result_properties(AuthMethod, Res)
             },
-            {State, [serialise_frame(Frame)]};
-        {ok, #{
-            reason_code := ?CONTINUE_AUTHENTICATION,
-            properties :=
-                #{?P_AUTHENTICATION_METHOD := AuthMethod} = Res
-        }} ->
+            {
+                State#state{
+                    enhanced_auth = #auth_data{
+                        method = AuthMethod, phase = authenticated
+                    }
+                },
+                [serialise_frame(Frame)]
+            };
+        {ok, #{reason_code := ?CONTINUE_AUTHENTICATION} = Res} ->
             _ = vmq_metrics:incr({?MQTT5_AUTH_SENT, ?CONTINUE_AUTHENTICATION}),
             Frame = #mqtt5_auth{
                 reason_code = ?M5_CONTINUE_AUTHENTICATION,
-                properties = FilterProps(Res)
+                properties = auth_result_properties(AuthMethod, Res)
             },
-            {State, [serialise_frame(Frame)]};
+            {
+                State#state{enhanced_auth = continue_auth_data(SelectedAuthData, Res)},
+                [serialise_frame(Frame)]
+            };
         {error, #{reason_code := RCN} = Res} ->
-            Props0 = maps:with([?P_REASON_STRING], maps:get(properties, Res, #{})),
+            Props0 = auth_error_properties(Res),
             ?LOG_WARNING(
                 "can't continue enhanced auth with client ~p due to ~p",
                 [State#state.subscriber_id, RCN]
             ),
             terminate(RCN, Props0, State);
-        {error, Reason} = E ->
+        {error, Reason} ->
             ?LOG_WARNING(
                 "can't continue enhanced auth with client ~p due to ~p",
                 [State#state.subscriber_id, Reason]
             ),
-            terminate(E, State)
+            terminate(?IMPL_SPECIFIC_ERROR, State);
+        _Other ->
+            ?LOG_WARNING("invalid on_reauth_m5 response", []),
+            terminate(?IMPL_SPECIFIC_ERROR, State)
     end;
 connected(
     #mqtt5_auth{
-        properties = #{p_authentication_method := GotAuthMethod},
+        properties = #{p_authentication_method := _GotAuthMethod},
         reason_code = RC
     },
-    #state{enhanced_auth = #auth_data{method = _WantAuthMethod}} = State
+    #state{enhanced_auth = #auth_data{}} = State
 ) ->
-    _ = vmq_metrics:incr({?MQTT5_AUTH_RECEIVED, rc2rcn(RC)}),
-    terminate({error, {wrong_auth_method, GotAuthMethod}}, State);
+    _ = vmq_metrics:incr({?MQTT5_AUTH_RECEIVED, safe_rc2rcn(RC)}),
+    terminate(?PROTOCOL_ERROR, State);
+connected(#mqtt5_auth{reason_code = RC}, State) ->
+    _ = vmq_metrics:incr({?MQTT5_AUTH_RECEIVED, safe_rc2rcn(RC)}),
+    terminate(?PROTOCOL_ERROR, State);
 connected(#mqtt5_pingreq{}, State) ->
     _ = vmq_metrics:incr(?MQTT5_PINGREQ_RECEIVED),
     Frame = #mqtt5_pingresp{},
@@ -1044,49 +1052,44 @@ terminate_reason(Reason) ->
 %%% internal
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
-check_enhanced_auth(
+check_enhanced_auth(Frame0, State0) ->
+    case prepare_connect_identity(Frame0, State0) of
+        {ok, Frame, State} ->
+            check_enhanced_auth_prepared(Frame, State);
+        {error, ReasonCodeName, State} ->
+            connack_terminate(ReasonCodeName, State)
+    end.
+
+check_enhanced_auth_prepared(
     #mqtt5_connect{properties = #{?P_AUTHENTICATION_METHOD := AuthMethod} = Props} = Frame0,
-    #state{
-        subscriber_id = SubscriberId,
-        username = UserName
-    } = State
+    State
 ) ->
-    FilterProps =
-        fun(M) ->
-            maps:with(
-                [
-                    ?P_AUTHENTICATION_METHOD,
-                    ?P_AUTHENTICATION_DATA,
-                    ?P_REASON_STRING
-                ],
-                M
-            )
-        end,
-    case plugin_all_till_ok_auth(on_auth_m5, [UserName, SubscriberId, Props], State) of
-        {ok, #{
-            reason_code := ?SUCCESS,
-            properties :=
-                #{?P_AUTHENTICATION_METHOD := AuthMethod} = Res
-        }} ->
-            EnhancedAuth = #auth_data{method = AuthMethod},
-            check_connect(Frame0, FilterProps(Res), State#state{enhanced_auth = EnhancedAuth});
-        {ok, #{
-            reason_code := ?CONTINUE_AUTHENTICATION,
-            properties :=
-                #{?P_AUTHENTICATION_METHOD := AuthMethod} = Res
-        }} ->
-            EnhancedAuth = #auth_data{
-                method = AuthMethod,
-                data = Frame0
-            },
+    AuthData = new_auth_exchange(AuthMethod, initial, Frame0),
+    Context = enhanced_auth_context(initial_authentication, connect, Props, AuthData, State),
+    {AuthResponse, SelectedAuthData} = invoke_enhanced_auth(
+        on_auth_m5, Context, AuthData, State
+    ),
+    case AuthResponse of
+        {ok, #{reason_code := ?SUCCESS} = Res} ->
+            EnhancedAuth = #auth_data{method = AuthMethod, phase = authenticated},
+            check_enhanced_connect(
+                Frame0,
+                auth_result_properties(AuthMethod, Res),
+                Res,
+                State#state{enhanced_auth = EnhancedAuth}
+            );
+        {ok, #{reason_code := ?CONTINUE_AUTHENTICATION} = Res} ->
             _ = vmq_metrics:incr({?MQTT5_AUTH_SENT, ?CONTINUE_AUTHENTICATION}),
             Frame1 = #mqtt5_auth{
                 reason_code = ?M5_CONTINUE_AUTHENTICATION,
-                properties = FilterProps(Res)
+                properties = auth_result_properties(AuthMethod, Res)
             },
-            {pre_connect_auth, State#state{enhanced_auth = EnhancedAuth}, [serialise_frame(Frame1)]};
+            {pre_connect_auth,
+                State#state{enhanced_auth = continue_auth_data(SelectedAuthData, Res)}, [
+                    serialise_frame(Frame1)
+                ]};
         {error, #{reason_code := RCN} = Res} ->
-            Props0 = maps:with([?P_REASON_STRING], maps:get(properties, Res, #{})),
+            Props0 = auth_error_properties(Res),
             ?LOG_WARNING(
                 "can't continue enhanced auth with client ~p due to ~p",
                 [State#state.subscriber_id, RCN]
@@ -1097,55 +1100,89 @@ check_enhanced_auth(
                 "can't continue enhanced auth with client ~p due to ~p",
                 [State#state.subscriber_id, Reason]
             ),
-            %% Without a specific reason code we don't send a connack
-            %% message. This leaves this decision if a connack should
-            %% be sent to the plugin developer
-            {stop, normal, []}
+            connack_terminate(?IMPL_SPECIFIC_ERROR, State);
+        Other ->
+            ?LOG_WARNING("invalid on_auth_m5 response ~p", [Other]),
+            connack_terminate(?IMPL_SPECIFIC_ERROR, State)
     end;
-check_enhanced_auth(F, State) ->
+check_enhanced_auth_prepared(F, State) ->
     %% No enhanced authentication
     check_connect(F, #{}, State).
 
 check_connect(#mqtt5_connect{proto_ver = Ver, clean_start = CleanStart} = F, OutProps, State) ->
     CCleanStart = unflag(CleanStart),
-    check_client_id(F, OutProps, State#state{clean_start = CCleanStart, proto_ver = Ver}).
-
-check_client_id(
-    #mqtt5_connect{} = Frame,
-    OutProps,
-    #state{username = {preauth, UserNameFromCert}} = State
-) ->
-    check_client_id(
-        Frame#mqtt5_connect{username = UserNameFromCert},
-        OutProps,
-        State#state{username = UserNameFromCert}
-    );
-check_client_id(
-    #mqtt5_connect{client_id = <<>>, proto_ver = 5} = F,
-    OutProps,
-    State
-) ->
-    RandomClientId = random_client_id(),
-    {MountPoint, _} = State#state.subscriber_id,
-    SubscriberId = {MountPoint, RandomClientId},
     check_user(
-        F#mqtt5_connect{client_id = RandomClientId},
-        OutProps#{p_assigned_client_id => RandomClientId},
-        State#state{subscriber_id = SubscriberId}
-    );
-check_client_id(
-    #mqtt5_connect{client_id = ClientId} = F,
+        F,
+        maps:merge(State#state.connect_out_props, OutProps),
+        State#state{clean_start = CCleanStart, proto_ver = Ver}
+    ).
+
+check_enhanced_connect(
+    #mqtt5_connect{proto_ver = Ver, clean_start = CleanStart, properties = Props} = F,
     OutProps,
-    #state{max_client_id_size = S} = State
-) when
-    byte_size(ClientId) =< S
-->
-    {MountPoint, _} = State#state.subscriber_id,
-    SubscriberId = {MountPoint, ClientId},
-    check_user(F, OutProps, State#state{subscriber_id = SubscriberId});
-check_client_id(#mqtt5_connect{client_id = Id}, _OutProps, State) ->
-    ?LOG_WARNING("invalid client id ~p", [Id]),
-    connack_terminate(?CLIENT_IDENTIFIER_NOT_VALID, State).
+    AuthResult,
+    State0
+) ->
+    State1 = State0#state{
+        clean_start = unflag(CleanStart), proto_ver = Ver
+    },
+    Registration = maps:get(registration, AuthResult, #{}),
+    RegistrationProperties = maps:get(properties, Registration, #{}),
+    {ok, QueueOpts, RegistrationOutProps0, State2} = apply_register_modifiers(
+        Registration, maps:merge(Props, RegistrationProperties), State1
+    ),
+    RegistrationOutProps = maps:merge(RegistrationOutProps0, RegistrationProperties),
+    %% The identity established by authentication is authoritative if a
+    %% registration modifier also contains the legacy username field.
+    State3 = apply_authenticated_principal(AuthResult, State2),
+    SessionExpiryInterval = maps:get(session_expiry_interval, QueueOpts, 0),
+    register_subscriber(
+        F,
+        maps:merge(
+            maps:merge(State3#state.connect_out_props, OutProps), RegistrationOutProps
+        ),
+        QueueOpts,
+        State3#state{
+            session_expiry_interval = SessionExpiryInterval,
+            conn_opts = undefined
+        }
+    ).
+
+apply_authenticated_principal(#{principal := #{username := Username}}, State) ->
+    State#state{username = Username};
+apply_authenticated_principal(_AuthResult, State) ->
+    State.
+
+prepare_connect_identity(
+    #mqtt5_connect{username = ConnectUser} = Frame0,
+    #state{username = StateUser} = State0
+) ->
+    {Frame1, State1} =
+        case StateUser of
+            {preauth, PreAuthUser} ->
+                {Frame0#mqtt5_connect{username = PreAuthUser}, State0#state{username = PreAuthUser}};
+            _ ->
+                {Frame0, State0#state{username = ConnectUser}}
+        end,
+    prepare_connect_client_id(Frame1, State1).
+
+prepare_connect_client_id(
+    #mqtt5_connect{client_id = <<>>, proto_ver = 5} = Frame,
+    #state{subscriber_id = {MountPoint, _}} = State
+) ->
+    ClientId = random_client_id(),
+    {ok, Frame#mqtt5_connect{client_id = ClientId}, State#state{
+        subscriber_id = {MountPoint, ClientId},
+        connect_out_props = #{?P_ASSIGNED_CLIENT_ID => ClientId}
+    }};
+prepare_connect_client_id(
+    #mqtt5_connect{client_id = ClientId} = Frame,
+    #state{subscriber_id = {MountPoint, _}, max_client_id_size = MaxSize} = State
+) when byte_size(ClientId) =< MaxSize ->
+    {ok, Frame, State#state{subscriber_id = {MountPoint, ClientId}}};
+prepare_connect_client_id(#mqtt5_connect{client_id = ClientId}, State) ->
+    ?LOG_WARNING("invalid client id ~p", [ClientId]),
+    {error, ?CLIENT_IDENTIFIER_NOT_VALID, State}.
 
 check_user(
     #mqtt5_connect{username = User, password = Password, properties = Props} = F,
@@ -1467,7 +1504,6 @@ auth_on_register(Password, Props, State) ->
     #state{
         clean_start = CleanStart,
         peer = Peer,
-        cap_settings = CAPSettings,
         subscriber_id = SubscriberId,
         username = User,
         conn_opts = ConnOpts,
@@ -1480,63 +1516,66 @@ auth_on_register(Password, Props, State) ->
     HookArgs = maybe_append_connection_metadata(BasicHookArgs, ConnectionMetadata),
     case plugin_all_till_ok_auth(auth_on_register_m5, HookArgs, State) of
         ok ->
-            {ok, queue_opts([], Props, State), #{}, State};
+            apply_register_modifiers(#{}, Props, State);
         {ok, Args0} ->
-            Args = maps:to_list(Args0),
-            set_sock_opts(prop_val(tcp_opts, Args, [])),
-            ChangedCAPSettings =
-                CAPSettings#cap_settings{
-                    allow_register = ?cap_val(allow_register, Args, CAPSettings),
-                    allow_publish = ?cap_val(allow_publish, Args, CAPSettings),
-                    allow_subscribe = ?cap_val(allow_subscribe, Args, CAPSettings),
-                    allow_unsubscribe = ?cap_val(allow_unsubscribe, Args, CAPSettings)
-                },
-
-            ChangedProps = maps:with(
-                [
-                    ?P_MAX_QOS,
-                    ?P_RETAIN_AVAILABLE,
-                    ?P_WILDCARD_SUBS_AVAILABLE,
-                    ?P_SUB_IDS_AVAILABLE,
-                    ?P_SHARED_SUBS_AVAILABLE,
-                    ?P_RESPONSE_INFO
-                ],
-                maps:get(properties, Args0, #{})
-            ),
-            %% for efficiency reason the max_message_size isn't kept in the state
-            set_max_incoming_msg_size(prop_val(max_message_size, Args, max_incoming_msg_size())),
-            set_maxlifetime_timer(prop_val(max_connection_lifetime, Args, 0)),
-
-            set_max_outgoing_msg_size(prop_val(max_packet_size, Args, max_outgoing_msg_size())),
-            set_request_problem_information(
-                prop_val(request_problem_info, Args, request_problem_information())
-            ),
-
-            ChangedState = State#state{
-                subscriber_id = ?state_val(subscriber_id, Args, State),
-                username = ?state_val(username, Args, State),
-                clean_start = ?state_val(clean_start, Args, State),
-                session_expiry_interval = ?state_val(session_expiry_interval, Args, State),
-                reg_view = ?state_val(reg_view, Args, State),
-                max_message_rate = ?state_val(max_message_rate, Args, State),
-                fc_receive_max_broker = ?state_val(fc_receive_max_broker, Args, State),
-                % we're not allowed to have a larger receive_max_client than the one
-                % provided by the client (which is already stored in fc_receive_max_client).
-                fc_receive_max_client = min(
-                    State#state.fc_receive_max_client,
-                    ?state_val(fc_receive_max_client, Args, State)
-                ),
-                shared_subscription_policy = ?state_val(shared_subscription_policy, Args, State),
-                upgrade_qos = ?state_val(upgrade_qos, Args, State),
-                topic_alias_max = ?state_val(topic_alias_max, Args, State),
-                topic_aliases_in = ?state_val(topic_aliases_in, Args, State),
-                cap_settings = ChangedCAPSettings
-            },
-            {ok, queue_opts(Args, maps:merge(Props, ChangedProps), ChangedState), ChangedProps,
-                ChangedState};
+            apply_register_modifiers(Args0, Props, State);
         {error, Reason} ->
             {error, Reason}
     end.
+
+apply_register_modifiers(Args0, Props, #state{cap_settings = CAPSettings} = State) ->
+    Args = maps:to_list(Args0),
+    set_sock_opts(prop_val(tcp_opts, Args, [])),
+    ChangedCAPSettings =
+        CAPSettings#cap_settings{
+            allow_register = ?cap_val(allow_register, Args, CAPSettings),
+            allow_publish = ?cap_val(allow_publish, Args, CAPSettings),
+            allow_subscribe = ?cap_val(allow_subscribe, Args, CAPSettings),
+            allow_unsubscribe = ?cap_val(allow_unsubscribe, Args, CAPSettings)
+        },
+
+    ChangedProps = maps:with(
+        [
+            ?P_MAX_QOS,
+            ?P_RETAIN_AVAILABLE,
+            ?P_WILDCARD_SUBS_AVAILABLE,
+            ?P_SUB_IDS_AVAILABLE,
+            ?P_SHARED_SUBS_AVAILABLE,
+            ?P_RESPONSE_INFO
+        ],
+        maps:get(properties, Args0, #{})
+    ),
+    %% for efficiency reason the max_message_size isn't kept in the state
+    set_max_incoming_msg_size(prop_val(max_message_size, Args, max_incoming_msg_size())),
+    set_maxlifetime_timer(prop_val(max_connection_lifetime, Args, 0)),
+
+    set_max_outgoing_msg_size(prop_val(max_packet_size, Args, max_outgoing_msg_size())),
+    set_request_problem_information(
+        prop_val(request_problem_info, Args, request_problem_information())
+    ),
+
+    ChangedState = State#state{
+        subscriber_id = ?state_val(subscriber_id, Args, State),
+        username = ?state_val(username, Args, State),
+        clean_start = ?state_val(clean_start, Args, State),
+        session_expiry_interval = ?state_val(session_expiry_interval, Args, State),
+        reg_view = ?state_val(reg_view, Args, State),
+        max_message_rate = ?state_val(max_message_rate, Args, State),
+        fc_receive_max_broker = ?state_val(fc_receive_max_broker, Args, State),
+        % we're not allowed to have a larger receive_max_client than the one
+        % provided by the client (which is already stored in fc_receive_max_client).
+        fc_receive_max_client = min(
+            State#state.fc_receive_max_client,
+            ?state_val(fc_receive_max_client, Args, State)
+        ),
+        shared_subscription_policy = ?state_val(shared_subscription_policy, Args, State),
+        upgrade_qos = ?state_val(upgrade_qos, Args, State),
+        topic_alias_max = ?state_val(topic_alias_max, Args, State),
+        topic_aliases_in = ?state_val(topic_aliases_in, Args, State),
+        cap_settings = ChangedCAPSettings
+    },
+    {ok, queue_opts(Args, maps:merge(Props, ChangedProps), ChangedState), ChangedProps,
+        ChangedState}.
 
 set_sock_opts(Opts) ->
     self() ! {set_sock_opts, Opts}.
@@ -2590,6 +2629,13 @@ disconnect_rc2rcn(RC) ->
         error:function_clause -> ?PROTOCOL_ERROR
     end.
 
+safe_rc2rcn(RC) ->
+    try rc2rcn(RC) of
+        RCN -> RCN
+    catch
+        error:function_clause -> ?PROTOCOL_ERROR
+    end.
+
 -spec rcn2rc(reason_code_name()) -> reason_code().
 rcn2rc(RCN) ->
     vmq_parser_mqtt5:rcn2rc(RCN).
@@ -2605,6 +2651,248 @@ set_defopt(Key, Default, Map) ->
         NonDefault ->
             maps:put(Key, NonDefault, Map)
     end.
+
+new_auth_exchange(Method, Phase, Data) ->
+    #auth_data{
+        method = Method,
+        data = Data,
+        phase = Phase,
+        exchange_id = crypto:strong_rand_bytes(16)
+    }.
+
+continue_auth_data(AuthData, Result) ->
+    AuthData#auth_data{
+        round = AuthData#auth_data.round + 1,
+        plugin_state = maps:get(plugin_state, Result, undefined)
+    }.
+
+enhanced_auth_context(Flow, Stage, Properties, AuthData, State) ->
+    Context0 = #{
+        version => 1,
+        exchange => #{
+            id => AuthData#auth_data.exchange_id,
+            flow => Flow,
+            stage => Stage,
+            round => AuthData#auth_data.round
+        },
+        client => #{
+            subscriber_id => State#state.subscriber_id,
+            username => State#state.username
+        },
+        connection => #{
+            peer => State#state.peer,
+            listener_addr => State#state.listener_addr,
+            listener_port => State#state.listener_port,
+            listener_type => State#state.listener_type,
+            conn_opts => State#state.conn_opts
+        },
+        mqtt => #{
+            method => AuthData#auth_data.method,
+            properties => Properties
+        }
+    },
+    case AuthData#auth_data.plugin_state of
+        undefined -> Context0;
+        PluginState -> Context0#{plugin_state => PluginState}
+    end.
+
+auth_result_properties(AuthMethod, Result) ->
+    optional_auth_properties(
+        Result,
+        #{?P_AUTHENTICATION_METHOD => AuthMethod},
+        [
+            {authentication_data, ?P_AUTHENTICATION_DATA},
+            {reason_string, ?P_REASON_STRING},
+            {user_properties, ?P_USER_PROPERTY}
+        ]
+    ).
+
+auth_error_properties(Result) ->
+    optional_auth_properties(
+        Result,
+        #{},
+        [
+            {reason_string, ?P_REASON_STRING},
+            {user_properties, ?P_USER_PROPERTY}
+        ]
+    ).
+
+optional_auth_properties(Result, Properties0, ResultProperties) ->
+    lists:foldl(
+        fun({ResultKey, PropertyKey}, Properties) ->
+            case maps:find(ResultKey, Result) of
+                {ok, Value} -> Properties#{PropertyKey => Value};
+                error -> Properties
+            end
+        end,
+        Properties0,
+        ResultProperties
+    ).
+
+invoke_enhanced_auth(Hook, Context, #auth_data{owner = undefined} = AuthData, State) ->
+    case plugin_all_till_ok_auth_with_owner(Hook, [Context], State) of
+        {selected, Owner, Response0} ->
+            Response = validate_enhanced_auth_response(Hook, Context, Response0),
+            {Response, AuthData#auth_data{owner = Owner}};
+        Response ->
+            {Response, AuthData}
+    end;
+invoke_enhanced_auth(Hook, Context, #auth_data{owner = Owner} = AuthData, _State) ->
+    case vmq_plugin_helper:owner_active(Hook, Owner, 1) of
+        true ->
+            case vmq_plugin_helper:call_owner(Owner, [Context]) of
+                next ->
+                    {{error, pinned_plugin_returned_next}, AuthData};
+                Response0 ->
+                    Response = validate_enhanced_auth_response(Hook, Context, Response0),
+                    {Response, AuthData}
+            end;
+        false ->
+            {{error, pinned_plugin_disappeared}, AuthData}
+    end.
+
+validate_enhanced_auth_response(Hook, Context, {ok, Result}) when is_map(Result) ->
+    AuthenticationResult = maps:without([principal, registration], Result),
+    case vmq_plugin_util:check_modifiers(Hook, AuthenticationResult) of
+        #{reason_code := ReasonCode} = ValidResult when
+            ReasonCode =:= ?SUCCESS; ReasonCode =:= ?CONTINUE_AUTHENTICATION
+        ->
+            validate_enhanced_auth_success_fields(Context, ReasonCode, Result, ValidResult);
+        _ ->
+            {error, invalid_modifiers}
+    end;
+validate_enhanced_auth_response(_Hook, _Context, {ok, _}) ->
+    {error, invalid_modifiers};
+validate_enhanced_auth_response(Hook, _Context, {error, #{reason_code := ReasonCode} = Error}) ->
+    OptionalError = maps:remove(reason_code, Error),
+    case maps:keys(OptionalError) -- [reason_string, user_properties] of
+        [] ->
+            ValidationInput = OptionalError#{reason_code => ?SUCCESS},
+            validate_enhanced_auth_error(Hook, ReasonCode, ValidationInput);
+        _ ->
+            {error, invalid_auth_error}
+    end;
+validate_enhanced_auth_response(_Hook, _Context, Response) ->
+    Response.
+
+validate_enhanced_auth_success_fields(
+    #{exchange := #{flow := initial_authentication}},
+    ?SUCCESS,
+    Result,
+    ValidResult
+) ->
+    case maps:is_key(plugin_state, Result) of
+        true ->
+            {error, invalid_modifiers};
+        false ->
+            case validate_initial_auth_success_fields(Result) of
+                {ok, InitialFields} -> {ok, maps:merge(ValidResult, InitialFields)};
+                error -> {error, invalid_modifiers}
+            end
+    end;
+validate_enhanced_auth_success_fields(_Context, ReasonCode, Result, ValidResult) ->
+    case
+        maps:is_key(principal, Result) orelse
+            maps:is_key(registration, Result) orelse
+            (ReasonCode =:= ?SUCCESS andalso maps:is_key(plugin_state, Result))
+    of
+        true -> {error, invalid_modifiers};
+        false -> {ok, ValidResult}
+    end.
+
+validate_initial_auth_success_fields(Result) ->
+    case validate_auth_principal(maps:find(principal, Result)) of
+        {ok, PrincipalFields} ->
+            case validate_auth_registration(maps:find(registration, Result)) of
+                {ok, RegistrationFields} ->
+                    {ok, maps:merge(PrincipalFields, RegistrationFields)};
+                error ->
+                    error
+            end;
+        error ->
+            error
+    end.
+
+validate_auth_principal(error) ->
+    {ok, #{}};
+validate_auth_principal({ok, #{username := Username} = Principal}) when
+    is_binary(Username), map_size(Principal) =:= 1
+->
+    {ok, #{principal => Principal}};
+validate_auth_principal({ok, _}) ->
+    error.
+
+validate_auth_registration(error) ->
+    {ok, #{}};
+validate_auth_registration({ok, Registration}) when is_map(Registration) ->
+    case vmq_plugin_util:check_modifiers(enhanced_auth_m5_registration, Registration) of
+        ValidRegistration when is_map(ValidRegistration) ->
+            {ok, #{registration => ValidRegistration}};
+        _ ->
+            error
+    end;
+validate_auth_registration({ok, _}) ->
+    error.
+
+validate_enhanced_auth_error(Hook, ReasonCode, ValidationInput) ->
+    case vmq_plugin_util:check_modifiers(Hook, ValidationInput) of
+        #{reason_code := ?SUCCESS} = Validated ->
+            case is_auth_error_reason_code(ReasonCode) of
+                true ->
+                    ValidatedError = maps:remove(reason_code, Validated),
+                    {error, ValidatedError#{reason_code => ReasonCode}};
+                false ->
+                    {error, invalid_auth_reason_code}
+            end;
+        _ ->
+            {error, invalid_auth_error}
+    end.
+
+is_auth_error_reason_code(ReasonCode) ->
+    lists:member(ReasonCode, [
+        ?UNSPECIFIED_ERROR,
+        ?MALFORMED_PACKET,
+        ?PROTOCOL_ERROR,
+        ?IMPL_SPECIFIC_ERROR,
+        ?UNSUPPORTED_PROTOCOL_VERSION,
+        ?CLIENT_IDENTIFIER_NOT_VALID,
+        ?BAD_USERNAME_OR_PASSWORD,
+        ?NOT_AUTHORIZED,
+        ?SERVER_UNAVAILABLE,
+        ?SERVER_BUSY,
+        ?BANNED,
+        ?SERVER_SHUTTING_DOWN,
+        ?BAD_AUTHENTICATION_METHOD,
+        ?KEEP_ALIVE_TIMEOUT,
+        ?SESSION_TAKEN_OVER,
+        ?TOPIC_FILTER_INVALID,
+        ?TOPIC_NAME_INVALID,
+        ?PACKET_ID_IN_USE,
+        ?PACKET_ID_NOT_FOUND,
+        ?RECEIVE_MAX_EXCEEDED,
+        ?TOPIC_ALIAS_INVALID,
+        ?PACKET_TOO_LARGE,
+        ?MESSAGE_RATE_TOO_HIGH,
+        ?QUOTA_EXCEEDED,
+        ?ADMINISTRATIVE_ACTION,
+        ?PAYLOAD_FORMAT_INVALID,
+        ?RETAIN_NOT_SUPPORTED,
+        ?QOS_NOT_SUPPORTED,
+        ?USE_ANOTHER_SERVER,
+        ?SERVER_MOVED,
+        ?SHARED_SUBS_NOT_SUPPORTED,
+        ?CONNECTION_RATE_EXCEEDED,
+        ?MAX_CONNECT_TIME,
+        ?SUBSCRIPTION_IDS_NOT_SUPPORTED,
+        ?WILDCARD_SUBS_NOT_SUPPORTED
+    ]).
+
+plugin_all_till_ok_auth_with_owner(Hook, HookArgs, #state{auth_plugins = undefined}) ->
+    vmq_plugin:all_till_ok_with_owner(Hook, HookArgs);
+plugin_all_till_ok_auth_with_owner(Hook, HookArgs, #state{auth_plugins = Plugins}) ->
+    vmq_plugin:all_till_ok_with_owner(
+        Hook, HookArgs, Plugins, {error, plugin_chain_exhausted}
+    ).
 
 plugin_all_till_ok_auth(Hook, HookArgs, #state{auth_plugins = undefined}) ->
     vmq_plugin:all_till_ok(Hook, HookArgs);

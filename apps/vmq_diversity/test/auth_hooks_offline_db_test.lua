@@ -47,10 +47,7 @@ function on_auth_m5(auth)
     fail_with_offline_db()
     return {
         reason_code = 0,
-        properties = {
-            p_authentication_method = auth.properties.p_authentication_method,
-            p_authentication_data = auth.properties.p_authentication_data
-        }
+        authentication_data = auth.mqtt.properties.p_authentication_data
     }
 end
 

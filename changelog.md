@@ -1,3 +1,4 @@
+- Breaking: Refactor enhanced authentication, with clear hook separation (on_auth_m5, on_reauth_m5).
 - Bugfix: Close a WebSocket connection cleanly when a packet exceeds `max_message_size`, instead of crashing the connection process and closing with 1011 (Internal Error).
 - Spec compliance: Fix QoS 2 duplicate PUBLISH handling after session resume to avoid duplicate onward delivery when a client retransmits with DUP=1.
 - Spec compliance: Publish a pending MQTT 5 delayed Will when Clean Start discards its old session.

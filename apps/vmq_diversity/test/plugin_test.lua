@@ -410,15 +410,43 @@ function on_unsubscribe_m5(usub)
 end
 
 function on_auth_m5(auth)
-   assert(auth.client_id == "allowed-subscriber-id")
-   assert(auth.mountpoint == "")
-   assert(auth.properties)
-   properties = auth.properties
+   assert(auth.version == 1)
+   assert(auth.client.client_id == "allowed-subscriber-id")
+   assert(auth.client.mountpoint == "")
+   properties = auth.mqtt.properties
    assert(properties.p_authentication_method == "AUTH_METHOD")
+   if properties.p_authentication_data == "AUTH_REGISTRATION" then
+      return {
+         reason_code = 0,
+         authentication_data = "AUTH_REGISTERED",
+         principal = {username = "authenticated-diversity-user"},
+         registration = {max_message_size = 2048}
+      }
+   end
+   if properties.p_authentication_data == "AUTH_CONTINUE" or
+      properties.p_authentication_data == "OWNER_START" then
+      return {reason_code = 24, authentication_data = "AUTH_CHALLENGE",
+              plugin_state = {step = "initial"}}
+   end
+   if properties.p_authentication_data == "AUTH_DATA2" or
+      properties.p_authentication_data == "OWNER_FINISH" then
+      assert(auth.plugin_state.step == "initial")
+      return {reason_code = 0, authentication_data = "AUTH_FINAL"}
+   end
    assert(properties.p_authentication_data == "AUTH_DATA0")
-   return {properties =
-              {p_authentication_method = "AUTH_METHOD",
-               p_authentication_data = "AUTH_DATA1"}}
+   return {reason_code = 0, authentication_data = "AUTH_DATA1"}
+end
+
+function on_reauth_m5(auth)
+   assert(auth.exchange.flow == "reauthentication")
+   properties = auth.mqtt.properties
+   if properties.p_authentication_data == "REAUTH_CONTINUE" then
+      return {reason_code = 24, authentication_data = "REAUTH_CHALLENGE",
+              plugin_state = {step = "reauth"}}
+   end
+   assert(properties.p_authentication_data == "REAUTH_DATA2")
+   assert(auth.plugin_state.step == "reauth")
+   return {reason_code = 0, authentication_data = "REAUTH_FINAL"}
 end
 
 hooks = {
@@ -445,4 +473,5 @@ hooks = {
     on_publish_m5 = on_publish_m5,
     on_deliver_m5 = on_deliver_m5,
     on_auth_m5 = on_auth_m5,
+    on_reauth_m5 = on_reauth_m5,
 }
