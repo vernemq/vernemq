@@ -355,8 +355,12 @@ bridge_subscribe(
         {ok, TTopic} ->
             RemoteTopic = add_prefix(validate_prefix(RemotePrefix), TTopic),
             case ClientVersion of
-                mqtt -> gen_mqtt_client:subscribe(Pid, RemoteTopic, QoS);
-                mqttV5 -> gen_mqtt_v5_client:subscribe(Pid, RemoteTopic, QoS)
+                mqtt ->
+                    gen_mqtt_client:subscribe(Pid, RemoteTopic, QoS);
+                mqttV5 ->
+                    gen_mqtt_v5_client:subscribe(Pid, [
+                        {RemoteTopic, {QoS, #{no_local => true}}}
+                    ])
             end,
             bridge_subscribe(
                 Type,
@@ -389,11 +393,7 @@ bridge_subscribe(
     case vmq_topic:validate_topic(subscribe, list_to_binary(Topic)) of
         {ok, TTopic} ->
             LocalTopic = add_prefix(validate_prefix(LocalPrefix), TTopic),
-            LocalTopic0 =
-                case FwdRetain of
-                    true -> {LocalTopic, #{rap => true}};
-                    _ -> LocalTopic
-                end,
+            LocalTopic0 = {LocalTopic, #{no_local => true, rap => FwdRetain}},
             {ok, _} = SubscribeFun(LocalTopic0),
             bridge_subscribe(
                 Type,
@@ -429,8 +429,12 @@ bridge_subscribe(
                 remote ->
                     RemoteTopic = add_prefix(validate_prefix(RemotePrefix), TTopic),
                     case ClientVersion of
-                        mqtt -> gen_mqtt_v5_client:subscribe(Pid, RemoteTopic, QoS);
-                        mqttV5 -> gen_mqtt_v5_client:subscribe(Pid, RemoteTopic, QoS)
+                        mqtt ->
+                            gen_mqtt_client:subscribe(Pid, RemoteTopic, QoS);
+                        mqttV5 ->
+                            gen_mqtt_v5_client:subscribe(Pid, [
+                                {RemoteTopic, {QoS, #{no_local => true}}}
+                            ])
                     end,
                     bridge_subscribe(
                         Type,
@@ -447,11 +451,7 @@ bridge_subscribe(
                     );
                 local ->
                     LocalTopic = add_prefix(validate_prefix(LocalPrefix), TTopic),
-                    LocalTopic0 =
-                        case FwdRetain of
-                            true -> {LocalTopic, #{rap => true}};
-                            _ -> LocalTopic
-                        end,
+                    LocalTopic0 = {LocalTopic, #{no_local => true, rap => FwdRetain}},
                     {ok, _} = SubscribeFun(LocalTopic0),
                     bridge_subscribe(
                         Type,

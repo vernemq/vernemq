@@ -310,14 +310,16 @@ waiting_for_connack(_Event, State) ->
 convert_topics(Topics) ->
     [convert_topic(T) || T <- Topics].
 
-convert_topic({Parts, QoS}) ->
+convert_topic({Parts, QoS}) when is_integer(QoS) ->
+    convert_topic({Parts, {QoS, #{}}});
+convert_topic({Parts, {QoS, Opts}}) when is_integer(QoS), is_map(Opts) ->
     Topic = iolist_to_binary(intersperse(Parts, <<"/">>)),
     #mqtt5_subscribe_topic{
         topic = Topic,
         qos = QoS,
-        no_local = false,
-        rap = false,
-        retain_handling = send_retain
+        no_local = maps:get(no_local, Opts, false),
+        rap = maps:get(rap, Opts, false),
+        retain_handling = maps:get(retain_handling, Opts, send_retain)
     }.
 
 intersperse([], _) -> [];
