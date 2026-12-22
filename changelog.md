@@ -1,3 +1,4 @@
+- Bugfix: `vmq-admin session show` and `vmq-admin retain show` can now filter text fields such as `topic`, `payload` and `mountpoint` by a value that is a number, e.g. `--topic=909`. Such a filter matched nothing, and `retain show --topic=909` never returned.
 - Spec compliance: Reject an MQTT 5 SUBSCRIBE containing more than one Subscription Identifier with a Protocol Error DISCONNECT instead of silently discarding the identifiers.
 - Enhancement: Add ChaCha20-Poly1305 and DHE-RSA AES-GCM cipher suites, plus DHE-PSK AES-GCM when PSK is enabled.
 - Bugfix: Start configured listeners after plugins are loaded so per-listener authentication and authorization plugin chains work from static config.
