@@ -2452,6 +2452,7 @@ frame_error_rcn('no_+_allowed_in_word') -> ?TOPIC_FILTER_INVALID;
 frame_error_rcn('no_#_allowed_in_word') -> ?TOPIC_FILTER_INVALID;
 frame_error_rcn('no_+_allowed_in_publish') -> ?TOPIC_NAME_INVALID;
 frame_error_rcn('no_#_allowed_in_publish') -> ?TOPIC_NAME_INVALID;
+frame_error_rcn(duplicate_subscription_id) -> ?PROTOCOL_ERROR;
 frame_error_rcn(_) -> ?MALFORMED_PACKET.
 
 msg_expiration(#{p_message_expiry_interval := ExpireAfter}) ->
@@ -2469,10 +2470,10 @@ maybe_add_topic_alias_max(Props, #state{topic_alias_max = 0}) ->
 maybe_add_topic_alias_max(Props, #state{topic_alias_max = Max}) ->
     Props#{p_topic_alias_max => Max}.
 
-maybe_get_topic_alias_max(#{p_topic_alias_max := Max}, ConfigMax) when Max > 0 ->
-    min(Max, ConfigMax);
-maybe_get_topic_alias_max(_, ConfigMax) ->
-    ConfigMax.
+maybe_get_topic_alias_max(#{p_topic_alias_max := ClientMax}, ConfigMax) ->
+    min(ClientMax, ConfigMax);
+maybe_get_topic_alias_max(_, _ConfigMax) ->
+    0.
 
 maybe_set_receive_maximum(Props, ?FC_RECEIVE_MAX) ->
     Props;
@@ -2550,6 +2551,8 @@ filter_outgoing_pub_props(#vmq_msg{properties = Props} = Msg) ->
 
 get_sub_id(#{p_subscription_id := [SubId]}) ->
     SubId;
+get_sub_id(#{p_subscription_id := SubIds}) ->
+    error({invalid_subscription_ids, SubIds});
 get_sub_id(_) ->
     undefined.
 
@@ -2620,6 +2623,13 @@ peertoa({_IP, _Port} = Peer) ->
     vmq_mqtt_fsm_util:peertoa(Peer).
 
 -ifdef(TEST).
+topic_alias_max_out_test() ->
+    ?assertEqual(0, maybe_get_topic_alias_max(#{}, 10)),
+    ?assertEqual(0, maybe_get_topic_alias_max(#{p_topic_alias_max => 0}, 10)),
+    ?assertEqual(3, maybe_get_topic_alias_max(#{p_topic_alias_max => 3}, 10)),
+    ?assertEqual(3, maybe_get_topic_alias_max(#{p_topic_alias_max => 10}, 3)),
+    ?assertEqual(0, maybe_get_topic_alias_max(#{p_topic_alias_max => 10}, 0)).
+
 auth_on_subscribe_modifiers_filters_rejected_topics_test() ->
     User = <<"user">>,
     SubscriberId = {[], <<"client">>},

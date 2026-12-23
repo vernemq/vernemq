@@ -2702,16 +2702,20 @@
           lists:keysort(1, Plugins)
   end}.
 
-%% @doc Specifies the maximum incoming topic alias range on the broker for each
-%% client. A value of 0 means topic aliases are not allowed.
+%% @doc Specifies the maximum number of Topic Aliases a client may use when
+%% sending PUBLISH packets to the broker (client to broker). The broker
+%% advertises this limit to the client in CONNACK. A value of 0 means clients
+%% are not allowed to send Topic Aliases.
 {mapping, "topic_alias_max_client", "vmq_server.topic_alias_max_client", [
                                                                           {default, 0},
                                                                           {datatype, integer},
                                                                           hidden
                                                                          ]}.
 
-%% @doc Specifies the maximum outgoing topic alias range on the broker for each
-%% client. A value of 0 means topic aliases are not allowed.
+%% @doc Specifies the maximum number of Topic Aliases the broker may use when
+%% sending PUBLISH packets to a client (broker to client). The effective maximum
+%% is the lower of this value and the Topic Alias Maximum advertised by the
+%% client in CONNECT. A value of 0 means the broker does not send Topic Aliases.
 {mapping, "topic_alias_max_broker", "vmq_server.topic_alias_max_broker", [
                                                                           {default, 0},
                                                                           {datatype, integer},

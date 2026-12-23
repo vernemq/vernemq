@@ -41,6 +41,7 @@ all() ->
      parse_unparse_auth_test,
      no_null_char_in_client,
      subscribe_invalid_wildcard_in_word,
+     duplicate_subscription_id_is_rejected,
      will_qos_3_is_rejected].
 
 parse_unparse_tests(_Config) ->
@@ -296,6 +297,24 @@ subscribe_invalid_wildcard_in_word(_Config) ->
     %% Same handling applies to UNSUBSCRIBE topic filters.
     Unsub = vmq_parser_mqtt5:gen_unsubscribe(125, [<<"sport/tennis+">>], #{}),
     {{error, 'no_+_allowed_in_word'}, <<>>} = vmq_parser_mqtt5:parse(Unsub).
+
+duplicate_subscription_id_is_rejected(_Config) ->
+    %% It is a Protocol Error to include the Subscription Identifier more
+    %% than once in a SUBSCRIBE packet (MQTT 5.0 section 3.8.2.1.2).
+    Topic = #mqtt5_subscribe_topic{topic = <<"duplicate/subscription/id">>, qos = 0,
+                                   no_local = false, rap = false,
+                                   retain_handling = send_retain},
+    Subscribe = vmq_parser_mqtt5:gen_subscribe(
+                  126, [Topic], #{p_subscription_id => [42, 43]}),
+    {{error, duplicate_subscription_id}, <<>>} = vmq_parser_mqtt5:parse(Subscribe),
+
+    %% Multiple Subscription Identifiers remain valid in a PUBLISH packet.
+    Publish = vmq_parser_mqtt5:gen_publish(
+                <<"duplicate/subscription/id">>, 0, <<"payload">>,
+                [{properties, #{p_subscription_id => [42, 43]}}]),
+    {#mqtt5_publish{properties = #{p_subscription_id := PublishIds}}, <<>>} =
+        vmq_parser_mqtt5:parse(Publish),
+    [42, 43] = lists:sort(PublishIds).
 
 parse_unparse_property(Property) ->
     Encoded = enc_property_(Property),

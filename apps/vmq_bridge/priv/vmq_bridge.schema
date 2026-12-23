@@ -228,7 +228,8 @@
 
 %% @doc If try_private is enabled, the bridge will attempt to indicate to the 
 %% remote broker that it is a bridge not an ordinary client. 
-%% Note that loop detection for bridges is not yet implemented. 
+%% Messages imported by a bridge are not exported through that same bridge
+%% again. Arbitrary loops involving multiple bridge connections are not detected.
 {mapping, "vmq_bridge.tcp.$name.try_private", "vmq_bridge.config", [
                                                                 {datatype, flag},
                                                                 {default, on},
