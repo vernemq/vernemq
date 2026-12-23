@@ -113,6 +113,7 @@ groups() ->
                    publish_c2b_topic_alias,
                    publish_c2b_invalid_topic_alias,
                    publish_b2c_topic_alias,
+                   publish_b2c_topic_alias_respects_client_max,
                    forward_properties,
                    not_allowed_properties,
                    max_packet_size,
@@ -1289,6 +1290,48 @@ publish_b2c_topic_alias(Config) ->
     ok = gen_tcp:close(PubSocket),
     ok = gen_tcp:close(SubSocket),
 
+    disable_on_publish(),
+    disable_on_subscribe(),
+    ok.
+
+publish_b2c_topic_alias_respects_client_max(Config) ->
+    enable_on_publish(),
+    enable_on_subscribe(),
+    {ok, _} = vmq_server_cmd:set_config(topic_alias_max_broker, 3),
+
+    PubClientId = vmq_cth:ustr(Config) ++ "-pub",
+    PubConnect = packetv5:gen_connect(PubClientId, [{keepalive, 60}]),
+    Connack = packetv5:gen_connack(0, ?M5_CONNACK_ACCEPT, #{}),
+    {ok, PubSocket} = packetv5:do_client_connect(PubConnect, Connack, []),
+    BaseTopic = list_to_binary(vmq_cth:utopic(Config)),
+
+    Cases = [
+        {absent, [{keepalive, 60}]},
+        {zero, [{keepalive, 60}, {properties, #{p_topic_alias_max => 0}}]}
+    ],
+    lists:foreach(
+      fun({Name, ConnectOpts}) ->
+              Suffix = atom_to_binary(Name, utf8),
+              Topic = <<BaseTopic/binary, "/", Suffix/binary>>,
+              SubClientId = vmq_cth:ustr(Config) ++ "-sub-" ++ atom_to_list(Name),
+              SubConnect = packetv5:gen_connect(SubClientId, ConnectOpts),
+              {ok, SubSocket} = packetv5:do_client_connect(SubConnect, Connack, []),
+              Subscribe = packetv5:gen_subscribe(77, [packetv5:gen_subtopic(Topic, 0)], #{}),
+              ok = gen_tcp:send(SubSocket, Subscribe),
+              ok = packetv5:expect_frame(SubSocket, packetv5:gen_suback(77, [0], #{})),
+
+              lists:foreach(
+                fun(Payload) ->
+                        Publish = packetv5:gen_publish(Topic, 0, Payload, []),
+                        ok = gen_tcp:send(PubSocket, Publish),
+                        ok = packetv5:expect_frame(SubSocket, Publish)
+                end,
+                [<<"first">>, <<"second">>]),
+              ok = gen_tcp:close(SubSocket)
+      end,
+      Cases),
+
+    ok = gen_tcp:close(PubSocket),
     disable_on_publish(),
     disable_on_subscribe(),
     ok.
