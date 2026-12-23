@@ -53,6 +53,8 @@ ciphers(Opts) ->
     case psk_support_enabled(Opts) of
         true ->
             [
+                "DHE-PSK-AES256-GCM-SHA384",
+                "DHE-PSK-AES128-GCM-SHA256",
                 "PSK-AES256-GCM-SHA384",
                 "PSK-AES256-CBC-SHA",
                 "PSK-AES128-GCM-SHA256",

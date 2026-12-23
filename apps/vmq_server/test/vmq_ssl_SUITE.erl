@@ -21,6 +21,7 @@
          connect_identity_allow_anonymous_override_on_test/1,
          connect_identity_allow_anonymous_override_off_test/1,
          connect_psk_test/1,
+         connect_dhe_psk_test/1,
          connect_psk_wrong_identity/1,
          connect_no_auth_test_passwd/1,
          connect_forward_conn_opts_test/1,
@@ -285,6 +286,7 @@ all_cert_auth_identity_allow_anonymous_override_off() ->
 
 all_psk_auth() ->
   [connect_psk_test,
+   connect_dhe_psk_test,
    connect_psk_wrong_identity].
 
 all_no_auth_encrypted_keyfile() ->
@@ -312,6 +314,13 @@ all_partial_chain_off() ->
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
 connect_psk_test(_) ->
+    connect_with_psk("PSK-AES256-GCM-SHA384").
+
+connect_dhe_psk_test(_) ->
+    connect_with_psk("DHE-PSK-AES256-GCM-SHA384"),
+    connect_with_psk("DHE-PSK-AES128-GCM-SHA256").
+
+connect_with_psk(Cipher) ->
     Connect = packet:gen_connect("connect-success-test", [{keepalive, 10}]),
     Connack = packet:gen_connack(0),
     {ok, SSock} = ssl:connect("localhost", 1888,
@@ -321,7 +330,7 @@ connect_psk_test(_) ->
                                {protocol, tls},
                                {verify, verify_none},
                                {user_lookup_fun, {fun psk_lookup/3, #{}}},
-                               {ciphers, ["PSK-AES256-GCM-SHA384"]}]),
+                               {ciphers, [Cipher]}]),
     ok = ssl:send(SSock, Connect),
     ok = packet:expect_packet(ssl, SSock, "connack", Connack),
     ok = ssl:close(SSock).
