@@ -54,8 +54,8 @@ groups() ->
     [
      % we only run the ReconnectTests for mqttv4 as they consume quite some time
      {mqttv4, [shuffle], Tests ++ [bridge_loop_prevention_test] ++ ReconnectTests},
-     {mqttv3, [shuffle], Tests},
-     {mqttv5, [shuffle], [mqttv5_remote_no_local_test]},
+     {mqttv3, [shuffle], Tests ++ [bridge_loop_prevention_test]},
+     {mqttv5, [shuffle], [mqttv5_loop_prevention_test]},
      {inet, [shuffle], Tests},
      {inet6, [shuffle], Tests},
      {try_private_3, [shuffle], Tests},
@@ -123,19 +123,22 @@ prefixes_test(Cfg) ->
         maybe_close(SSocket)
     end.
 
-mqttv5_remote_no_local_test(Cfg) ->
+mqttv5_loop_prevention_test(Cfg) ->
     Inet = inet_version(Cfg),
     start_bridge_plugin(#{
       mqtt_version => 5,
       inet_version => Inet,
       qos => 0,
-      topics => [{"bridge/#", in, 0, false, "", ""}]
+      registry_fun => loop_prevention_bridge_reg,
+      topics => [{"bridge/#", both, 0, false, "", ""}]
      }),
+    BridgePid = get_bridge_pid(Cfg),
     Connack = packetv5:gen_connack(),
     Subscribe = packetv5:gen_subscribe(
                   1,
                   [packetv5:gen_subtopic("bridge/#", 0, true, false, send_retain)],
                   #{}),
+    Publish = packetv5:gen_publish("bridge/topic", 0, <<"message">>, []),
     {ok, SSocket} = gen_tcp:listen(1890, [Inet, binary, {packet, raw},
                                          {active, false}, {reuseaddr, true}]),
     try
@@ -143,7 +146,17 @@ mqttv5_remote_no_local_test(Cfg) ->
         try
             {ok, _Connect, <<>>} = packetv5:receive_frame(BrokerSocket),
             ok = gen_tcp:send(BrokerSocket, Connack),
-            ok = packetv5:expect_frame(BrokerSocket, Subscribe)
+            ok = packetv5:expect_frame(BrokerSocket, Subscribe),
+
+            %% Publish locally and verify that it is exported once.
+            ok = pub_to_bridge(BridgePid, [<<"bridge">>, <<"topic">>], "message", 0),
+            ok = packetv5:expect_frame(BrokerSocket, Publish),
+
+            %% Echo the publication from the remote broker. It is imported locally,
+            %% but must not be exported through the same bridge again.
+            ok = gen_tcp:send(BrokerSocket, Publish),
+            ok = bridge_rec({publish, [<<"bridge">>, <<"topic">>], <<"message">>}, 100),
+            {error, timeout} = gen_tcp:recv(BrokerSocket, 0, 100)
         after
             maybe_close(BrokerSocket)
         end
