@@ -81,9 +81,10 @@ groups() ->
          drop_dollar_topic_publish,
          message_size_exceeded_close,
          shared_subscription_offline,
-         shared_subscription_online_first,
-         direct_plugin_exports_test,
-         direct_plugin_exports_test_subinfo
+          shared_subscription_online_first,
+          direct_plugin_exports_test,
+          direct_plugin_exports_no_local_test,
+          direct_plugin_exports_test_subinfo
         ],
     [
      {mqttv3, [shuffle], [
@@ -1517,6 +1518,21 @@ direct_plugin_exports_test_subinfo(Cfg) ->
     after
         100 -> ok
     end.
+
+direct_plugin_exports_no_local_test(Cfg) ->
+    Topic = vmq_cth:utopic(Cfg),
+    WTopic = re:split(list_to_binary(Topic), <<"/">>),
+    {RegFun0, PubFun3, {SubFun1, UnsubFun1}}
+        = vmq_reg:direct_plugin_exports(?FUNCTION_NAME),
+    ok = RegFun0(),
+    {ok, [0]} = SubFun1({WTopic, #{no_local => true}}),
+    {ok, {0, 0}} = PubFun3(WTopic, <<"msg">>, #{}),
+    receive
+        M -> throw({received_unexpected_no_local_message, M})
+    after
+        100 -> ok
+    end,
+    ok = UnsubFun1(WTopic).
 
 direct_plugin_exports_test(Cfg) ->
     Topic = vmq_cth:utopic(Cfg),

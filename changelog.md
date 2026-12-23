@@ -1,3 +1,4 @@
+- Bugfix: Prevent messages imported by an MQTT bridge from being exported through the same bridge again, and use MQTT 5 No Local subscriptions where supported.
 - Bugfix: `vmq-admin session show` and `vmq-admin retain show` can now filter text fields such as `topic`, `payload` and `mountpoint` by a value that is a number, e.g. `--topic=909`. Such a filter matched nothing, and `retain show --topic=909` never returned.
 - Spec compliance: Reject an MQTT 5 SUBSCRIBE containing more than one Subscription Identifier with a Protocol Error DISCONNECT instead of silently discarding the identifiers.
 - Enhancement: Add ChaCha20-Poly1305 and DHE-RSA AES-GCM cipher suites, plus DHE-PSK AES-GCM when PSK is enabled.
