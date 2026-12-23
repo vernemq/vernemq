@@ -1,3 +1,4 @@
+- Dependency: Update vmq_diversity deps: epgsql 4.7.1, hackney 4.15.0, bcrypt 2.0.0, mysql 1.9.1, pbkdf2 2.0.5, bcrypt 2.0.0.
 - Spec compliance: Fix QoS 2 duplicate PUBLISH handling after session resume to avoid duplicate onward delivery when a client retransmits with DUP=1.
 - Spec compliance: Publish a pending MQTT 5 delayed Will when Clean Start discards its old session.
 - Spec compliance: Store each subscriber's MQTT 5 Subscription Identifiers in its message store index entry, so offline subscribers with different identifiers no longer get the identifier of whichever subscriber stored the message first.
