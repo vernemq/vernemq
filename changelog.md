@@ -1,3 +1,7 @@
+- Security: Require `proxy_protocol_trusted_proxy` when PROXY protocol is enabled on MQTT TCP, TLS, WebSocket, or secure WebSocket listeners. Configure the direct proxy IP addresses, or use `*` to explicitly trust all directly connected peers.
+- Security: Require the PROXY protocol SSL TLV to report `verified=true` before using its client-certificate CN as the MQTT username. Set `proxy_protocol_require_verified_client_cert=off` on a listener only to explicitly retain the previous behavior.
+- New feature: Support PROXY protocol v2 TLS and client-certificate metadata on MQTT TCP and TLS listeners, and forward the decoded metadata to registration hooks when `forward_connection_opts` is enabled.
+- Dependency: Update to Cowboy 2.23.0, Cowlib 2.24.0, Ranch 2.5.0
 - Spec compliance: Do not send MQTT 5 Topic Aliases to clients that omit Topic Alias Maximum or advertise a maximum of zero.
 - Dependency: Update vmq_diversity deps: epgsql 4.7.1, hackney 4.15.0, bcrypt 2.0.0, mysql 1.9.1, pbkdf2 2.0.5, bcrypt 2.0.0.
 - Bugfix: Prevent messages imported by an MQTT bridge from being exported through the same bridge again, and use MQTT 5 No Local subscriptions where supported.

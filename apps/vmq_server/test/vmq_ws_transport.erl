@@ -29,13 +29,8 @@ connect(Host, Port, Opts, Timeout) ->
     IsSSL = proplists:get_value(ssl, Opts3, false),
     Transport = transport(IsSSL),
     SocketOpts = proplists:delete(ssl, Opts3),
-    case Transport:connect(Host, Port, SocketOpts, Timeout) of
+    case connect_transport(Transport, Host, Port, SocketOpts, Timeout, ProxyInfo) of
         {ok, Socket} ->
-            case ProxyInfo of
-                undefined -> ignore;
-                ProxyInfo -> Header = ranch_proxy_header:header(ProxyInfo),
-                             Transport:send(Socket, Header)
-            end,
             WSProtocolsStr = string:join(WSProtocols, ","),
             Hello = 
                 case XFFUsername of 
@@ -190,6 +185,30 @@ get_payload(_) ->
 
 transport(true) -> ssl;
 transport(false) -> gen_tcp.
+
+%% A PROXY header for WSS must be sent on the raw TCP connection before the
+%% TLS handshake. For plain WS, send it after the normal TCP connect.
+connect_transport(ssl, Host, Port, SocketOpts, Timeout, ProxyInfo) when
+    ProxyInfo =/= undefined
+->
+    case gen_tcp:connect(Host, Port, [binary, {active, false}, {packet, raw}], Timeout) of
+        {ok, TCPSocket} ->
+            ok = gen_tcp:send(TCPSocket, ranch_proxy_header:header(ProxyInfo)),
+            ssl:connect(TCPSocket, SocketOpts, Timeout);
+        Error ->
+            Error
+    end;
+connect_transport(Transport, Host, Port, SocketOpts, Timeout, ProxyInfo) ->
+    case Transport:connect(Host, Port, SocketOpts, Timeout) of
+        {ok, Socket} ->
+            case ProxyInfo of
+                undefined -> ok;
+                _ -> Transport:send(Socket, ranch_proxy_header:header(ProxyInfo))
+            end,
+            {ok, Socket};
+        Error ->
+            Error
+    end.
 
 return_socket(true, Socket) -> {ssl, Socket};
 return_socket(false, Socket) -> Socket.

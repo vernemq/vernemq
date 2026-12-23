@@ -91,58 +91,54 @@ init(Req, Opts) ->
                                 true -> [{conn_opts, #{client_cert => Cert}} | Opts];
                                 false -> Opts
                             end,
-                        case proplists:get_value(use_identity_as_username, Opts, false) of
-                            false ->
-                                FsmMod:init(Peer, Opts1);
-                            true ->
-                                FsmMod:init(Peer, [
-                                    {preauth, vmq_ssl:cert_to_common_name(Cert)} | Opts1
-                                ])
+                        RequireVerified = proplists:get_value(
+                            proxy_protocol_require_verified_client_cert, Opts, true
+                        ),
+                        case
+                            {
+                                proplists:get_value(proxy_protocol_use_cn_as_username, Opts, false),
+                                vmq_proxy_protocol:cn_as_username(ProxyInfo0, RequireVerified)
+                            }
+                        of
+                            {true, {ok, ProxyCN}} ->
+                                FsmMod:init(Peer, [{preauth, ProxyCN} | Opts1]);
+                            _ ->
+                                case proplists:get_value(use_identity_as_username, Opts, false) of
+                                    false ->
+                                        FsmMod:init(Peer, Opts1);
+                                    true ->
+                                        FsmMod:init(Peer, [
+                                            {preauth, vmq_ssl:cert_to_common_name(Cert)} | Opts1
+                                        ])
+                                end
                         end;
                     %mqttws
                     _ ->
-                        case proplists:get_value(proxy_protocol_use_cn_as_username, Opts, false) of
-                            false ->
-                                % No proxy protocol but we still might have a x-forwarded CN
-                                RequireXFFCN = proplists:get_value(
-                                    xff_use_cn_as_username, Opts, false
-                                ),
-                                XFF_On1 = proplists:get_value(xff_proxy, Opts, false),
-                                case RequireXFFCN of
-                                    false ->
-                                        FsmMod:init(Peer, Opts);
-                                    true when XFF_On1 == true ->
-                                        CNHeaderName = proplists:get_value(
-                                            xff_cn_header, Opts, <<"x-ssl-client-cn">>
-                                        ),
-                                        HN = ensure_binary(CNHeaderName),
-                                        case cowboy_req:header(HN, Req0) of
-                                            undefined ->
-                                                {vmq_cowboy_websocket, Req0,
-                                                    {error, no_xff_cn_username}};
-                                            <<>> ->
-                                                {vmq_cowboy_websocket, Req0,
-                                                    {error, no_xff_cn_username}};
-                                            XFFCN ->
-                                                FsmMod:init(Peer, [{preauth, XFFCN} | Opts])
-                                        end;
-                                    _ ->
-                                        {vmq_cowboy_websocket, Req0, {error, xff_not_allowed}}
-                                end;
+                        UseProxyCN = proplists:get_value(
+                            proxy_protocol_use_cn_as_username, Opts, false
+                        ),
+                        case UseProxyCN of
                             true ->
-                                case ProxyInfo0 of
-                                    error ->
-                                        FsmMod:init(Peer, Opts);
-                                    % Note: as 'proxy_protocol_use_cn_as_username' historically
-                                    % defaults to 'true', we do not return an error here but fall
-                                    % back to the provided MQTT username.
-                                    % We expected SSL information from the Proxy protocol but did not get
-                                    % any.
-                                    #{ssl := #{cn := CN}} ->
+                                RequireVerified = proplists:get_value(
+                                    proxy_protocol_require_verified_client_cert, Opts, true
+                                ),
+                                case
+                                    vmq_proxy_protocol:cn_as_username(
+                                        ProxyInfo0, RequireVerified
+                                    )
+                                of
+                                    {ok, CN} ->
                                         FsmMod:init(Peer, [{preauth, CN} | Opts]);
-                                    #{command := _} ->
-                                        FsmMod:init(Peer, Opts)
-                                end
+                                    error ->
+                                        case ProxyInfo0 of
+                                            % Without a PROXY header, continue through the XFF path.
+                                            error -> init_mqttws_xff(Peer, Req0, Opts, FsmMod);
+                                            % Do not downgrade an unacceptable PROXY CN to XFF.
+                                            _ -> FsmMod:init(Peer, Opts)
+                                        end
+                                end;
+                            false ->
+                                init_mqttws_xff(Peer, Req0, Opts, FsmMod)
                         end
                 end,
             WsOpts0 = proplists:get_value(ws_opts, Opts, #{idle_timeout => infinity}),
@@ -158,6 +154,26 @@ init(Req, Opts) ->
                 WsOpts};
         {error, unsupported_protocol} ->
             {vmq_cowboy_websocket, Req, {error, unsupported_protocol}}
+    end.
+
+init_mqttws_xff(Peer, Req, Opts, FsmMod) ->
+    RequireXFFCN = proplists:get_value(xff_use_cn_as_username, Opts, false),
+    XFFOn = proplists:get_value(xff_proxy, Opts, false),
+    case RequireXFFCN of
+        false ->
+            FsmMod:init(Peer, Opts);
+        true when XFFOn =:= true ->
+            CNHeaderName = proplists:get_value(xff_cn_header, Opts, <<"x-ssl-client-cn">>),
+            case cowboy_req:header(ensure_binary(CNHeaderName), Req) of
+                undefined ->
+                    {vmq_cowboy_websocket, Req, {error, no_xff_cn_username}};
+                <<>> ->
+                    {vmq_cowboy_websocket, Req, {error, no_xff_cn_username}};
+                XFFCN ->
+                    FsmMod:init(Peer, [{preauth, XFFCN} | Opts])
+            end;
+        _ ->
+            {vmq_cowboy_websocket, Req, {error, xff_not_allowed}}
     end.
 
 websocket_init(#state{fsm_state = {vmq_cowboy_websocket, _, E}} = _State) ->
