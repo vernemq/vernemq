@@ -49,6 +49,7 @@ groups() ->
           allowed_eccs_test,
          default_eccs_test,
          invalid_eccs_test,
+         reconnect_delay_test,
          listener_shutdown_timeout_test,
          tls_handshake_timeout_test,
          syslog_test,
@@ -66,6 +67,18 @@ global_substitutions() ->
     [{["metadata_plugin"], "vmq_swc"},
      {["listener", "max_connections"], "10000"},
      {["listener", "nr_of_acceptors"], "100"}].
+
+reconnect_delay_test(_Config) ->
+    Settings = fun(Base, Max) ->
+        [{["outgoing_clustering_reconnect_base_delay"], Base},
+         {["outgoing_clustering_reconnect_max_delay"], Max} | global_substitutions()]
+    end,
+    Key = [vmq_server, outgoing_clustering_reconnect_max_delay],
+    10000 = expect(global_substitutions(), Key),
+    500 = expect(Settings("500", "500"), Key),
+    lists:foreach(fun({Base, Max}) ->
+        {{error, _, _}, _} = (catch expect(Settings(Base, Max), Key))
+    end, [{"0", "10"}, {"1", "-1"}, {"10", "9"}, {"1", "4294967296"}]).
 
 listener_shutdown_timeout_test(_Config) ->
     30000 = expect(global_substitutions(), [vmq_server, mqtt_listener_shutdown_timeout]),
