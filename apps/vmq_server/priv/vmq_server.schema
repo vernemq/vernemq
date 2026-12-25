@@ -2485,6 +2485,13 @@
                                                                {datatype, flag},
                                                                {default, off}
                                                              ]}.
+
+%% @doc gRPC based plugins.
+{mapping, "plugins.vmq_grpc", "vmq_server.user_plugins", [
+                                                           {datatype, flag},
+                                                           {default, off}
+                                                          ]}.
+
 %% @doc The VerneMQ bridge plugin.
 {mapping, "plugins.vmq_bridge", "vmq_server.user_plugins", [
                                                             {datatype, flag},
