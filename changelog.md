@@ -1,3 +1,4 @@
+- Bugfix: Fix persistent sessions losing unacknowledged QoS 1/2 messages when socket writes fail, socket errors occur, or malformed packets are received.
 - Spec compliance: Reject an MQTT 5 SUBSCRIBE containing more than one Subscription Identifier with a Protocol Error DISCONNECT instead of silently discarding the identifiers.
 - Enhancement: Add ChaCha20-Poly1305 and DHE-RSA AES-GCM cipher suites, plus DHE-PSK AES-GCM when PSK is enabled.
 - Bugfix: Start configured listeners after plugins are loaded so per-listener authentication and authorization plugin chains work from static config.
