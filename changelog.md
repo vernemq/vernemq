@@ -1,3 +1,4 @@
+- Bugfix: Fix persistent sessions losing unacknowledged QoS 1/2 messages when socket writes fail, socket errors occur, or malformed packets are received.
 - Enhancement: Add modern Prometheus alert rules and Grafana overview and cluster dashboards for monitoring VerneMQ health, traffic, node balance, message loss, and cluster reliability.
 - Spec compliance: Do not send MQTT 5 Topic Aliases to clients that omit Topic Alias Maximum or advertise a maximum of zero.
 - Dependency: Update vmq_diversity deps: epgsql 4.7.1, hackney 4.15.0, bcrypt 2.0.0, mysql 1.9.1, pbkdf2 2.0.5, bcrypt 2.0.0.

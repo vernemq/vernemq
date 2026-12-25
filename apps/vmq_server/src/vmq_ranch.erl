@@ -201,7 +201,9 @@ loop_(#st{} = State) ->
         loop_(internal_flush(State))
     end;
 loop_({exit, Reason, State}) ->
-    _ = internal_flush(State),
+    %% The session was already told (or stopped by itself): send what is
+    %% pending without telling it again.
+    _ = send_pending(State),
     teardown(State, Reason).
 
 teardown(#st{socket = Socket, fsm_mod = FsmMod, fsm_state = FsmState}, Reason) ->
@@ -262,7 +264,7 @@ handle_message({ProtoClosed, _}, #st{proto_tag = {_, ProtoClosed, _, _}, fsm_mod
     {exit, normal, State};
 handle_message({ProtoErr, _, Error}, #st{proto_tag = {_, _, ProtoErr, _}} = State) ->
     _ = vmq_metrics:incr_socket_error(),
-    {exit, Error, State};
+    socket_error(Error, State);
 handle_message(
     {ProtoPassive, _}, #st{proto_tag = {_, _, _, ProtoPassive}, throttled = true} = State
 ) ->
@@ -273,7 +275,7 @@ handle_message(
 ) ->
     case active(Socket, ActiveN) of
         ok -> State;
-        {error, Reason} -> {exit, Reason, State}
+        {error, Reason} -> socket_error(Reason, State)
     end;
 handle_message(
     {?TO_SESSION, Msg}, #st{pending = Pending, fsm_state = FsmState0, fsm_mod = FsmMod} = State
@@ -290,7 +292,7 @@ handle_message(
 handle_message({inet_reply, _, ok}, State) ->
     State;
 handle_message({inet_reply, _, Status}, State) ->
-    {exit, {send_failed, Status}, State};
+    socket_error({send_failed, Status}, State);
 handle_message({set_sock_opts, Opts}, #st{socket = S} = State) ->
     setopts(S, Opts),
     State;
@@ -300,7 +302,7 @@ handle_message(restart_work, #st{throttled = true, socket = Socket, active_n = A
         #st{} = State1 ->
             case active(Socket, ActiveN) of
                 ok -> State1;
-                {error, Reason} -> {exit, Reason, State1}
+                {error, Reason} -> socket_error(Reason, State1)
             end;
         Other ->
             Other
@@ -369,13 +371,13 @@ handle_data(Data, Proto, FsmMod, FsmState0, Socket, Pending, Buffer, State) ->
                 "[~p] parse error '~p' for data: ~p and  parser state: ~p",
                 [Proto, Reason, Data, Buffer]
             ),
-            {exit, Reason, State#st{pending = [Pending | Out]}};
+            parse_error(Reason, State#st{pending = [Pending | Out]});
         {error, Reason} ->
             ?LOG_DEBUG(
                 "[~p] parse error '~p' for data: ~p and  parser state: ~p",
                 [Proto, Reason, Data, Buffer]
             ),
-            {exit, Reason, State}
+            parse_error(Reason, State)
     end.
 
 process_buffer(_Proto, #st{buffer = <<>>} = State) ->
@@ -412,7 +414,13 @@ maybe_flush(#st{pending = Pending} = State) ->
             State
     end.
 
-internal_flush(#st{pending = Pending, socket = Socket} = State) ->
+internal_flush(State) ->
+    case send_pending(State) of
+        {error, Reason} -> socket_error(Reason, State);
+        #st{} = State1 -> State1
+    end.
+
+send_pending(#st{pending = Pending, socket = Socket} = State) ->
     case iolist_size(Pending) of
         0 ->
             State#st{pending = []};
@@ -422,9 +430,33 @@ internal_flush(#st{pending = Pending, socket = Socket} = State) ->
                     _ = vmq_metrics:incr_bytes_sent(NrOfBytes),
                     State#st{pending = []};
                 {error, Reason} ->
-                    {exit, Reason, State}
+                    {error, Reason}
             end
     end.
+
+%% The connection failed (socket error or failed write). Tell the session,
+%% then drop what is pending: the socket is broken, and the exit clause of
+%% loop_/1 must not retry the write that failed.
+socket_error(Reason, State) ->
+    ok = disconnect_session(State),
+    {exit, Reason, State#st{pending = []}}.
+
+%% The client sent data that cannot be parsed (including a packet over the
+%% size limit). Tell the session; the socket still works, so what is pending
+%% is still sent by the exit clause of loop_/1.
+parse_error(Reason, State) ->
+    ok = disconnect_session(State),
+    {exit, Reason, State}.
+
+%% Tell the session that the connection ends, as the closed-socket clause
+%% does, so that it hands its unacknowledged messages back to its queue
+%% (vmq_queue:set_last_waiting_acks) and schedules the will before the
+%% process exits. ?NORMAL_DISCONNECT is the one reason every FSM module
+%% (vmq_mqtt_pre_init included) accepts; the DISCONNECT frame the MQTT 5 FSM
+%% returns is dropped, as for a closed socket.
+disconnect_session(#st{fsm_mod = FsmMod, fsm_state = FsmState}) ->
+    _ = FsmMod:msg_in({disconnect, ?NORMAL_DISCONNECT}, FsmState),
+    ok.
 
 %% gen_tcp:send/2 does a selective receive of {inet_reply, Sock,
 %% Status} to obtain the result. That is bad when it is called from
