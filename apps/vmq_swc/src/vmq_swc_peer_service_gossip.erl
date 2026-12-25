@@ -59,7 +59,7 @@ init([]) ->
     {ok, []}.
 
 handle_call(stop, _From, State) ->
-    {stop, normal, State};
+    {stop, normal, ok, State};
 handle_call(send_state, _From, State) ->
     {ok, LocalState} = vmq_swc_peer_service_manager:get_local_state(),
     {reply, {ok, LocalState}, State};
@@ -73,11 +73,11 @@ handle_cast({receive_state, PeerState}, State) ->
 
 merge_state(PeerState) ->
     {ok, LocalState} = vmq_swc_peer_service_manager:get_local_state(),
-    case riak_dt_orswot:equal(PeerState, LocalState) of
+    Merged = riak_dt_orswot:merge(PeerState, LocalState),
+    case riak_dt_orswot:equal(Merged, LocalState) of
         true ->
             LocalState;
         false ->
-            Merged = riak_dt_orswot:merge(PeerState, LocalState),
             vmq_swc_peer_service_manager:update_state(Merged),
             vmq_swc_peer_service_events:update(Merged),
             Merged
