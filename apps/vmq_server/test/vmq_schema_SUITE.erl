@@ -49,6 +49,7 @@ groups() ->
           allowed_eccs_test,
          default_eccs_test,
          invalid_eccs_test,
+         balance_limits_test,
          listener_shutdown_timeout_test,
          tls_handshake_timeout_test,
          syslog_test,
@@ -66,6 +67,19 @@ global_substitutions() ->
     [{["metadata_plugin"], "vmq_swc"},
      {["listener", "max_connections"], "10000"},
      {["listener", "nr_of_acceptors"], "100"}].
+
+balance_limits_test(_Config) ->
+    Settings = fun(Threshold, Hysteresis) ->
+        [{["balance_threshold"], Threshold}, {["balance_hysteresis"], Hysteresis}
+         | global_substitutions()]
+    end,
+    Key = [vmq_server, balance_hysteresis],
+    "0.1" = expect(global_substitutions(), Key),
+    "0" = expect(Settings("1", "0"), Key),
+    "1.1" = expect(Settings("1.2", "1.1"), Key),
+    lists:foreach(fun({T, H}) ->
+        {{error, _, _}, _} = (catch expect(Settings(T, H), Key))
+    end, [{"0.9", "0"}, {"1", "-1"}, {"1.1", "1.1"}, {"1", "1.5"}, {"1", "invalid"}]).
 
 listener_shutdown_timeout_test(_Config) ->
     30000 = expect(global_substitutions(), [vmq_server, mqtt_listener_shutdown_timeout]),
