@@ -1,143 +1,231 @@
 # VerneMQ vitals (alert rules for Prometheus)
 #
-# Install with Prometheus:
-# 1) Copy this file to your Prometheus rules directory.
-# 2) Reference it from prometheus.yml under rule_files.
-#    Example:
-#      rule_files:
-#        - /etc/prometheus/vernemq-alert-rules.yml
-# 3) Reload Prometheus and verify rules are loaded on /rules.
-# 4) Optional validation with promtool:
-#      promtool check rules /etc/prometheus/vernemq-alert-rules.yml
-#
-# Notes:
-# - These are baseline defaults intended to be tuned for your environment.
-# - Expressions are based on the default VerneMQ setting
-#   prometheus_namespace = "vernemq_".
-# - If you changed prometheus_namespace, replace the vernemq_ prefix accordingly.
-# - Adjust job matchers to your scrape config.
+# These are baseline defaults, not universal production thresholds. Tune memory,
+# traffic-volume, run-queue, and client-health thresholds to the deployment.
+# Expressions expect the default "vernemq_" namespace and a job named
+# "vernemq". Alerts retain job, instance, and node labels where available.
 
 groups:
-  - name: vernemq-vital
+  - name: vernemq-availability
     rules:
       - alert: VerneMQInstanceDown
         expr: up{job="vernemq"} == 0
         for: 2m
+        keep_firing_for: 5m
         labels:
           severity: critical
         annotations:
-          summary: VerneMQ target is down
-          description: Prometheus cannot scrape a VerneMQ target for more than 2 minutes.
-          runbook_hint: Check the VerneMQ process, HTTP listener, and network path.
+          summary: "VerneMQ target {{ $labels.instance }} is down"
+          description: >-
+            Prometheus has been unable to scrape VerneMQ target
+            {{ $labels.instance }} for 2 minutes. Current up value: {{ $value }}.
+          runbook_hint: Check the VerneMQ process, metrics listener, and network path from Prometheus.
 
+      - alert: VerneMQJobAbsent
+        expr: absent(up{job="vernemq"})
+        for: 5m
+        keep_firing_for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: VerneMQ scrape job has disappeared
+          description: >-
+            Prometheus has no targets or time series for job="vernemq". The
+            scrape configuration or service discovery may be missing or broken.
+          runbook_hint: Check the Prometheus scrape configuration, service discovery, and configuration reload status.
+
+  - name: vernemq-resources
+    rules:
       - alert: VerneMQHighSchedulerUtilization
-        expr: vernemq_system_utilization > 90
+        expr: vernemq_system_utilization{job="vernemq"} > 90
         for: 10m
+        keep_firing_for: 5m
         labels:
           severity: warning
         annotations:
-          summary: VerneMQ scheduler utilization is high
-          description: Average Erlang scheduler utilization is above 90% for 10 minutes.
-          runbook_hint: Check plugin overload and traffic spikes.
+          summary: "VerneMQ scheduler utilization is high on {{ $labels.node }}"
+          description: >-
+            Node {{ $labels.node }} on {{ $labels.instance }} has reported
+            average scheduler utilization of {{ printf "%.0f" $value }}% for
+            10 minutes (threshold: 90%).
+          runbook_hint: Check traffic spikes, plugin load, CPU limits, and scheduler-level utilization.
 
       - alert: VerneMQRunQueueHigh
-        expr: vernemq_system_run_queue > 50
+        expr: vernemq_system_run_queue{job="vernemq"} > 50
         for: 10m
+        keep_firing_for: 5m
         labels:
           severity: warning
         annotations:
-          summary: VerneMQ run queue is high
-          description: Erlang run queue is above 50 for 10 minutes.
-          runbook_hint: Check long-running processes and CPU limits.
+          summary: "VerneMQ run queue is high on {{ $labels.node }}"
+          description: >-
+            Node {{ $labels.node }} on {{ $labels.instance }} has an Erlang run
+            queue of {{ printf "%.0f" $value }} for 10 minutes (threshold: 50).
+            Tune this threshold to the node's scheduler and CPU capacity.
+          runbook_hint: Check CPU saturation, CPU throttling, long-running Erlang processes, and plugin behavior.
 
       - alert: VerneMQHighMemoryUsage
-        expr: vernemq_vm_memory_total > 8589934592
+        expr: >-
+          vernemq_vm_memory_total{job="vernemq"} > 8589934592
+          and
+          vernemq_vm_memory_total{job="vernemq"} < 17179869184
         for: 10m
+        keep_firing_for: 5m
         labels:
           severity: warning
         annotations:
-          summary: VerneMQ memory usage is high
-          description: Erlang VM memory usage is above 8 GiB for 10 minutes.
-          runbook_hint: Tune this threshold to host size and expected workload.
+          summary: "VerneMQ memory usage is high on {{ $labels.node }}"
+          description: >-
+            Node {{ $labels.node }} on {{ $labels.instance }} is using
+            {{ humanize1024 $value }}B of Erlang VM memory for 10 minutes
+            (warning threshold: 8 GiB). This absolute threshold must be tuned to
+            the container or host memory limit.
+          runbook_hint: Check queue growth, retained data, routing-table growth, plugins, and container memory headroom.
 
       - alert: VerneMQCriticalMemoryUsage
-        expr: vernemq_vm_memory_total > 17179869184
+        expr: vernemq_vm_memory_total{job="vernemq"} >= 17179869184
         for: 10m
+        keep_firing_for: 5m
         labels:
           severity: critical
         annotations:
-          summary: VerneMQ memory usage is critical
-          description: Erlang VM memory usage is above 16 GiB for 10 minutes.
-          runbook_hint: Investigate memory pressure, queue growth, retained data, and plugin behavior.
+          summary: "VerneMQ memory usage is critical on {{ $labels.node }}"
+          description: >-
+            Node {{ $labels.node }} on {{ $labels.instance }} is using
+            {{ humanize1024 $value }}B of Erlang VM memory for 10 minutes
+            (critical threshold: 16 GiB). This absolute threshold must be tuned
+            to the container or host memory limit.
+          runbook_hint: Check memory headroom immediately, then investigate queues, retained data, routing state, and plugins.
 
+  - name: vernemq-message-health
+    rules:
       - alert: VerneMQQueueMessageDrop
-        expr: increase(vernemq_queue_message_drop[5m]) > 0
-        for: 2m
+        expr: increase(vernemq_queue_message_drop{job="vernemq"}[5m]) > 0
         labels:
           severity: warning
         annotations:
-          summary: VerneMQ dropped queued messages
-          description: VerneMQ dropped one or more queued messages in the last 5 minutes.
-          runbook_hint: Check queue pressure, offline session backlog.
+          summary: "VerneMQ dropped queued messages on {{ $labels.node }}"
+          description: >-
+            Node {{ $labels.node }} on {{ $labels.instance }} dropped
+            {{ printf "%.0f" $value }} queued messages in the last 5 minutes.
+          runbook_hint: Check queue limits, offline-session backlog, consumers, storage latency, and memory pressure.
 
       - alert: VerneMQQueueUnhandledHigh
-        expr: increase(vernemq_queue_message_unhandled[5m]) > 100
-        for: 5m
+        expr: increase(vernemq_queue_message_unhandled{job="vernemq"}[5m]) > 100
         labels:
           severity: warning
         annotations:
-          summary: VerneMQ unhandled queue messages are elevated
-          description: More than 100 unhandled queue messages were observed within 5 minutes.
-          runbook_hint: Check session behavior, clean-session usage, and offline message handling.
+          summary: "Unhandled queue messages are elevated on {{ $labels.node }}"
+          description: >-
+            Node {{ $labels.node }} on {{ $labels.instance }} observed
+            {{ printf "%.0f" $value }} unhandled queue messages in the last
+            5 minutes (threshold: 100).
+          runbook_hint: Check clean-session usage, QoS 0 delivery to offline sessions, and client session behavior.
 
       - alert: VerneMQPublishErrorRateHigh
-        expr: increase(vernemq_mqtt_publish_error[5m]) / clamp_min(increase(vernemq_mqtt_publish_received[5m]), 1) > 0.05
-        for: 10m
+        expr: >-
+          (
+            100 *
+            sum by (job, instance, node) (
+              increase(vernemq_mqtt_publish_error{job="vernemq"}[10m])
+            )
+            /
+            clamp_min(
+              sum by (job, instance, node) (
+                increase(vernemq_mqtt_publish_received{job="vernemq"}[10m])
+              ),
+              1
+            )
+          ) > 5
+          and on (job, instance, node)
+          sum by (job, instance, node) (
+            increase(vernemq_mqtt_publish_received{job="vernemq"}[10m])
+          ) >= 100
+        for: 5m
+        keep_firing_for: 5m
         labels:
           severity: warning
         annotations:
-          summary: VerneMQ publish error rate is high
-          description: More than 5% of received publishes result in publish errors over 10 minutes.
-          runbook_hint: Check cluster stability, netsplit behavior, clients etc.
+          summary: "VerneMQ publish error rate is high on {{ $labels.node }}"
+          description: >-
+            Node {{ $labels.node }} on {{ $labels.instance }} has a publish
+            error rate of {{ printf "%.2f" $value }}% over 10 minutes
+            (threshold: 5%, minimum volume: 100 publishes). VerneMQ publish
+            errors indicate operations that failed due to a netsplit.
+          runbook_hint: Check netsplit alerts, cluster membership, inter-node connectivity, and publish traffic distribution.
 
       - alert: VerneMQSocketErrorRateHigh
-        expr: increase(vernemq_socket_error[5m]) / clamp_min(increase(vernemq_socket_open[5m]), 1) > 0.02
-        for: 10m
+        expr: >-
+          (
+            100 * increase(vernemq_socket_error{job="vernemq"}[10m])
+            /
+            clamp_min(increase(vernemq_socket_open{job="vernemq"}[10m]), 1)
+          ) > 2
+          and on (job, instance, node)
+          increase(vernemq_socket_open{job="vernemq"}[10m]) >= 100
+        for: 5m
+        keep_firing_for: 5m
         labels:
           severity: warning
         annotations:
-          summary: VerneMQ socket error rate is high
-          description: Socket errors exceed 2% of socket opens over 10 minutes.
-          runbook_hint: Check network health, TLS settings.
+          summary: "VerneMQ socket error rate is high on {{ $labels.node }}"
+          description: >-
+            Node {{ $labels.node }} on {{ $labels.instance }} has a socket error
+            rate of {{ printf "%.2f" $value }}% over 10 minutes (threshold: 2%,
+            minimum volume: 100 opened sockets).
+          runbook_hint: Check client network quality, load balancers, TLS configuration, file-descriptor pressure, and connection churn.
 
       - alert: VerneMQKeepaliveExpiredHigh
-        expr: increase(vernemq_client_keepalive_expired[5m]) > 50
+        expr: >-
+          (
+            100 *
+            sum by (job, instance, node) (
+              increase(vernemq_client_keepalive_expired{job="vernemq"}[10m])
+            )
+            /
+            clamp_min(
+              avg_over_time(vernemq_total_active_connections{job="vernemq"}[10m]),
+              1
+            )
+          ) > 1
+          and on (job, instance, node)
+          sum by (job, instance, node) (
+            increase(vernemq_client_keepalive_expired{job="vernemq"}[10m])
+          ) >= 10
         for: 5m
+        keep_firing_for: 5m
         labels:
           severity: warning
         annotations:
-          summary: VerneMQ keepalive expirations are high
-          description: More than 50 clients expired on keepalive in the last 5 minutes.
-          runbook_hint: Check client network quality, keepalive configuration.
+          summary: "Keepalive expirations are elevated on {{ $labels.node }}"
+          description: >-
+            Node {{ $labels.node }} on {{ $labels.instance }} has keepalive
+            expirations equal to {{ printf "%.2f" $value }}% of its average
+            active connections over 10 minutes (threshold: 1%, minimum: 10
+            expirations).
+          runbook_hint: Check client network quality, load balancer idle timeouts, and client keepalive configuration.
 
   - name: vernemq-cluster
     rules:
       - alert: VerneMQNetsplitDetected
-        expr: increase(vernemq_netsplit_detected[5m]) > 0
-        for: 1m
+        expr: increase(vernemq_netsplit_detected{job="vernemq"}[5m]) > 0
         labels:
           severity: critical
         annotations:
-          summary: VerneMQ cluster netsplit detected
-          description: One or more VerneMQ nodes detected a netsplit in the last 5 minutes.
-          runbook_hint: Check node reachability, Erlang distribution, and cluster connectivity.
+          summary: "VerneMQ netsplit detected by {{ $labels.node }}"
+          description: >-
+            Node {{ $labels.node }} on {{ $labels.instance }} detected
+            {{ printf "%.0f" $value }} netsplit events in the last 5 minutes.
+          runbook_hint: Check node reachability, epmd, Erlang distribution ports, cluster listeners, and cluster membership.
 
       - alert: VerneMQClusterBytesDropped
-        expr: increase(vernemq_cluster_bytes_dropped[5m]) > 0
-        for: 2m
+        expr: increase(vernemq_cluster_bytes_dropped{job="vernemq"}[5m]) > 0
         labels:
           severity: warning
         annotations:
-          summary: VerneMQ drops inter-node cluster traffic
-          description: VerneMQ dropped one or more bytes while sending data (MQTT messages) to other cluster nodes in the last 5 minutes.
-          runbook_hint: Check inter-node network, and buffer sizes for vmq listener. Check whether inter-node buffer is big enough.
+          summary: "VerneMQ dropped inter-node traffic on {{ $labels.node }}"
+          description: >-
+            Node {{ $labels.node }} on {{ $labels.instance }} dropped
+            {{ humanize1024 $value }}B of inter-node cluster traffic in the last
+            5 minutes.
+          runbook_hint: Check inter-node connectivity, peer health, and incoming/outgoing clustering buffer sizes.
