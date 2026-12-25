@@ -1,4 +1,8 @@
 - Bugfix: Fix persistent sessions losing unacknowledged QoS 1/2 messages when socket writes fail, socket errors occur, or malformed packets are received.
+- Spec compliance: Do not send MQTT 5 Topic Aliases to clients that omit Topic Alias Maximum or advertise a maximum of zero.
+- Dependency: Update vmq_diversity deps: epgsql 4.7.1, hackney 4.15.0, bcrypt 2.0.0, mysql 1.9.1, pbkdf2 2.0.5, bcrypt 2.0.0.
+- Bugfix: Prevent messages imported by an MQTT bridge from being exported through the same bridge again, and use MQTT 5 No Local subscriptions where supported.
+- Bugfix: `vmq-admin session show` and `vmq-admin retain show` can now filter text fields such as `topic`, `payload` and `mountpoint` by a value that is a number, e.g. `--topic=909`. Such a filter matched nothing, and `retain show --topic=909` never returned.
 - Spec compliance: Reject an MQTT 5 SUBSCRIBE containing more than one Subscription Identifier with a Protocol Error DISCONNECT instead of silently discarding the identifiers.
 - Enhancement: Add ChaCha20-Poly1305 and DHE-RSA AES-GCM cipher suites, plus DHE-PSK AES-GCM when PSK is enabled.
 - Bugfix: Start configured listeners after plugins are loaded so per-listener authentication and authorization plugin chains work from static config.
