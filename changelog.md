@@ -1,3 +1,4 @@
+- New feature: Add the `vmq_grpc` plugin, which calls a gRPC service for authentication, authorization and event notifications. It is compatible with services for EMQX's ExHook.
 - Enhancement: SWC gossip no longer rewrites the cluster state or notifies membership handlers when a peer sends an older view.
 - Bugfix: Fix persistent sessions losing unacknowledged QoS 1/2 messages when socket writes fail, socket errors occur, or malformed packets are received.
 - Enhancement: Add modern Prometheus alert rules and Grafana overview and cluster dashboards for monitoring VerneMQ health, traffic, node balance, message loss, and cluster reliability.

@@ -1,0 +1,2 @@
+# generated from priv/protos/exhook.proto at compile time
+/src/vmq_grpc_exhook_pb.erl

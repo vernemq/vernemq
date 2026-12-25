@@ -1,0 +1,121 @@
+%% -*- mode: erlang -*-
+%% ex: ft=erlang
+
+%% @doc The URL of the gRPC provider, which has to implement the service
+%% emqx.exhook.v2.HookProvider. Use https:// for TLS.
+{mapping, "vmq_grpc.endpoint", "vmq_grpc.endpoint",
+ [{datatype, string},
+  {default, "http://127.0.0.1:9000"},
+  {commented, "http://127.0.0.1:9000"},
+  {validators, ["grpc-endpoint"]}]}.
+
+{validator, "grpc-endpoint", "must be a URL like http://host:port or https://host:port",
+ fun(Url) ->
+         case uri_string:parse(Url) of
+             #{scheme := Scheme, host := [_ | _], path := Path} = Uri ->
+                 lists:member(Scheme, ["http", "https"]) andalso
+                     lists:member(Path, ["", "/"]) andalso
+                     not is_map_key(userinfo, Uri) andalso
+                     not is_map_key(query, Uri);
+             _ ->
+                 false
+         end
+ end}.
+
+%% @doc What to do if a decision of the provider is needed, but the call fails or
+%% times out, or the provider has never been reached yet. With 'deny' the
+%% operation is rejected. With 'ignore' the decision is left to the other
+%% authentication and authorization plugins.
+{mapping, "vmq_grpc.failed_action", "vmq_grpc.failed_action",
+ [{datatype, {enum, [deny, ignore]}},
+  {default, deny},
+  {commented, deny}]}.
+
+%% @doc The time in milliseconds to wait for a response of the provider.
+{mapping, "vmq_grpc.request_timeout", "vmq_grpc.request_timeout",
+ [{datatype, integer},
+  {default, 5000},
+  {commented, 5000},
+  {validators, ["grpc-positive"]}]}.
+
+%% @doc For how many seconds a session remembers if it may publish or subscribe
+%% to a topic, without asking the provider again. Revoked permissions remain in
+%% effect for this long. 0 disables the cache.
+{mapping, "vmq_grpc.authz_cache_ttl", "vmq_grpc.authz_cache_ttl",
+ [{datatype, integer},
+  {default, 0},
+  {commented, 0},
+  {validators, ["grpc-not-negative"]}]}.
+
+%% @doc The maximum number of decisions remembered per session.
+{mapping, "vmq_grpc.authz_cache_size", "vmq_grpc.authz_cache_size",
+ [{datatype, integer},
+  {default, 32},
+  hidden,
+  {validators, ["grpc-positive"]}]}.
+
+%% @doc The number of HTTP/2 connections to the provider.
+{mapping, "vmq_grpc.pool_size", "vmq_grpc.pool_size",
+ [{datatype, integer},
+  {default, 8},
+  hidden,
+  {validators, ["grpc-positive"]}]}.
+
+%% @doc The maximum number of calls waiting for a response per connection.
+%% Further calls fail immediately. Half of it is reserved for calls which decide
+%% something, and not available to mere notifications.
+{mapping, "vmq_grpc.max_pending_requests", "vmq_grpc.max_pending_requests",
+ [{datatype, integer},
+  {default, 5000},
+  hidden,
+  {validators, ["grpc-positive"]}]}.
+
+%% @doc The CA certificates used to verify the provider's certificate. The ones
+%% of the operating system are used by default.
+{mapping, "vmq_grpc.cafile", "vmq_grpc.cafile",
+ [{default, ""},
+  {datatype, file},
+  {validators, ["file-exists", "file-is-readable", "file-is-pem"]},
+  hidden]}.
+
+%% @doc Whether to verify the provider's certificate.
+{mapping, "vmq_grpc.verify_peer", "vmq_grpc.verify_peer",
+ [{default, on},
+  {datatype, flag},
+  hidden]}.
+
+%% @doc The client certificate to present to the provider.
+{mapping, "vmq_grpc.certfile", "vmq_grpc.certfile",
+ [{default, ""},
+  {datatype, file},
+  {validators, ["file-exists", "file-is-readable", "file-is-pem"]},
+  hidden]}.
+
+%% @doc The PEM-encoded key of the client certificate.
+{mapping, "vmq_grpc.keyfile", "vmq_grpc.keyfile",
+ [{default, ""},
+  {datatype, file},
+  {validators, ["file-exists", "file-is-readable", "file-is-pem"]},
+  hidden]}.
+
+%% @doc The password of the key of the client certificate.
+{mapping, "vmq_grpc.keyfile_password", "vmq_grpc.keyfile_password",
+ [{default, ""},
+  {datatype, string},
+  hidden]}.
+
+{validator, "grpc-positive", "must be greater than 0", fun(N) -> N > 0 end}.
+{validator, "grpc-not-negative", "must not be negative", fun(N) -> N >= 0 end}.
+
+{validator, "file-exists", "file does not exist",
+ fun("") -> true;
+    (Name) -> vmq_schema_util:file_exists(Name)
+ end}.
+{validator, "file-is-readable", "file is not readable, check permissions",
+ fun("") -> true;
+    (Name) -> vmq_schema_util:file_is_readable(Name)
+ end}.
+{validator, "file-is-pem", "file is not PEM-encoded with one or more entries",
+ fun("") -> true;
+    (Name) -> vmq_schema_util:file_is_pem_content(Name)
+ end}.
