@@ -71,6 +71,10 @@ groups() ->
          publish_b2c_qos2_duplicate_test,
          publish_c2b_qos2_duplicate_test,
          publish_b2c_disconnect_qos1_test,
+         publish_b2c_socket_error_qos1_test,
+         publish_b2c_send_failed_qos1_test,
+         publish_b2c_parse_error_qos1_test,
+         publish_b2c_oversize_qos1_test,
          publish_b2c_disconnect_qos2_test,
          queued_publish_uses_effective_qos_test,
          publish_c2b_disconnect_qos2_test,
@@ -310,6 +314,91 @@ publish_b2c_disconnect_qos1_test(Config) ->
     ok = gen_tcp:close(Socket),
     %% TODO: assert Publish2 deleted on broker
     %% reconnect
+    {ok, Socket1} = mqtt5_v4compat:do_client_connect(Connect, Connack2, [], Config),
+    ok = mqtt5_v4compat:expect_packet(Socket1, "dup publish", PublishDup, Config),
+    ok = gen_tcp:send(Socket1, Puback),
+    disable_on_publish(),
+    disable_on_subscribe(),
+    ok = expect_alive(Socket1),
+    ok = gen_tcp:close(Socket1).
+
+publish_b2c_socket_error_qos1_test(Config) ->
+    %% A socket error on the connection of a persistent session (as when a
+    %% write to a connection the client has closed fails) must hand the
+    %% unacknowledged QoS 1 message back to the queue, as a closed socket does.
+    connection_failure_qos1(Config, "sockerr",
+                            fun(_Socket, SessionPid) ->
+                                    SessionPid ! {tcp_error, undefined, econnreset}
+                            end).
+
+publish_b2c_send_failed_qos1_test(Config) ->
+    %% A failed asynchronous write ({inet_reply, _, {error, _}}, vmq_ranch
+    %% handle_message/2) must also hand the message back.
+    connection_failure_qos1(Config, "sendfail",
+                            fun(_Socket, SessionPid) ->
+                                    SessionPid ! {inet_reply, undefined, {error, closed}}
+                            end).
+
+publish_b2c_parse_error_qos1_test(Config) ->
+    %% Data that cannot be parsed (here a fixed header whose remaining
+    %% length never ends) closes the connection; the session must hand the
+    %% unacknowledged message back first.
+    connection_failure_qos1(Config, "parseerr",
+                            fun(Socket, _SessionPid) ->
+                                    ok = gen_tcp:send(Socket, <<16#30, 16#FF, 16#FF, 16#FF,
+                                                                16#FF, 16#FF, 16#FF, 16#FF>>)
+                            end).
+
+publish_b2c_oversize_qos1_test(Config) ->
+    %% A packet over max_message_size closes the connection; the session
+    %% must hand the unacknowledged message back first.
+    OldLimit = vmq_config:get_env(max_message_size),
+    vmq_config:set_env(max_message_size, 1024, false),
+    TooLarge = mqtt5_v4compat:gen_publish("qos1/oversize/test", 0,
+                                          binary:copy(<<"x">>, 2048), [], Config),
+    try
+        connection_failure_qos1(Config, "oversize",
+                                fun(Socket, _SessionPid) ->
+                                        ok = gen_tcp:send(Socket, TooLarge)
+                                end)
+    after
+        vmq_config:set_env(max_message_size, OldLimit, false)
+    end.
+
+%% A persistent session receives a QoS 1 message and does not acknowledge
+%% it; Trigger(Socket, SessionPid) then ends the connection in a way other
+%% than a closed socket. On reconnect the message must come again with DUP.
+connection_failure_qos1(Config, Name, Trigger) ->
+    ClientId = vmq_cth:ustr(Config) ++ "pub-qos1-" ++ Name ++ "-test",
+    Topic = "qos1/" ++ Name ++ "/test",
+    Payload = list_to_binary(Name ++ "-message"),
+    Connect = mqtt5_v4compat:gen_connect(ClientId,
+                                         [{keepalive, 60}, {clean_session, false}], Config),
+    Connack1 = mqtt5_v4compat:gen_connack(success, Config),
+    Connack2 = mqtt5_v4compat:gen_connack(true, success, Config),
+    Subscribe = mqtt5_v4compat:gen_subscribe(3267, Topic, 1, Config),
+    Suback = mqtt5_v4compat:gen_suback(3267, 1, Config),
+    Publish = mqtt5_v4compat:gen_publish(Topic, 1, Payload, [{mid, 1}], Config),
+    PublishDup = mqtt5_v4compat:gen_publish(Topic, 1, Payload,
+                                            [{mid, 1}, {dup, true}], Config),
+    Puback = mqtt5_v4compat:gen_puback(1, Config),
+    enable_on_publish(),
+    enable_on_subscribe(),
+    {ok, Socket} = mqtt5_v4compat:do_client_connect(Connect, Connack1, [], Config),
+    ok = gen_tcp:send(Socket, Subscribe),
+    ok = mqtt5_v4compat:expect_packet(Socket, "suback", Suback, Config),
+    helper_pub_qos1("test-helper", 1, Publish, Config),
+    %% received, never acknowledged
+    ok = mqtt5_v4compat:expect_packet(Socket, "publish", Publish, Config),
+    {ok, _QPid, [SessionPid]} = vmq_reg:get_session_pids({"", list_to_binary(ClientId)}),
+    MRef = monitor(process, SessionPid),
+    Trigger(Socket, SessionPid),
+    receive
+        {'DOWN', MRef, process, SessionPid, _} -> ok
+    after 5000 ->
+        throw(session_still_running)
+    end,
+    gen_tcp:close(Socket),
     {ok, Socket1} = mqtt5_v4compat:do_client_connect(Connect, Connack2, [], Config),
     ok = mqtt5_v4compat:expect_packet(Socket1, "dup publish", PublishDup, Config),
     ok = gen_tcp:send(Socket1, Puback),

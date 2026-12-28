@@ -32,11 +32,13 @@
          connect_partial_chain_other_intermediate_chain_test/1,
          connect_partial_chain_leaf_in_cafile_test/1,
          connect_partial_chain_cafile_reload_test/1,
-         connect_partial_chain_tlsv1_3_test/1,
-         partial_chain_requires_cafile_test/1,
-         connect_partial_chain_off_test/1]).
+          connect_partial_chain_tlsv1_3_test/1,
+          partial_chain_requires_cafile_test/1,
+          connect_partial_chain_off_test/1,
+          publish_write_failed_qos1_test/1]).
 
--export([hook_preauth_success/5, hook_conn_opts_handler/5, hook_conn_opts_handler/6]).
+-export([hook_preauth_success/5, hook_conn_opts_handler/5, hook_conn_opts_handler/6,
+         hook_auth_on_subscribe/3, hook_auth_on_publish/6]).
 
 %% ===================================================================
 %% common_test callbacks
@@ -249,7 +251,8 @@ all() ->
 
 all_no_auth() ->
     [connect_no_auth_test,
-     connect_no_auth_wrong_ca_test].
+     connect_no_auth_wrong_ca_test,
+     publish_write_failed_qos1_test].
 
 all_cert_auth() ->
     [connect_cert_auth_test,
@@ -635,10 +638,72 @@ connect_partial_chain_off_test(_) ->
                                {certfile, ssl_path("client-chain.crt")},
                                {keyfile, ssl_path("client.key")}])).
 
+publish_write_failed_qos1_test(_) ->
+    %% A persistent session over TLS holds an unacknowledged QoS 1 message
+    %% when its socket breaks under it. The next write to the client fails
+    %% (ssl:send/2 returns an error, vmq_ranch internal_flush/1); the session
+    %% must hand the unacknowledged messages back to its queue, so that the
+    %% first message comes again with DUP on reconnect.
+    ClientId = "ssl-write-failed-test",
+    Topic = "ssl/write/failed",
+    Connect = packet:gen_connect(ClientId, [{keepalive, 60}, {clean_session, false}]),
+    Subscribe = packet:gen_subscribe(3301, Topic, 1),
+    Suback = packet:gen_suback(3301, 1),
+    Publish1 = packet:gen_publish(Topic, 1, <<"message-1">>, [{mid, 1}]),
+    PublishDup1 = packet:gen_publish(Topic, 1, <<"message-1">>, [{mid, 1}, {dup, true}]),
+    Puback1 = packet:gen_puback(1),
+    ok = vmq_plugin_mgr:enable_module_plugin(
+           auth_on_subscribe, ?MODULE, hook_auth_on_subscribe, 3),
+    ok = vmq_plugin_mgr:enable_module_plugin(
+           auth_on_publish, ?MODULE, hook_auth_on_publish, 6),
+    SSock = ssl_client_connect(Connect, packet:gen_connack(0)),
+    ok = ssl:send(SSock, Subscribe),
+    ok = packet:expect_packet(ssl, SSock, "suback", Suback),
+    ok = ssl_publish_qos1(Topic, <<"message-1">>),
+    %% received, never acknowledged
+    ok = packet:expect_packet(ssl, SSock, "publish", Publish1),
+    {ok, _QPid, [SessionPid]} = vmq_reg:get_session_pids({"", list_to_binary(ClientId)}),
+    MRef = monitor(process, SessionPid),
+    %% Break the broker side of the TLS connection under the session: the
+    %% session process is not told, its next ssl:send/2 fails.
+    {ssl, ServerSock} = element(2, sys:get_state(SessionPid)),
+    ok = ssl:close(ServerSock),
+    true = is_process_alive(SessionPid),
+    %% A second message makes the session write to the broken socket.
+    ok = ssl_publish_qos1(Topic, <<"message-2">>),
+    receive
+        {'DOWN', MRef, process, SessionPid, _} -> ok
+    after 5000 ->
+        throw(session_still_running)
+    end,
+    _ = ssl:close(SSock),
+    SSock1 = ssl_client_connect(Connect, packet:gen_connack(true, 0)),
+    ok = packet:expect_packet(ssl, SSock1, "dup publish", PublishDup1),
+    ok = ssl:send(SSock1, Puback1),
+    ok = ssl:close(SSock1).
+
+ssl_client_connect(Connect, Connack) ->
+    {ok, SSock} = ssl:connect("localhost", 1888,
+                              [binary, {active, false}, {packet, raw},
+                               {cacerts, load_cacerts()}]),
+    ok = ssl:send(SSock, Connect),
+    ok = packet:expect_packet(ssl, SSock, "connack", Connack),
+    SSock.
+
+ssl_publish_qos1(Topic, Payload) ->
+    Connect = packet:gen_connect("ssl-write-failed-pub", [{keepalive, 60}]),
+    SSock = ssl_client_connect(Connect, packet:gen_connack(0)),
+    ok = ssl:send(SSock, packet:gen_publish(Topic, 1, Payload, [{mid, 7}])),
+    ok = packet:expect_packet(ssl, SSock, "puback", packet:gen_puback(7)),
+    ssl:close(SSock).
+
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %%% Hooks
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 hook_preauth_success(_, {"", <<"connect-success-test">>}, <<"test client">>, undefined, _) -> ok.
+
+hook_auth_on_subscribe(_, _, _) -> ok.
+hook_auth_on_publish(_, _, _, _, _, _) -> ok.
 
 hook_conn_opts_handler(_, {"", <<"connect-success-test">>}, <<"test client">>, _, _,
                         #{listener_addr := {127,0,0,1},
