@@ -1482,7 +1482,7 @@ handle_response(_Hook, _Decoded, _) ->
 
 -spec normalize_auth_error(any(), map()) -> {decoded_error, any()}.
 normalize_auth_error(Error, Opts) when is_list(Error) ->
-    Mods0 = normalize_properties(atomize_keys(Error), Opts),
+    Mods0 = normalize_auth_modifiers(atomize_keys(Error), Opts),
     case lists:keyfind(reason_code, 1, Mods0) of
         {reason_code, ReasonCode} when is_integer(ReasonCode) ->
             case auth_error_reason_code(ReasonCode) of
@@ -1848,6 +1848,39 @@ enc_topic(Topic) ->
     iolist_to_binary(Topic).
 
 -ifdef(TEST).
+auth_error_user_properties_test_() ->
+    UserProperties = [{<<"reason">>, <<"denied">>}, {<<"reason">>, <<"try later">>}, {<<>>, <<>>}],
+    [
+        begin
+            Encoded = [
+                [
+                    {<<"key">>, maybe_b64encode(Key, Opts)},
+                    {<<"val">>, maybe_b64encode(Value, Opts)}
+                ]
+             || {Key, Value} <- UserProperties
+            ],
+            Decoded = [
+                {<<"result">>, [
+                    {<<"error">>, [
+                        {<<"reason_code">>, 16#87},
+                        {<<"reason_string">>, <<"rejected">>},
+                        {<<"user_properties">>, Encoded}
+                    ]}
+                ]}
+            ],
+            ?_assertEqual(
+                {decoded_error, #{
+                    reason_code => ?NOT_AUTHORIZED,
+                    reason_string => <<"rejected">>,
+                    user_properties => UserProperties
+                }},
+                handle_response(Hook, Decoded, Opts)
+            )
+        end
+     || Hook <- [on_auth_m5, on_reauth_m5],
+        Opts <- [#{}, #{base64 => true}, #{base64 => false}]
+    ].
+
 parse_max_age_test() ->
     ?assertEqual(undefined, parse_max_age([])),
     ?assertEqual({error, badarg}, parse_max_age([<<"max-age=">>])),

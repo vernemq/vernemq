@@ -671,7 +671,13 @@ on_auth_m5(#{client := #{username := ?USERNAME, mountpoint := <<>>,
     {200, #{result =>
                 #{error =>
                     #{reason_code => 16#87,
-                      reason_string => <<"rejected">>}}}};
+                      reason_string => <<"rejected">>,
+                      user_properties => [
+                          #{key => base64:encode(<<"reason">>),
+                            val => base64:encode(<<"denied">>)},
+                          #{key => base64:encode(<<"reason">>),
+                            val => base64:encode(<<"try later">>)}
+                      ]}}}};
 on_auth_m5(#{client := #{username := ?USERNAME, mountpoint := <<>>,
                          client_id := <<"enhanced-webhook-client">>},
              mqtt := #{method := <<"AUTH_METHOD">>, properties :=

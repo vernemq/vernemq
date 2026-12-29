@@ -53,12 +53,14 @@ groups() ->
             enhanced_auth_no_other_packets,
             enhanced_auth_invalid_reason_code,
             enhanced_auth_invalid_plugin_result,
+            enhanced_auth_error_reason_codes,
             enhanced_auth_method_not_supported,
             enhanced_auth_server_rejects,
             enhanced_auth_new_auth_method_fails,
             reauthenticate,
             reauthenticate_rejects_registration,
             reauthenticate_server_rejects,
+            reauthenticate_error_reason_codes,
             unsubscribe_hook,
             subscribe_invalid_wildcard
         ],
@@ -551,6 +553,23 @@ enhanced_auth_invalid_plugin_result(_Config) ->
         on_auth_m5, ?MODULE, on_auth_invalid_result_hook, 1
     ).
 
+enhanced_auth_error_reason_codes(_Config) ->
+    ok = vmq_plugin_mgr:enable_module_plugin(
+        on_auth_m5, ?MODULE, on_auth_error_reason_code_hook, 1
+    ),
+    try
+        assert_auth_error_packets(initial_authentication, [
+            {?M5_BAD_USERNAME_OR_PASSWORD, ?M5_BAD_USERNAME_OR_PASSWORD},
+            {?M5_NOT_AUTHORIZED, ?M5_NOT_AUTHORIZED},
+            {?M5_SESSION_TAKEN_OVER, ?M5_IMPL_SPECIFIC_ERROR},
+            {?M5_PACKET_ID_IN_USE, ?M5_IMPL_SPECIFIC_ERROR}
+        ])
+    after
+        vmq_plugin_mgr:disable_module_plugin(
+            on_auth_m5, ?MODULE, on_auth_error_reason_code_hook, 1
+        )
+    end.
+
 enhanced_auth_method_not_supported(_Config) ->
     %% If the Server does not support the Authentication Method
     %% supplied by the Client, it MAY send a CONNACK with a Reason
@@ -774,6 +793,30 @@ reauthenticate_server_rejects(_Config) ->
         auth_on_register_m5, ?MODULE, auth_on_register_ok_hook, 6
     ).
 
+reauthenticate_error_reason_codes(_Config) ->
+    ok = vmq_plugin_mgr:enable_module_plugin(
+        on_auth_m5, ?MODULE, on_auth_reauth_invalid_hook, 1
+    ),
+    ok = vmq_plugin_mgr:enable_module_plugin(
+        on_reauth_m5, ?MODULE, on_auth_error_reason_code_hook, 1
+    ),
+    try
+        assert_auth_error_packets(reauthentication, [
+            {?M5_SESSION_TAKEN_OVER, ?M5_SESSION_TAKEN_OVER},
+            {?M5_NOT_AUTHORIZED, ?M5_NOT_AUTHORIZED},
+            {?M5_BAD_USERNAME_OR_PASSWORD, ?M5_IMPL_SPECIFIC_ERROR},
+            {?M5_BAD_AUTHENTICATION_METHOD, ?M5_IMPL_SPECIFIC_ERROR},
+            {?M5_PACKET_ID_IN_USE, ?M5_IMPL_SPECIFIC_ERROR}
+        ])
+    after
+        vmq_plugin_mgr:disable_module_plugin(
+            on_reauth_m5, ?MODULE, on_auth_error_reason_code_hook, 1
+        ),
+        vmq_plugin_mgr:disable_module_plugin(
+            on_auth_m5, ?MODULE, on_auth_reauth_invalid_hook, 1
+        )
+    end.
+
 reauthenticate_rejects_registration(_Config) ->
     ok = vmq_plugin_mgr:enable_module_plugin(
         on_auth_m5, ?MODULE, on_auth_reauth_invalid_hook, 1
@@ -864,6 +907,61 @@ subscribe_invalid_wildcard(_Config) ->
     {error, closed} = gen_tcp:recv(Socket, 0, 1000).
 
 %%%%% Helpers %%%%%
+assert_auth_error_packets(Flow, Cases) ->
+    Challenge = packetv5:gen_auth(
+        ?M5_CONTINUE_AUTHENTICATION, auth_props(?AUTH_METHOD, <<"challenge">>)
+    ),
+    lists:foreach(
+        fun(Stage) ->
+            lists:foreach(
+                fun({Code, ExpectedCode}) ->
+                    ErrorFrame =
+                        case Flow of
+                            initial_authentication ->
+                                packetv5:gen_connack(0, ExpectedCode, #{});
+                            reauthentication ->
+                                packetv5:gen_disconnect(ExpectedCode, #{})
+                        end,
+                    {StartData, FirstResponse} =
+                        case Stage of
+                            first_round -> {<<Code>>, ErrorFrame};
+                            continue_authentication -> {<<"Challenge">>, Challenge}
+                        end,
+                    {ok, Socket} = start_auth_error_exchange(Flow, StartData, FirstResponse),
+                    case Stage of
+                        first_round ->
+                            ok;
+                        continue_authentication ->
+                            Auth = packetv5:gen_auth(
+                                ?M5_CONTINUE_AUTHENTICATION, auth_props(?AUTH_METHOD, <<Code>>)
+                            ),
+                            ok = gen_tcp:send(Socket, Auth),
+                            ok = packetv5:expect_frame(Socket, ErrorFrame)
+                    end,
+                    {error, closed} = gen_tcp:recv(Socket, 0, 100)
+                end,
+                Cases
+            )
+        end,
+        [first_round, continue_authentication]
+    ).
+
+start_auth_error_exchange(initial_authentication, Data, Response) ->
+    Connect = packetv5:gen_connect(
+        "client-initial-auth-error-code", [{properties, auth_props(?AUTH_METHOD, Data)}]
+    ),
+    packetv5:do_client_connect(Connect, Response, []);
+start_auth_error_exchange(reauthentication, Data, Response) ->
+    Connect = packetv5:gen_connect(
+        "client-reauth-error-code", [{properties, auth_props(?AUTH_METHOD, <<"InitialOK">>)}]
+    ),
+    Connack = packetv5:gen_connack(0, ?M5_SUCCESS, auth_props(?AUTH_METHOD, <<"InitialOK">>)),
+    {ok, Socket} = packetv5:do_client_connect(Connect, Connack, []),
+    Auth = packetv5:gen_auth(?M5_REAUTHENTICATE, auth_props(?AUTH_METHOD, Data)),
+    ok = gen_tcp:send(Socket, Auth),
+    ok = packetv5:expect_frame(Socket, Response),
+    {ok, Socket}.
+
 auth_props(Method, Data) ->
     #{
         p_authentication_method => Method,
@@ -882,6 +980,13 @@ auth_on_register_must_not_run_hook(_, _, _, _, _, _) ->
 on_register_identity_hook(_, SubscriberId, Username, _) ->
     ets:insert(enhanced_auth_identity_test, {registered, SubscriberId, Username}),
     next.
+
+on_auth_error_reason_code_hook(#{
+    mqtt := #{properties := #{p_authentication_data := <<"Challenge">>}}
+}) ->
+    {ok, #{reason_code => ?CONTINUE_AUTHENTICATION, authentication_data => <<"challenge">>}};
+on_auth_error_reason_code_hook(#{mqtt := #{properties := #{p_authentication_data := <<Code>>}}}) ->
+    {error, #{reason_code => vmq_parser_mqtt5:rc2rcn(Code)}}.
 
 on_auth_bad_method_hook(#{mqtt := #{properties := #{p_authentication_data := _}}}) ->
     {error, #{reason_code => ?BAD_AUTHENTICATION_METHOD}}.

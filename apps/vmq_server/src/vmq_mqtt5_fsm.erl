@@ -2763,12 +2763,12 @@ validate_enhanced_auth_response(Hook, Context, {ok, Result}) when is_map(Result)
     end;
 validate_enhanced_auth_response(_Hook, _Context, {ok, _}) ->
     {error, invalid_modifiers};
-validate_enhanced_auth_response(Hook, _Context, {error, #{reason_code := ReasonCode} = Error}) ->
+validate_enhanced_auth_response(Hook, Context, {error, #{reason_code := ReasonCode} = Error}) ->
     OptionalError = maps:remove(reason_code, Error),
     case maps:keys(OptionalError) -- [reason_string, user_properties] of
         [] ->
             ValidationInput = OptionalError#{reason_code => ?SUCCESS},
-            validate_enhanced_auth_error(Hook, ReasonCode, ValidationInput);
+            validate_enhanced_auth_error(Hook, Context, ReasonCode, ValidationInput);
         _ ->
             {error, invalid_auth_error}
     end;
@@ -2834,10 +2834,12 @@ validate_auth_registration({ok, Registration}) when is_map(Registration) ->
 validate_auth_registration({ok, _}) ->
     error.
 
-validate_enhanced_auth_error(Hook, ReasonCode, ValidationInput) ->
+validate_enhanced_auth_error(
+    Hook, #{exchange := #{flow := Flow}}, ReasonCode, ValidationInput
+) ->
     case vmq_plugin_util:check_modifiers(Hook, ValidationInput) of
         #{reason_code := ?SUCCESS} = Validated ->
-            case is_auth_error_reason_code(ReasonCode) of
+            case is_auth_error_reason_code(Flow, ReasonCode) of
                 true ->
                     ValidatedError = maps:remove(reason_code, Validated),
                     {error, ValidatedError#{reason_code => ReasonCode}};
@@ -2848,7 +2850,9 @@ validate_enhanced_auth_error(Hook, ReasonCode, ValidationInput) ->
             {error, invalid_auth_error}
     end.
 
-is_auth_error_reason_code(ReasonCode) ->
+%% Initial authentication errors are sent in CONNACK, including errors after
+%% an AUTH challenge. MQTT 5.0 section 3.2.2.2, Table 3-1.
+is_auth_error_reason_code(initial_authentication, ReasonCode) ->
     lists:member(ReasonCode, [
         ?UNSPECIFIED_ERROR,
         ?MALFORMED_PACKET,
@@ -2861,14 +2865,33 @@ is_auth_error_reason_code(ReasonCode) ->
         ?SERVER_UNAVAILABLE,
         ?SERVER_BUSY,
         ?BANNED,
-        ?SERVER_SHUTTING_DOWN,
         ?BAD_AUTHENTICATION_METHOD,
+        ?TOPIC_NAME_INVALID,
+        ?PACKET_TOO_LARGE,
+        ?QUOTA_EXCEEDED,
+        ?PAYLOAD_FORMAT_INVALID,
+        ?RETAIN_NOT_SUPPORTED,
+        ?QOS_NOT_SUPPORTED,
+        ?USE_ANOTHER_SERVER,
+        ?SERVER_MOVED,
+        ?CONNECTION_RATE_EXCEEDED
+    ]);
+%% Reauthentication errors are sent in a server DISCONNECT. MQTT 5.0
+%% section 3.14.2.1, Table 3-10. Normal/client-only disconnect reasons are
+%% not authentication failures.
+is_auth_error_reason_code(reauthentication, ReasonCode) ->
+    lists:member(ReasonCode, [
+        ?UNSPECIFIED_ERROR,
+        ?MALFORMED_PACKET,
+        ?PROTOCOL_ERROR,
+        ?IMPL_SPECIFIC_ERROR,
+        ?NOT_AUTHORIZED,
+        ?SERVER_BUSY,
+        ?SERVER_SHUTTING_DOWN,
         ?KEEP_ALIVE_TIMEOUT,
         ?SESSION_TAKEN_OVER,
         ?TOPIC_FILTER_INVALID,
         ?TOPIC_NAME_INVALID,
-        ?PACKET_ID_IN_USE,
-        ?PACKET_ID_NOT_FOUND,
         ?RECEIVE_MAX_EXCEEDED,
         ?TOPIC_ALIAS_INVALID,
         ?PACKET_TOO_LARGE,
@@ -2908,6 +2931,105 @@ peertoa({_IP, _Port} = Peer) ->
     vmq_mqtt_fsm_util:peertoa(Peer).
 
 -ifdef(TEST).
+enhanced_auth_connack_error_reason_codes_test() ->
+    %% MQTT 5.0 Table 3-1, excluding Success.
+    assert_auth_error_reason_codes(initial_authentication, on_auth_m5, [
+        16#80,
+        16#81,
+        16#82,
+        16#83,
+        16#84,
+        16#85,
+        16#86,
+        16#87,
+        16#88,
+        16#89,
+        16#8A,
+        16#8C,
+        16#90,
+        16#95,
+        16#97,
+        16#99,
+        16#9A,
+        16#9B,
+        16#9C,
+        16#9D,
+        16#9F
+    ]).
+
+enhanced_auth_disconnect_error_reason_codes_test() ->
+    %% MQTT 5.0 Table 3-10, server error reasons only.
+    assert_auth_error_reason_codes(reauthentication, on_reauth_m5, [
+        16#80,
+        16#81,
+        16#82,
+        16#83,
+        16#87,
+        16#89,
+        16#8B,
+        16#8D,
+        16#8E,
+        16#8F,
+        16#90,
+        16#93,
+        16#94,
+        16#95,
+        16#96,
+        16#97,
+        16#98,
+        16#99,
+        16#9A,
+        16#9B,
+        16#9C,
+        16#9D,
+        16#9E,
+        16#9F,
+        16#A0,
+        16#A1,
+        16#A2
+    ]).
+
+assert_auth_error_reason_codes(Flow, Hook, AllowedCodes) ->
+    Context = #{exchange => #{flow => Flow}},
+    lists:foreach(
+        fun(Code) ->
+            ReasonCode =
+                case Code of
+                    %% rc2rcn/1 has a legacy spelling for this reason; test
+                    %% the canonical plugin API name rather than that alias.
+                    ?M5_UNSUPPORTED_PROTOCOL_VERSION ->
+                        ?UNSUPPORTED_PROTOCOL_VERSION;
+                    _ ->
+                        try rc2rcn(Code) of
+                            Name -> Name
+                        catch
+                            error:function_clause -> Code
+                        end
+                end,
+            Error = #{
+                reason_code => ReasonCode,
+                reason_string => <<"rejected">>,
+                user_properties => [{<<"key">>, <<"value">>}]
+            },
+            Expected =
+                case lists:member(Code, AllowedCodes) of
+                    true -> {error, Error};
+                    false -> {error, invalid_auth_reason_code}
+                end,
+            ?assertEqual(
+                {Code, Expected},
+                {Code, validate_enhanced_auth_response(Hook, Context, {error, Error})}
+            )
+        end,
+        lists:seq(0, 255)
+    ),
+    ?assertEqual(
+        {error, invalid_auth_reason_code},
+        validate_enhanced_auth_response(
+            Hook, Context, {error, #{reason_code => ?NORMAL_DISCONNECT}}
+        )
+    ).
+
 auth_on_subscribe_modifiers_filters_rejected_topics_test() ->
     User = <<"user">>,
     SubscriberId = {[], <<"client">>},

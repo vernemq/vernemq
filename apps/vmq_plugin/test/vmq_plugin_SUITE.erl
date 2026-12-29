@@ -224,6 +224,9 @@ all_till_ok_returns_selected_owner(_Config) ->
 auth_on_register_m5_modifier_contract(_Config) ->
     %% Preserve the historical auth_on_register_m5 schema. In particular,
     %% this validator inherits clean_session from auth_on_register.
+    LegacyLimits = #{max_inflight_messages => 20, retry_interval => 10},
+    LegacyLimits = vmq_plugin_util:check_modifiers(auth_on_register, LegacyLimits),
+    LegacyLimits = vmq_plugin_util:check_modifiers(auth_on_register_m5, LegacyLimits),
     #{clean_session := true} =
         vmq_plugin_util:check_modifiers(auth_on_register_m5, #{clean_session => true}),
     error = vmq_plugin_util:check_modifiers(auth_on_register_m5, #{clean_start => true}).
@@ -243,9 +246,7 @@ enhanced_auth_m5_registration_modifier_contract(_Config) ->
         username => <<"user">>,
         clean_start => true,
         max_message_rate => 100,
-        max_inflight_messages => 20,
         shared_subscription_policy => prefer_local,
-        retry_interval => 10,
         upgrade_qos => false,
         max_online_messages => 1000,
         max_offline_messages => 2000,
@@ -272,6 +273,8 @@ enhanced_auth_m5_registration_modifier_contract(_Config) ->
     InvalidModifiers = [
         #{unknown => true},
         #{clean_session => true},
+        #{max_inflight_messages => 20},
+        #{retry_interval => 10},
         #{max_message_size => -1},
         #{queue_type => invalid},
         #{shared_subscription_policy => invalid},
@@ -281,7 +284,15 @@ enhanced_auth_m5_registration_modifier_contract(_Config) ->
     ],
     lists:foreach(
         fun(Invalid) ->
-            error = vmq_plugin_util:check_modifiers(enhanced_auth_m5_registration, Invalid)
+            error = vmq_plugin_util:check_modifiers(enhanced_auth_m5_registration, Invalid),
+            lists:foreach(
+                fun(Hook) ->
+                    error = vmq_plugin_util:check_modifiers(Hook, #{
+                        reason_code => success, registration => Invalid
+                    })
+                end,
+                [on_auth_m5, on_reauth_m5]
+            )
         end,
         InvalidModifiers
     ).

@@ -146,12 +146,10 @@ modifiers(enhanced_auth_m5_registration) ->
         {username, fun val_binary/1},
         {clean_start, fun val_bool/1},
         {max_message_rate, fun val_non_neg_int/1},
-        {max_inflight_messages, fun val_non_neg_int/1},
         {shared_subscription_policy,
             val_enum_atom_fun([
                 prefer_local, local_only, random, prefer_online_before_local
             ])},
-        {retry_interval, fun val_non_neg_int/1},
         {upgrade_qos, fun val_bool/1},
         {max_online_messages, fun val_non_neg_int/1},
         {max_offline_messages, fun val_non_neg_int/1},

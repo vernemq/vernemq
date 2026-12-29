@@ -780,7 +780,19 @@ on_auth_m5_mqtt_flow_test(_) ->
                   #{?P_AUTHENTICATION_METHOD => <<"AUTH_METHOD">>,
                     ?P_AUTHENTICATION_DATA => <<"ReauthFinal">>}),
     ok = packetv5:expect_frame(Socket, ReauthIn2),
-    ok = gen_tcp:close(Socket),
+    RejectionProperties = #{
+        ?P_REASON_STRING => <<"rejected">>,
+        ?P_USER_PROPERTY => [{<<"reason">>, <<"denied">>},
+                             {<<"reason">>, <<"try later">>}]
+    },
+    RejectReauth = packetv5:gen_auth(
+                     ?M5_REAUTHENTICATE,
+                     #{?P_AUTHENTICATION_METHOD => <<"AUTH_METHOD">>,
+                       ?P_AUTHENTICATION_DATA => <<"Reject">>}),
+    ok = gen_tcp:send(Socket, RejectReauth),
+    RejectDisconnect = packetv5:gen_disconnect(?M5_NOT_AUTHORIZED, RejectionProperties),
+    ok = packetv5:expect_frame(Socket, RejectDisconnect),
+    {error, closed} = gen_tcp:recv(Socket, 0, 1000),
 
     RejectConnect = packetv5:gen_connect(
                       <<"enhanced-webhook-client">>,
@@ -790,7 +802,7 @@ on_auth_m5_mqtt_flow_test(_) ->
                           ?P_AUTHENTICATION_DATA => <<"Reject">>}}]),
     RejectConnack = packetv5:gen_connack(
                       0, ?M5_NOT_AUTHORIZED,
-                      #{?P_REASON_STRING => <<"rejected">>}),
+                      RejectionProperties),
     {ok, RejectSocket} = packetv5:do_client_connect(
                            RejectConnect, RejectConnack, [{port, Port}]),
     {error, closed} = gen_tcp:recv(RejectSocket, 0, 1000),
