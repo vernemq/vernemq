@@ -42,9 +42,26 @@ start(_StartType, _StartArgs) ->
             vmq_server_cli:init_registry(),
             start_user_plugins(),
             vmq_config:configure_node(),
+            start_listeners(),
             maybe_start_syslog(),
             R
     end.
+
+start_listeners() ->
+    Env = vmq_config:get_all_env(vmq_server),
+    configure_listeners(Env, []).
+
+configure_listeners([{listeners, _} = Item | Rest], Acc) ->
+    configure_listeners(Rest, [Item | Acc]);
+configure_listeners([{tcp_listen_options, _} = Item | Rest], Acc) ->
+    configure_listeners(Rest, [Item | Acc]);
+configure_listeners([_ | Rest], Acc) ->
+    configure_listeners(Rest, Acc);
+configure_listeners([], []) ->
+    %% no need to reconfigure listeners
+    ok;
+configure_listeners([], Acc) ->
+    vmq_ranch_config:reconfigure_listeners(Acc).
 
 start_user_plugins() ->
     Plugins = application:get_env(vmq_server, user_plugins, []),

@@ -18,6 +18,8 @@ init_per_group(mqttv4, Config) ->
     [{mqtt_version, 4} | Config];
 init_per_group(mqttv3, Config) ->
     [{mqtt_version, 3} | Config];
+init_per_group(mqttv5, Config) ->
+    [{mqtt_version, 5} | Config];
 init_per_group(inet, Config) ->
     [{inet_version, inet} | Config];
 init_per_group(inet6, Config) ->
@@ -51,8 +53,9 @@ groups() ->
                      ],
     [
      % we only run the ReconnectTests for mqttv4 as they consume quite some time
-     {mqttv4, [shuffle], Tests ++ ReconnectTests},
-     {mqttv3, [shuffle], Tests},
+     {mqttv4, [shuffle], Tests ++ [bridge_loop_prevention_test] ++ ReconnectTests},
+     {mqttv3, [shuffle], Tests ++ [bridge_loop_prevention_test]},
+     {mqttv5, [shuffle], [mqttv5_loop_prevention_test]},
      {inet, [shuffle], Tests},
      {inet6, [shuffle], Tests},
      {try_private_3, [shuffle], Tests},
@@ -63,6 +66,7 @@ all() ->
     [
      {group, mqttv4},
      {group, mqttv3},
+     {group, mqttv5},
      {group, inet6},
      {group, try_private_3},
      {group, try_private_4}
@@ -95,7 +99,9 @@ prefixes_test(Cfg) ->
 
             Subscribe = packet:gen_subscribe(1, "remote-in-prefix/bridge-in", 0),
             ok = packet:expect_packet(BrokerSocket, "subscribe", Subscribe),
-            ok = bridge_rec({subscribe, BridgePid}, 100),
+            ok = bridge_rec({subscribe, BridgePid,
+                             {[<<"local-out-prefix">>, <<"bridge-out">>],
+                              #{no_local => true, rap => false}}}, 100),
 
             %% out: publish to bridge and check it arrives at the broker
             ExpectPub0 = fun(Socket, Topic, Payload) ->
@@ -110,6 +116,88 @@ prefixes_test(Cfg) ->
             PublishBroker = packet:gen_publish("remote-in-prefix/bridge-in", 0, <<"bridge-in">>, []),
             ok = gen_tcp:send(BrokerSocket, PublishBroker),
             ok = bridge_rec({publish, [<<"local-in-prefix">>, <<"bridge-in">>], <<"bridge-in">>}, 100)
+        after
+            maybe_close(BrokerSocket)
+        end
+    after
+        maybe_close(SSocket)
+    end.
+
+mqttv5_loop_prevention_test(Cfg) ->
+    Inet = inet_version(Cfg),
+    start_bridge_plugin(#{
+      mqtt_version => 5,
+      inet_version => Inet,
+      qos => 0,
+      registry_fun => loop_prevention_bridge_reg,
+      topics => [{"bridge/#", both, 0, false, "", ""}]
+     }),
+    BridgePid = get_bridge_pid(Cfg),
+    Connack = packetv5:gen_connack(),
+    Subscribe = packetv5:gen_subscribe(
+                  1,
+                  [packetv5:gen_subtopic("bridge/#", 0, true, false, send_retain)],
+                  #{}),
+    Publish = packetv5:gen_publish("bridge/topic", 0, <<"message">>, []),
+    {ok, SSocket} = gen_tcp:listen(1890, [Inet, binary, {packet, raw},
+                                         {active, false}, {reuseaddr, true}]),
+    try
+        {ok, BrokerSocket} = gen_tcp:accept(SSocket),
+        try
+            {ok, _Connect, <<>>} = packetv5:receive_frame(BrokerSocket),
+            ok = gen_tcp:send(BrokerSocket, Connack),
+            ok = packetv5:expect_frame(BrokerSocket, Subscribe),
+
+            %% Publish locally and verify that it is exported once.
+            ok = pub_to_bridge(BridgePid, [<<"bridge">>, <<"topic">>], "message", 0),
+            ok = packetv5:expect_frame(BrokerSocket, Publish),
+
+            %% Echo the publication from the remote broker. It is imported locally,
+            %% but must not be exported through the same bridge again.
+            ok = gen_tcp:send(BrokerSocket, Publish),
+            ok = bridge_rec({publish, [<<"bridge">>, <<"topic">>], <<"message">>}, 100),
+            {error, timeout} = gen_tcp:recv(BrokerSocket, 0, 100)
+        after
+            maybe_close(BrokerSocket)
+        end
+    after
+        maybe_close(SSocket)
+    end.
+
+bridge_loop_prevention_test(Cfg) ->
+    Inet = inet_version(Cfg),
+    start_bridge_plugin(#{
+      mqtt_version => mqtt_version(Cfg),
+      inet_version => Inet,
+      qos => 0,
+      registry_fun => loop_prevention_bridge_reg,
+      topics => [{"bridge/#", both, 0, false, "", ""}]
+     }),
+    BridgePid = get_bridge_pid(Cfg),
+    Connect = packet:gen_connect("bridge-test", [{keepalive,60}, {clean_session, false},
+                                                  {proto_ver, mqtt_version(Cfg)}]),
+    Connack = packet:gen_connack(0),
+    Subscribe = packet:gen_subscribe(1, "bridge/#", 0),
+    Publish = packet:gen_publish("bridge/topic", 0, <<"message">>, []),
+    {ok, SSocket} = gen_tcp:listen(1890, [Inet, binary, {packet, raw},
+                                         {active, false}, {reuseaddr, true}]),
+    try
+        {ok, BrokerSocket} = gen_tcp:accept(SSocket),
+        try
+            ok = packet:expect_packet(BrokerSocket, "connect", Connect),
+            ok = gen_tcp:send(BrokerSocket, Connack),
+            ok = packet:expect_packet(BrokerSocket, "subscribe", Subscribe),
+
+            %% Publish locally and verify that it is exported once.
+            ok = pub_to_bridge(BridgePid, [<<"bridge">>, <<"topic">>], "message", 0),
+            ok = packet:expect_packet(BrokerSocket, "publish", Publish),
+
+            %% Echo the publication from the remote broker. It is imported locally,
+            %% but no_local prevents the bridge's local subscription from exporting
+            %% it back to the remote broker again.
+            ok = gen_tcp:send(BrokerSocket, Publish),
+            ok = bridge_rec({publish, [<<"bridge">>, <<"topic">>], <<"message">>}, 100),
+            {error, timeout} = gen_tcp:recv(BrokerSocket, 0, 100)
         after
             maybe_close(BrokerSocket)
         end
@@ -230,7 +318,7 @@ bridge_reconnect_qos1_test(Cfg) ->
     ok = gen_tcp:send(Bridge, Connack),
     BridgeProc =
     receive
-        {subscribe, Pid} ->
+        {subscribe, Pid, _Topic} ->
             Pid
     end,
     ok = packet:expect_packet(Bridge, "subscribe", Subscribe),
@@ -276,7 +364,7 @@ bridge_reconnect_qos2_test(Cfg) ->
     ok = gen_tcp:send(Bridge, Connack),
     BridgeProc =
     receive
-        {subscribe, Pid} ->
+        {subscribe, Pid, _Topic} ->
             Pid
     end,
     ok = packet:expect_packet(Bridge, "subscribe", Subscribe),
@@ -436,13 +524,14 @@ start_bridge_plugin(Opts) ->
     Max = maps:get(max_outgoing_buffered_messages, Opts, 100),
     Topics = maps:get(topics, Opts, [{"bridge/#", both, QoS, false, "", ""}]),
     Inet = maps:get(inet_version, Opts, inet),
+    RegistryFun = maps:get(registry_fun, Opts, bridge_reg),
     Localhost = case Inet of
                   inet6 -> inet:ntoa({0,0,0,0,0,0,0,1});
                   _ -> "localhost"
     end,
     application:load(vmq_bridge),
     application:set_env(vmq_bridge, registry_mfa,
-                        {?MODULE, bridge_reg, [self(), []]}),
+                        {?MODULE, RegistryFun, [self(), []]}),
     application:set_env(vmq_bridge, config,
                         {[
                           %% TCP Bridges
@@ -504,8 +593,8 @@ bridge_reg(ReportProc, _Opts) ->
                          ReportProc ! {publish, Topic, Payload},
                          ok
                  end,
-    SubscribeFun = fun(_Topic) ->
-                           ReportProc ! {subscribe, self()},
+    SubscribeFun = fun(Topic) ->
+                           ReportProc ! {subscribe, self(), Topic},
                            {ok, [1]}
                    end,
     UnsubscribeFun = fun(_Topic) ->
@@ -514,3 +603,33 @@ bridge_reg(ReportProc, _Opts) ->
                      end,
 {ok, #{publish_fun => PublishFun, register_fun => RegisterFun,
                      subscribe_fun => SubscribeFun, unsubscribe_fun => UnsubscribeFun}}.
+
+loop_prevention_bridge_reg(ReportProc, _Opts) ->
+    RegisterFun = fun() -> ok end,
+    PublishFun = fun(Topic, Payload, Opts) ->
+                         ReportProc ! {publish, Topic, Payload},
+                         case get(loop_prevention_subscription_opts) of
+                             #{no_local := true} ->
+                                 ok;
+                             _ ->
+                                 self() ! {deliver, Topic, Payload,
+                                           maps:get(qos, Opts, 0),
+                                           maps:get(retain, Opts, false),
+                                           false, {[],#{},[]}},
+                                 ok
+                         end
+                 end,
+    SubscribeFun = fun
+                       ({_Topic, SubOpts}) ->
+                           put(loop_prevention_subscription_opts, SubOpts),
+                           {ok, [0]};
+                       (_Topic) ->
+                           put(loop_prevention_subscription_opts, #{}),
+                           {ok, [0]}
+                   end,
+    UnsubscribeFun = fun(_Topic) ->
+                             erase(loop_prevention_subscription_opts),
+                             ok
+                     end,
+    {ok, #{publish_fun => PublishFun, register_fun => RegisterFun,
+           subscribe_fun => SubscribeFun, unsubscribe_fun => UnsubscribeFun}}.

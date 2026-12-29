@@ -54,9 +54,21 @@ start_link(Ref, Transport, Opts) ->
     {ok, Pid}.
 
 init(Ref, Parent, Transport, Opts) ->
+    case maybe_recv_proxy_header(Ref, Opts) of
+        {ok, ProxyInfo} ->
+            init_after_proxy_header(Ref, Parent, Transport, Opts, ProxyInfo);
+        {error, {proxy_protocol_error, Error}} ->
+            ?LOG_WARNING("Proxy Protocol Error: ~p~n", [Error]),
+            ok;
+        {error, Reason} ->
+            ?LOG_DEBUG("could not get proxy protocol header: ~p", [Reason]),
+            ok
+    end.
+
+init_after_proxy_header(Ref, Parent, Transport, Opts, ProxyInfo) ->
     {ok, Socket} = ranch:handshake(Ref),
 
-    case peer_info(Socket, Transport, Opts) of
+    case peer_info(Socket, Transport, Opts, ProxyInfo) of
         {ok, {Peer, NewOpts}} ->
             FsmMod = proplists:get_value(fsm_mod, Opts, vmq_mqtt_pre_init),
             FsmState = FsmMod:init(Peer, NewOpts),
@@ -101,59 +113,59 @@ init(Ref, Parent, Transport, Opts) ->
             ok
     end.
 
--spec peer_info(any(), any(), list(any())) -> {ok, {peer(), list(any())}} | {error, any()}.
-peer_info(Socket, Transport, Opts) ->
+-spec maybe_recv_proxy_header(ranch:ref(), list(any())) ->
+    {ok, undefined | map()} | {error, any()}.
+maybe_recv_proxy_header(Ref, Opts) ->
     case lists:keyfind(proxy_header, 1, Opts) of
         {proxy_header, true} ->
-            case Transport:recv_proxy_header(Socket, 10000) of
-                % request is not proxied, but direct. (like from a loadbalancer healthcheck)
-                {ok, #{command := local, version := _}} ->
-                    peer_info_no_proxy(undefined, Socket, Transport, Opts);
-                {ok,
-                    #{
-                        src_address := SrcAddr,
-                        src_port := SrcPort
-                    } = ProxyInfo} ->
-                    Peer = {SrcAddr, SrcPort},
-                    UseCN = proplists:get_value(proxy_protocol_use_cn_as_username, Opts, true),
-                    case {maps:get(ssl, ProxyInfo, #{}), UseCN} of
-                        {#{cn := CN}, true} ->
-                            {ok, {Peer, [{preauth, CN} | Opts]}};
-                        _ ->
-                            peer_info_no_proxy(Peer, Socket, Transport, Opts)
-                    end;
-                {error, 'protocol_error', Error} ->
+            Timeout = proplists:get_value(proxy_protocol_timeout, Opts, 10000),
+            case ranch:recv_proxy_header(Ref, Timeout) of
+                {ok, ProxyInfo} ->
+                    {ok, ProxyInfo};
+                {error, protocol_error, Error} ->
                     {error, {proxy_protocol_error, Error}};
                 {error, Error} ->
                     {error, Error}
             end;
         _ ->
-            peer_info_no_proxy(undefined, Socket, Transport, Opts)
+            {ok, undefined}
     end.
 
-peer_info_no_proxy(undefined, Socket, Transport, Opts) ->
+-spec peer_info(any(), any(), list(any()), undefined | map()) ->
+    {ok, {peer(), list(any())}} | {error, any()}.
+peer_info(Socket, Transport, Opts, undefined) ->
+    peer_info_no_proxy(undefined, Socket, Transport, Opts, undefined);
+peer_info(Socket, Transport, Opts, ProxyInfo) ->
+    peer_info_proxy(Socket, Transport, Opts, ProxyInfo).
+
+peer_info_proxy(Socket, Transport, Opts, #{command := local, version := _} = ProxyInfo) ->
+    peer_info_no_proxy(undefined, Socket, Transport, Opts, ProxyInfo);
+peer_info_proxy(
+    Socket,
+    Transport,
+    Opts,
+    #{src_address := SrcAddr, src_port := SrcPort} = ProxyInfo
+) ->
+    Peer = {SrcAddr, SrcPort},
+    UseCN = proplists:get_value(proxy_protocol_use_cn_as_username, Opts, true),
+    RequireVerified = proplists:get_value(proxy_protocol_require_verified_client_cert, Opts, true),
+    case {UseCN, vmq_proxy_protocol:cn_as_username(ProxyInfo, RequireVerified)} of
+        {true, {ok, CN}} ->
+            {ok, {Peer, [{preauth, CN} | maybe_add_conn_opts(Socket, Transport, Opts, ProxyInfo)]}};
+        _ ->
+            peer_info_no_proxy(Peer, Socket, Transport, Opts, ProxyInfo)
+    end.
+
+peer_info_no_proxy(undefined, Socket, Transport, Opts, ProxyInfo) ->
     case Transport:peername(Socket) of
         {ok, Peer} ->
-            peer_info_no_proxy(Peer, Socket, Transport, Opts);
+            peer_info_no_proxy(Peer, Socket, Transport, Opts, ProxyInfo);
         {error, Error} ->
             {error, Error}
     end;
-peer_info_no_proxy(Peer, Socket, Transport, Opts) ->
+peer_info_no_proxy(Peer, Socket, Transport, Opts, ProxyInfo) ->
     UseCN = proplists:get_value(use_identity_as_username, Opts, false),
-    ForwardConnOpts = proplists:get_value(forward_connection_opts, Opts, false),
-    Opts1 =
-        case {Transport, ForwardConnOpts} of
-            {ranch_ssl, true} ->
-                [
-                    {conn_opts, #{
-                        client_cert => vmq_ssl:client_cert(Socket),
-                        tls_sni => vmq_ssl:socket_to_tls_sni(Socket)
-                    }}
-                    | Opts
-                ];
-            _ ->
-                Opts
-        end,
+    Opts1 = maybe_add_conn_opts(Socket, Transport, Opts, ProxyInfo),
     case {Transport, UseCN} of
         {ranch_ssl, true} ->
             CN = vmq_ssl:socket_to_common_name(Socket),
@@ -161,6 +173,32 @@ peer_info_no_proxy(Peer, Socket, Transport, Opts) ->
         _ ->
             {ok, {Peer, Opts1}}
     end.
+
+maybe_add_conn_opts(Socket, ranch_ssl, Opts, ProxyInfo) ->
+    case proplists:get_value(forward_connection_opts, Opts, false) of
+        true ->
+            ConnOpts0 = #{
+                client_cert => vmq_ssl:client_cert(Socket),
+                tls_sni => vmq_ssl:socket_to_tls_sni(Socket)
+            },
+            ConnOpts =
+                case ProxyInfo of
+                    M when is_map(M) -> ConnOpts0#{proxy_protocol => M};
+                    _ -> ConnOpts0
+                end,
+            [{conn_opts, ConnOpts} | Opts];
+        false ->
+            Opts
+    end;
+maybe_add_conn_opts(_, ranch_tcp, Opts, ProxyInfo) ->
+    case {proplists:get_value(forward_connection_opts, Opts, false), ProxyInfo} of
+        {true, M} when is_map(M) ->
+            [{conn_opts, #{proxy_protocol => M}} | Opts];
+        _ ->
+            Opts
+    end;
+maybe_add_conn_opts(_, _, Opts, _) ->
+    Opts.
 
 start_accepting_messages(MaskedSocket, FsmState, FsmMod, Transport, Parent, ActiveN) ->
     active(MaskedSocket, ActiveN),
@@ -201,7 +239,9 @@ loop_(#st{} = State) ->
         loop_(internal_flush(State))
     end;
 loop_({exit, Reason, State}) ->
-    _ = internal_flush(State),
+    %% The session was already told (or stopped by itself): send what is
+    %% pending without telling it again.
+    _ = send_pending(State),
     teardown(State, Reason).
 
 teardown(#st{socket = Socket, fsm_mod = FsmMod, fsm_state = FsmState}, Reason) ->
@@ -262,7 +302,7 @@ handle_message({ProtoClosed, _}, #st{proto_tag = {_, ProtoClosed, _, _}, fsm_mod
     {exit, normal, State};
 handle_message({ProtoErr, _, Error}, #st{proto_tag = {_, _, ProtoErr, _}} = State) ->
     _ = vmq_metrics:incr_socket_error(),
-    {exit, Error, State};
+    socket_error(Error, State);
 handle_message(
     {ProtoPassive, _}, #st{proto_tag = {_, _, _, ProtoPassive}, throttled = true} = State
 ) ->
@@ -273,7 +313,7 @@ handle_message(
 ) ->
     case active(Socket, ActiveN) of
         ok -> State;
-        {error, Reason} -> {exit, Reason, State}
+        {error, Reason} -> socket_error(Reason, State)
     end;
 handle_message(
     {?TO_SESSION, Msg}, #st{pending = Pending, fsm_state = FsmState0, fsm_mod = FsmMod} = State
@@ -290,7 +330,7 @@ handle_message(
 handle_message({inet_reply, _, ok}, State) ->
     State;
 handle_message({inet_reply, _, Status}, State) ->
-    {exit, {send_failed, Status}, State};
+    socket_error({send_failed, Status}, State);
 handle_message({set_sock_opts, Opts}, #st{socket = S} = State) ->
     setopts(S, Opts),
     State;
@@ -300,7 +340,7 @@ handle_message(restart_work, #st{throttled = true, socket = Socket, active_n = A
         #st{} = State1 ->
             case active(Socket, ActiveN) of
                 ok -> State1;
-                {error, Reason} -> {exit, Reason, State1}
+                {error, Reason} -> socket_error(Reason, State1)
             end;
         Other ->
             Other
@@ -369,13 +409,13 @@ handle_data(Data, Proto, FsmMod, FsmState0, Socket, Pending, Buffer, State) ->
                 "[~p] parse error '~p' for data: ~p and  parser state: ~p",
                 [Proto, Reason, Data, Buffer]
             ),
-            {exit, Reason, State#st{pending = [Pending | Out]}};
+            parse_error(Reason, State#st{pending = [Pending | Out]});
         {error, Reason} ->
             ?LOG_DEBUG(
                 "[~p] parse error '~p' for data: ~p and  parser state: ~p",
                 [Proto, Reason, Data, Buffer]
             ),
-            {exit, Reason, State}
+            parse_error(Reason, State)
     end.
 
 process_buffer(_Proto, #st{buffer = <<>>} = State) ->
@@ -412,7 +452,13 @@ maybe_flush(#st{pending = Pending} = State) ->
             State
     end.
 
-internal_flush(#st{pending = Pending, socket = Socket} = State) ->
+internal_flush(State) ->
+    case send_pending(State) of
+        {error, Reason} -> socket_error(Reason, State);
+        #st{} = State1 -> State1
+    end.
+
+send_pending(#st{pending = Pending, socket = Socket} = State) ->
     case iolist_size(Pending) of
         0 ->
             State#st{pending = []};
@@ -422,9 +468,33 @@ internal_flush(#st{pending = Pending, socket = Socket} = State) ->
                     _ = vmq_metrics:incr_bytes_sent(NrOfBytes),
                     State#st{pending = []};
                 {error, Reason} ->
-                    {exit, Reason, State}
+                    {error, Reason}
             end
     end.
+
+%% The connection failed (socket error or failed write). Tell the session,
+%% then drop what is pending: the socket is broken, and the exit clause of
+%% loop_/1 must not retry the write that failed.
+socket_error(Reason, State) ->
+    ok = disconnect_session(State),
+    {exit, Reason, State#st{pending = []}}.
+
+%% The client sent data that cannot be parsed (including a packet over the
+%% size limit). Tell the session; the socket still works, so what is pending
+%% is still sent by the exit clause of loop_/1.
+parse_error(Reason, State) ->
+    ok = disconnect_session(State),
+    {exit, Reason, State}.
+
+%% Tell the session that the connection ends, as the closed-socket clause
+%% does, so that it hands its unacknowledged messages back to its queue
+%% (vmq_queue:set_last_waiting_acks) and schedules the will before the
+%% process exits. ?NORMAL_DISCONNECT is the one reason every FSM module
+%% (vmq_mqtt_pre_init included) accepts; the DISCONNECT frame the MQTT 5 FSM
+%% returns is dropped, as for a closed socket.
+disconnect_session(#st{fsm_mod = FsmMod, fsm_state = FsmState}) ->
+    _ = FsmMod:msg_in({disconnect, ?NORMAL_DISCONNECT}, FsmState),
+    ok.
 
 %% gen_tcp:send/2 does a selective receive of {inet_reply, Sock,
 %% Status} to obtain the result. That is bad when it is called from

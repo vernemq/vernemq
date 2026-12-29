@@ -495,6 +495,14 @@ pre_connect_auth(_, State) ->
     | {state(), {throttle, duration_ms(), [binary()]}}
     | {stop, any(), [binary()]}.
 connected(
+    #mqtt5_publish{topic = [], properties = Properties},
+    State
+) when not is_map_key(p_topic_alias, Properties) ->
+    %% MQTT 5.0 section 3.3.2.1: an empty Topic Name without a Topic Alias
+    %% is a Protocol Error, not a recoverable publish failure.
+    _ = vmq_metrics:incr(?MQTT5_PUBLISH_RECEIVED),
+    terminate(?PROTOCOL_ERROR, State);
+connected(
     #mqtt5_publish{
         message_id = MessageId,
         topic = Topic,
@@ -2491,6 +2499,7 @@ frame_error_rcn('no_+_allowed_in_word') -> ?TOPIC_FILTER_INVALID;
 frame_error_rcn('no_#_allowed_in_word') -> ?TOPIC_FILTER_INVALID;
 frame_error_rcn('no_+_allowed_in_publish') -> ?TOPIC_NAME_INVALID;
 frame_error_rcn('no_#_allowed_in_publish') -> ?TOPIC_NAME_INVALID;
+frame_error_rcn(duplicate_subscription_id) -> ?PROTOCOL_ERROR;
 frame_error_rcn(_) -> ?MALFORMED_PACKET.
 
 msg_expiration(#{p_message_expiry_interval := ExpireAfter}) ->
@@ -2508,10 +2517,10 @@ maybe_add_topic_alias_max(Props, #state{topic_alias_max = 0}) ->
 maybe_add_topic_alias_max(Props, #state{topic_alias_max = Max}) ->
     Props#{p_topic_alias_max => Max}.
 
-maybe_get_topic_alias_max(#{p_topic_alias_max := Max}, ConfigMax) when Max > 0 ->
-    min(Max, ConfigMax);
-maybe_get_topic_alias_max(_, ConfigMax) ->
-    ConfigMax.
+maybe_get_topic_alias_max(#{p_topic_alias_max := ClientMax}, ConfigMax) ->
+    min(ClientMax, ConfigMax);
+maybe_get_topic_alias_max(_, _ConfigMax) ->
+    0.
 
 maybe_set_receive_maximum(Props, ?FC_RECEIVE_MAX) ->
     Props;
@@ -2589,6 +2598,8 @@ filter_outgoing_pub_props(#vmq_msg{properties = Props} = Msg) ->
 
 get_sub_id(#{p_subscription_id := [SubId]}) ->
     SubId;
+get_sub_id(#{p_subscription_id := SubIds}) ->
+    error({invalid_subscription_ids, SubIds});
 get_sub_id(_) ->
     undefined.
 
@@ -3029,6 +3040,13 @@ assert_auth_error_reason_codes(Flow, Hook, AllowedCodes) ->
             Hook, Context, {error, #{reason_code => ?NORMAL_DISCONNECT}}
         )
     ).
+
+topic_alias_max_out_test() ->
+    ?assertEqual(0, maybe_get_topic_alias_max(#{}, 10)),
+    ?assertEqual(0, maybe_get_topic_alias_max(#{p_topic_alias_max => 0}, 10)),
+    ?assertEqual(3, maybe_get_topic_alias_max(#{p_topic_alias_max => 3}, 10)),
+    ?assertEqual(3, maybe_get_topic_alias_max(#{p_topic_alias_max => 10}, 3)),
+    ?assertEqual(0, maybe_get_topic_alias_max(#{p_topic_alias_max => 10}, 0)).
 
 auth_on_subscribe_modifiers_filters_rejected_topics_test() ->
     User = <<"user">>,

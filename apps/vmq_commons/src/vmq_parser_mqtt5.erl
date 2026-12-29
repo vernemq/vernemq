@@ -244,6 +244,8 @@ variable(<<?PUBCOMP:4, 0:4>>, <<MessageId:16/big, ReasonCode:8, Rest/binary>>) w
     end;
 variable(<<?SUBSCRIBE:4, 0:2, 1:1, 0:1>>, <<MessageId:16/big, Rest/binary>>) when MessageId > 0 ->
     case parse_properties(Rest, ?allowedSubProps) of
+        {ok, #{p_subscription_id := [_, _ | _]}, _Topics} ->
+            {error, duplicate_subscription_id};
         {ok, Properties, Topics} ->
             case parse_topics(Topics, ?SUBSCRIBE, []) of
                 {ok, ParsedTopics} ->
@@ -750,6 +752,7 @@ ensure_utf8(Bin) when is_binary(Bin) ->
     case {unicode:characters_to_binary(Bin, utf8, utf8), binary:match(Bin, <<0>>)} of
         % Invalid UTF-8
         {{error, _, _}, _} -> {error, invalid_utf8_string};
+        {{incomplete, _, _}, _} -> {error, invalid_utf8_string};
         % NULL character found
         {_, {_, _}} -> {error, invalid_utf8_string};
         {X, nomatch} -> {ok, X}
@@ -1079,7 +1082,13 @@ parse_properties(<<?M5P_RESPONSE_TOPIC:8, _Rest/binary>>, #{p_response_topic := 
 parse_properties(
     <<?M5P_RESPONSE_TOPIC:8, Len:16/big, Val:Len/binary, Rest/binary>>, Acc, AllowedProps
 ) ->
-    check_property(Rest, Acc, ?M5P_RESPONSE_TOPIC, p_response_topic, Val, AllowedProps);
+    %% Response Topic is a UTF-8 Encoded String, not Binary Data.
+    case ensure_utf8(Val) of
+        {ok, Topic} ->
+            check_property(Rest, Acc, ?M5P_RESPONSE_TOPIC, p_response_topic, Topic, AllowedProps);
+        {error, _} = E ->
+            E
+    end;
 parse_properties(
     <<?M5P_CORRELATION_DATA:8, _Rest/binary>>, #{p_correlation_data := _}, _AllowedProps
 ) ->

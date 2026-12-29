@@ -71,6 +71,10 @@ groups() ->
          publish_b2c_qos2_duplicate_test,
          publish_c2b_qos2_duplicate_test,
          publish_b2c_disconnect_qos1_test,
+         publish_b2c_socket_error_qos1_test,
+         publish_b2c_send_failed_qos1_test,
+         publish_b2c_parse_error_qos1_test,
+         publish_b2c_oversize_qos1_test,
          publish_b2c_disconnect_qos2_test,
          queued_publish_uses_effective_qos_test,
          publish_c2b_disconnect_qos2_test,
@@ -81,9 +85,10 @@ groups() ->
          drop_dollar_topic_publish,
          message_size_exceeded_close,
          shared_subscription_offline,
-         shared_subscription_online_first,
-         direct_plugin_exports_test,
-         direct_plugin_exports_test_subinfo
+          shared_subscription_online_first,
+          direct_plugin_exports_test,
+          direct_plugin_exports_no_local_test,
+          direct_plugin_exports_test_subinfo
         ],
     [
      {mqttv3, [shuffle], [
@@ -111,7 +116,9 @@ groups() ->
                    message_expiry_while_waiting_for_receive_maximum,
                    publish_c2b_topic_alias,
                    publish_c2b_invalid_topic_alias,
+                   publish_c2b_empty_topic_without_alias,
                    publish_b2c_topic_alias,
+                   publish_b2c_topic_alias_respects_client_max,
                    forward_properties,
                    not_allowed_properties,
                    max_packet_size,
@@ -308,6 +315,91 @@ publish_b2c_disconnect_qos1_test(Config) ->
     ok = gen_tcp:close(Socket),
     %% TODO: assert Publish2 deleted on broker
     %% reconnect
+    {ok, Socket1} = mqtt5_v4compat:do_client_connect(Connect, Connack2, [], Config),
+    ok = mqtt5_v4compat:expect_packet(Socket1, "dup publish", PublishDup, Config),
+    ok = gen_tcp:send(Socket1, Puback),
+    disable_on_publish(),
+    disable_on_subscribe(),
+    ok = expect_alive(Socket1),
+    ok = gen_tcp:close(Socket1).
+
+publish_b2c_socket_error_qos1_test(Config) ->
+    %% A socket error on the connection of a persistent session (as when a
+    %% write to a connection the client has closed fails) must hand the
+    %% unacknowledged QoS 1 message back to the queue, as a closed socket does.
+    connection_failure_qos1(Config, "sockerr",
+                            fun(_Socket, SessionPid) ->
+                                    SessionPid ! {tcp_error, undefined, econnreset}
+                            end).
+
+publish_b2c_send_failed_qos1_test(Config) ->
+    %% A failed asynchronous write ({inet_reply, _, {error, _}}, vmq_ranch
+    %% handle_message/2) must also hand the message back.
+    connection_failure_qos1(Config, "sendfail",
+                            fun(_Socket, SessionPid) ->
+                                    SessionPid ! {inet_reply, undefined, {error, closed}}
+                            end).
+
+publish_b2c_parse_error_qos1_test(Config) ->
+    %% Data that cannot be parsed (here a fixed header whose remaining
+    %% length never ends) closes the connection; the session must hand the
+    %% unacknowledged message back first.
+    connection_failure_qos1(Config, "parseerr",
+                            fun(Socket, _SessionPid) ->
+                                    ok = gen_tcp:send(Socket, <<16#30, 16#FF, 16#FF, 16#FF,
+                                                                16#FF, 16#FF, 16#FF, 16#FF>>)
+                            end).
+
+publish_b2c_oversize_qos1_test(Config) ->
+    %% A packet over max_message_size closes the connection; the session
+    %% must hand the unacknowledged message back first.
+    OldLimit = vmq_config:get_env(max_message_size),
+    vmq_config:set_env(max_message_size, 1024, false),
+    TooLarge = mqtt5_v4compat:gen_publish("qos1/oversize/test", 0,
+                                          binary:copy(<<"x">>, 2048), [], Config),
+    try
+        connection_failure_qos1(Config, "oversize",
+                                fun(Socket, _SessionPid) ->
+                                        ok = gen_tcp:send(Socket, TooLarge)
+                                end)
+    after
+        vmq_config:set_env(max_message_size, OldLimit, false)
+    end.
+
+%% A persistent session receives a QoS 1 message and does not acknowledge
+%% it; Trigger(Socket, SessionPid) then ends the connection in a way other
+%% than a closed socket. On reconnect the message must come again with DUP.
+connection_failure_qos1(Config, Name, Trigger) ->
+    ClientId = vmq_cth:ustr(Config) ++ "pub-qos1-" ++ Name ++ "-test",
+    Topic = "qos1/" ++ Name ++ "/test",
+    Payload = list_to_binary(Name ++ "-message"),
+    Connect = mqtt5_v4compat:gen_connect(ClientId,
+                                         [{keepalive, 60}, {clean_session, false}], Config),
+    Connack1 = mqtt5_v4compat:gen_connack(success, Config),
+    Connack2 = mqtt5_v4compat:gen_connack(true, success, Config),
+    Subscribe = mqtt5_v4compat:gen_subscribe(3267, Topic, 1, Config),
+    Suback = mqtt5_v4compat:gen_suback(3267, 1, Config),
+    Publish = mqtt5_v4compat:gen_publish(Topic, 1, Payload, [{mid, 1}], Config),
+    PublishDup = mqtt5_v4compat:gen_publish(Topic, 1, Payload,
+                                            [{mid, 1}, {dup, true}], Config),
+    Puback = mqtt5_v4compat:gen_puback(1, Config),
+    enable_on_publish(),
+    enable_on_subscribe(),
+    {ok, Socket} = mqtt5_v4compat:do_client_connect(Connect, Connack1, [], Config),
+    ok = gen_tcp:send(Socket, Subscribe),
+    ok = mqtt5_v4compat:expect_packet(Socket, "suback", Suback, Config),
+    helper_pub_qos1("test-helper", 1, Publish, Config),
+    %% received, never acknowledged
+    ok = mqtt5_v4compat:expect_packet(Socket, "publish", Publish, Config),
+    {ok, _QPid, [SessionPid]} = vmq_reg:get_session_pids({"", list_to_binary(ClientId)}),
+    MRef = monitor(process, SessionPid),
+    Trigger(Socket, SessionPid),
+    receive
+        {'DOWN', MRef, process, SessionPid, _} -> ok
+    after 5000 ->
+        throw(session_still_running)
+    end,
+    gen_tcp:close(Socket),
     {ok, Socket1} = mqtt5_v4compat:do_client_connect(Connect, Connack2, [], Config),
     ok = mqtt5_v4compat:expect_packet(Socket1, "dup publish", PublishDup, Config),
     ok = gen_tcp:send(Socket1, Puback),
@@ -1215,6 +1307,49 @@ publish_c2b_topic_alias(_Config) ->
     disable_on_subscribe(),
     ok.
 
+publish_c2b_empty_topic_without_alias(_Config) ->
+    %% An established alias must not make an empty topic valid unless the
+    %% PUBLISH itself includes the Topic Alias property.
+    enable_on_publish(),
+    try
+        lists:foreach(
+            fun({QoS, Max}) ->
+                {ok, _} = vmq_server_cmd:set_config(topic_alias_max_client, Max),
+                ClientId = "publish-c2b-empty-topic-" ++ integer_to_list(QoS) ++
+                    "-" ++ integer_to_list(Max),
+                Connect = packetv5:gen_connect(ClientId, [{keepalive, 60}]),
+                ConnackProps = case Max of
+                    0 -> #{};
+                    _ -> #{p_topic_alias_max => Max}
+                end,
+                Connack = packetv5:gen_connack(0, ?M5_CONNACK_ACCEPT, ConnackProps),
+                {ok, Socket} = packetv5:do_client_connect(Connect, Connack, []),
+                try
+                    case Max of
+                        0 -> ok;
+                        _ ->
+                            publish_qos1(Socket, "alias/topic", <<"setup">>, 1,
+                                #{p_topic_alias => 1})
+                    end,
+                    Publish = packetv5:gen_publish(<<>>, QoS, <<"zero-topic">>,
+                        [{mid, 7}]),
+                    %% Queue a PINGREQ on the same connection: the server must
+                    %% disconnect, rather than acknowledge and keep processing.
+                    ok = gen_tcp:send(Socket, [Publish, packetv5:gen_pingreq()]),
+                    {ok, #mqtt5_disconnect{
+                        reason_code = ?M5_PROTOCOL_ERROR, properties = #{}
+                    }, <<>>} = packetv5:receive_frame(Socket),
+                    {error, closed} = gen_tcp:recv(Socket, 0, 1000)
+                after
+                    gen_tcp:close(Socket)
+                end
+            end,
+            [{QoS, Max} || QoS <- [0, 1, 2], Max <- [0, 3]]
+        )
+    after
+        disable_on_publish()
+    end.
+
 publish_c2b_invalid_topic_alias(_Config) ->
     Cases = [
         {0, 1, "disabled"},
@@ -1288,6 +1423,48 @@ publish_b2c_topic_alias(Config) ->
     ok = gen_tcp:close(PubSocket),
     ok = gen_tcp:close(SubSocket),
 
+    disable_on_publish(),
+    disable_on_subscribe(),
+    ok.
+
+publish_b2c_topic_alias_respects_client_max(Config) ->
+    enable_on_publish(),
+    enable_on_subscribe(),
+    {ok, _} = vmq_server_cmd:set_config(topic_alias_max_broker, 3),
+
+    PubClientId = vmq_cth:ustr(Config) ++ "-pub",
+    PubConnect = packetv5:gen_connect(PubClientId, [{keepalive, 60}]),
+    Connack = packetv5:gen_connack(0, ?M5_CONNACK_ACCEPT, #{}),
+    {ok, PubSocket} = packetv5:do_client_connect(PubConnect, Connack, []),
+    BaseTopic = list_to_binary(vmq_cth:utopic(Config)),
+
+    Cases = [
+        {absent, [{keepalive, 60}]},
+        {zero, [{keepalive, 60}, {properties, #{p_topic_alias_max => 0}}]}
+    ],
+    lists:foreach(
+      fun({Name, ConnectOpts}) ->
+              Suffix = atom_to_binary(Name, utf8),
+              Topic = <<BaseTopic/binary, "/", Suffix/binary>>,
+              SubClientId = vmq_cth:ustr(Config) ++ "-sub-" ++ atom_to_list(Name),
+              SubConnect = packetv5:gen_connect(SubClientId, ConnectOpts),
+              {ok, SubSocket} = packetv5:do_client_connect(SubConnect, Connack, []),
+              Subscribe = packetv5:gen_subscribe(77, [packetv5:gen_subtopic(Topic, 0)], #{}),
+              ok = gen_tcp:send(SubSocket, Subscribe),
+              ok = packetv5:expect_frame(SubSocket, packetv5:gen_suback(77, [0], #{})),
+
+              lists:foreach(
+                fun(Payload) ->
+                        Publish = packetv5:gen_publish(Topic, 0, Payload, []),
+                        ok = gen_tcp:send(PubSocket, Publish),
+                        ok = packetv5:expect_frame(SubSocket, Publish)
+                end,
+                [<<"first">>, <<"second">>]),
+              ok = gen_tcp:close(SubSocket)
+      end,
+      Cases),
+
+    ok = gen_tcp:close(PubSocket),
     disable_on_publish(),
     disable_on_subscribe(),
     ok.
@@ -1517,6 +1694,21 @@ direct_plugin_exports_test_subinfo(Cfg) ->
     after
         100 -> ok
     end.
+
+direct_plugin_exports_no_local_test(Cfg) ->
+    Topic = vmq_cth:utopic(Cfg),
+    WTopic = re:split(list_to_binary(Topic), <<"/">>),
+    {RegFun0, PubFun3, {SubFun1, UnsubFun1}}
+        = vmq_reg:direct_plugin_exports(?FUNCTION_NAME),
+    ok = RegFun0(),
+    {ok, [0]} = SubFun1({WTopic, #{no_local => true}}),
+    {ok, {0, 0}} = PubFun3(WTopic, <<"msg">>, #{}),
+    receive
+        M -> throw({received_unexpected_no_local_message, M})
+    after
+        100 -> ok
+    end,
+    ok = UnsubFun1(WTopic).
 
 direct_plugin_exports_test(Cfg) ->
     Topic = vmq_cth:utopic(Cfg),

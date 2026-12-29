@@ -464,14 +464,22 @@ vmq_ql_callback(Table, DefaultFields, Opts) ->
             ),
         [clique_status:table(ResultTable)]
     end.
+%% Text fields are always quoted. Otherwise a value like 909 or true would reach
+%% the query as a number or boolean, which doesn't match the text in the field.
+v(Field, V) when
+    Field =:= client_id;
+    Field =:= user;
+    Field =:= mountpoint;
+    Field =:= peer_host;
+    Field =:= topic;
+    Field =:= routing_key;
+    Field =:= payload
+->
+    "\"" ++ V ++ "\"";
 v(_, "true" = V) ->
     V;
 v(_, "false" = V) ->
     V;
-v(client_id, V) ->
-    "\"" ++ V ++ "\"";
-v(user, V) ->
-    "\"" ++ V ++ "\"";
 v(_, V) ->
     try
         _ = list_to_integer(V),

@@ -28,7 +28,7 @@ going to look for before merging your code._
 - [ ] I have added tests that prove my fix is effective or that my feature works
 - [ ] I have added necessary documentation (if needed)
 - [ ] Any dependent changes have been merged and published in related repositories
-- [ ] I have updated changelog (At the bottom of the release version)
+- [ ] I have updated changelog (with an entry at the top of the changelog.md file)
 - [ ] I have squashed all my commits into one before merging
 
 ## Further Comments

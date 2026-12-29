@@ -37,7 +37,10 @@ groups() ->
     [].
 
 all() ->
-    [filtering_works].
+    [filtering_works,
+     filtering_text_fields_by_number_or_boolean_works,
+     filtering_mountpoint_by_number_works,
+     filtering_retained_by_number_works].
 
 filtering_works(_Config) ->
     Connect = packet:gen_connect("vmq-info-client", [{keepalive,60},{clean_session, false}]),
@@ -175,6 +178,88 @@ filtering_works(_Config) ->
                  "--client_id", "--payload"]),
     ok = gen_tcp:send(PubSocket, Disconnect),
     ok = gen_tcp:close(PubSocket).
+
+filtering_text_fields_by_number_or_boolean_works(_Config) ->
+    Connack = packet:gen_connack(0),
+    Disconnect = packet:gen_disconnect(),
+    Connect = packet:gen_connect("true", [{keepalive, 60}, {clean_session, false}]),
+    {ok, SubSocket} = packet:do_client_connect(Connect, Connack, []),
+    ok = gen_tcp:send(SubSocket, packet:gen_subscribe(1, [{"909", 1}, {"910", 1},
+                                                          {"007", 0}, {"true", 0}])),
+    ok = packet:expect_packet(SubSocket, "suback", packet:gen_suback(1, [1, 1, 0, 0])),
+
+    [#{client_id := <<"true">>, topic := <<"909">>}] =
+        execute(["vmq-admin", "session", "show", "--topic=909", "--topic", "--client_id"]),
+    [#{topic := <<"909">>}] =
+        execute(["vmq-admin", "session", "show", "--topic=909", "--qos=1", "--topic"]),
+    [#{topic := <<"007">>}] =
+        execute(["vmq-admin", "session", "show", "--topic=007", "--topic"]),
+    [#{topic := <<"true">>}] =
+        execute(["vmq-admin", "session", "show", "--topic=true", "--topic"]),
+    [] = execute(["vmq-admin", "session", "show", "--topic=7", "--topic"]),
+    [] = execute(["vmq-admin", "session", "show", "--topic=911", "--topic"]),
+
+    %% regular expressions
+    [#{topic := <<"909">>}, #{topic := <<"910">>}] =
+        lists:sort(execute(["vmq-admin", "session", "show", "--topic=~9", "--topic"])),
+    [#{topic := <<"true">>}] =
+        execute(["vmq-admin", "session", "show", "--topic=~true", "--topic"]),
+
+    ok = gen_tcp:send(SubSocket, Disconnect),
+    ok = gen_tcp:close(SubSocket),
+
+    %% Publish a message for the offline client
+    {ok, PubSocket} = packet:do_client_connect(
+                        packet:gen_connect("vmq-info-client-pub", [{keepalive, 60}]), Connack, []),
+    ok = gen_tcp:send(PubSocket, packet:gen_publish("909", 1, <<"42">>, [{mid, 1}])),
+    ok = packet:expect_packet(PubSocket, "puback", packet:gen_puback(1)),
+    [#{payload := <<"42">>, routing_key := <<"909">>}] =
+        execute(["vmq-admin", "session", "show", "--payload=42",
+                 "--payload", "--routing_key"]),
+    [#{payload := <<"42">>, routing_key := <<"909">>}] =
+        execute(["vmq-admin", "session", "show", "--routing_key=909",
+                 "--payload", "--routing_key"]),
+    ok = gen_tcp:send(PubSocket, Disconnect),
+    ok = gen_tcp:close(PubSocket).
+
+filtering_mountpoint_by_number_works(_Config) ->
+    {ok, _} = vmq_server_cmd:listener_start(1889, [{mountpoint, "1"}]),
+    Connack = packet:gen_connack(0),
+    Sockets =
+        [begin
+             Connect = packet:gen_connect(ClientId, [{keepalive, 60}]),
+             {ok, Socket} = packet:do_client_connect(Connect, Connack, [{port, Port}]),
+             Socket
+         end || {ClientId, Port} <- [{"true", 1888}, {"true", 1889}, {"other", 1889}]],
+
+    [#{client_id := <<"other">>, mountpoint := <<"1">>},
+     #{client_id := <<"true">>, mountpoint := <<"1">>}] =
+        lists:sort(execute(["vmq-admin", "session", "show", "--mountpoint=1",
+                            "--mountpoint", "--client_id"])),
+    %% Filtering by mountpoint and client id looks up the queue directly
+    [#{client_id := <<"true">>, mountpoint := <<"1">>}] =
+        execute(["vmq-admin", "session", "show", "--client_id=true", "--mountpoint=1",
+                 "--mountpoint", "--client_id"]),
+    [] = execute(["vmq-admin", "session", "show", "--client_id=true", "--mountpoint=2",
+                  "--mountpoint", "--client_id"]),
+    [ok = gen_tcp:close(Socket) || Socket <- Sockets].
+
+filtering_retained_by_number_works(_Config) ->
+    Connack = packet:gen_connack(0),
+    {ok, Socket} = packet:do_client_connect(
+                     packet:gen_connect("vmq-info-client-pub", [{keepalive, 60}]), Connack, []),
+    [begin
+         ok = gen_tcp:send(Socket, packet:gen_publish(Topic, 1, Payload,
+                                                      [{mid, Mid}, {retain, true}])),
+         ok = packet:expect_packet(Socket, "puback", packet:gen_puback(Mid))
+     end || {Mid, Topic, Payload} <- [{1, "909", <<"21">>}, {2, "temp", <<"42">>}]],
+
+    [#{topic := <<"909">>, payload := <<"21">>}] =
+        execute(["vmq-admin", "retain", "show", "--topic=909", "--topic", "--payload"]),
+    [#{topic := <<"temp">>, payload := <<"42">>}] =
+        execute(["vmq-admin", "retain", "show", "--payload=42", "--topic", "--payload"]),
+    ok = gen_tcp:send(Socket, packet:gen_disconnect()),
+    ok = gen_tcp:close(Socket).
 
 execute(Cmd) ->
     M0 = clique_command:match(Cmd),

@@ -61,6 +61,7 @@ groups() ->
        [
         subscribe_no_local_test,
         subscribe_illegal_opt,
+        duplicate_subscription_id_test,
         max_subscriptions_per_client_m5_test,
         subscription_ids,
         subscription_ids_offline_subscribers,
@@ -164,6 +165,23 @@ subscribe_illegal_opt(_) ->
     %% malformed if any of Reserved bits in the Payload are non-zero
     %% [MQTT-3.8.3-5].
     {skip, not_implemented}.
+
+duplicate_subscription_id_test(Cfg) ->
+    %% It is a Protocol Error to include the Subscription Identifier more
+    %% than once in a SUBSCRIBE packet (MQTT 5.0 section 3.8.2.1.2).
+    ClientId = vmq_cth:ustr(Cfg),
+    Topic = vmq_cth:utopic(Cfg),
+    Connect = packetv5:gen_connect(ClientId, []),
+    Connack = packetv5:gen_connack(),
+    SubTopic = packetv5:gen_subtopic(Topic, 0),
+    Subscribe = packetv5:gen_subscribe(
+                  1, [SubTopic], #{p_subscription_id => [42, 43]}),
+
+    {ok, Socket} = packetv5:do_client_connect(Connect, Connack, []),
+    ok = gen_tcp:send(Socket, Subscribe),
+    Disconnect = packetv5:gen_disconnect(?M5_PROTOCOL_ERROR, #{}),
+    ok = packetv5:expect_frame(Socket, Disconnect),
+    {error, closed} = gen_tcp:recv(Socket, 0, 100).
 
 subscription_ids(Cfg) ->
 

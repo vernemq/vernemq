@@ -1,4 +1,20 @@
 - Breaking: Refactor enhanced authentication, with clear hook separation (on_auth_m5, on_reauth_m5).
+- Spec compliance: Fix MQTT 5.0 Response Topic UTF-8 validation: reject malformed values and close the connection with DISCONNECT reason code 0x81 (Malformed Packet).
+- Spec compliance: Fix MQTT 5 connections remaining open after a PUBLISH with an empty Topic Name and no Topic Alias; now disconnect with Protocol Error (0x82) for all QoS levels.
+- Security: Require `proxy_protocol_trusted_proxy` when PROXY protocol is enabled on MQTT TCP, TLS, WebSocket, or secure WebSocket listeners. Configure the direct proxy IP addresses, or use `*` to explicitly trust all directly connected peers.
+- Security: Require the PROXY protocol SSL TLV to report `verified=true` before using its client-certificate CN as the MQTT username. Set `proxy_protocol_require_verified_client_cert=off` on a listener only to explicitly retain the previous behavior.
+- New feature: Support PROXY protocol v2 TLS and client-certificate metadata on MQTT TCP and TLS listeners, and forward the decoded metadata to registration hooks when `forward_connection_opts` is enabled.
+- Dependency: Update to Cowboy 2.23.0, Cowlib 2.24.0, Ranch 2.5.0
+- Enhancement: SWC gossip no longer rewrites the cluster state or notifies membership handlers when a peer sends an older view.
+- Bugfix: Fix persistent sessions losing unacknowledged QoS 1/2 messages when socket writes fail, socket errors occur, or malformed packets are received.
+- Enhancement: Add modern Prometheus alert rules and Grafana overview and cluster dashboards for monitoring VerneMQ health, traffic, node balance, message loss, and cluster reliability.
+- Spec compliance: Do not send MQTT 5 Topic Aliases to clients that omit Topic Alias Maximum or advertise a maximum of zero.
+- Dependency: Update vmq_diversity deps: epgsql 4.7.1, hackney 4.15.0, bcrypt 2.0.0, mysql 1.9.1, pbkdf2 2.0.5, bcrypt 2.0.0.
+- Bugfix: Prevent messages imported by an MQTT bridge from being exported through the same bridge again, and use MQTT 5 No Local subscriptions where supported.
+- Bugfix: `vmq-admin session show` and `vmq-admin retain show` can now filter text fields such as `topic`, `payload` and `mountpoint` by a value that is a number, e.g. `--topic=909`. Such a filter matched nothing, and `retain show --topic=909` never returned.
+- Spec compliance: Reject an MQTT 5 SUBSCRIBE containing more than one Subscription Identifier with a Protocol Error DISCONNECT instead of silently discarding the identifiers.
+- Enhancement: Add ChaCha20-Poly1305 and DHE-RSA AES-GCM cipher suites, plus DHE-PSK AES-GCM when PSK is enabled.
+- Bugfix: Start configured listeners after plugins are loaded so per-listener authentication and authorization plugin chains work from static config.
 - Bugfix: Close a WebSocket connection cleanly when a packet exceeds `max_message_size`, instead of crashing the connection process and closing with 1011 (Internal Error).
 - Spec compliance: Fix QoS 2 duplicate PUBLISH handling after session resume to avoid duplicate onward delivery when a client retransmits with DUP=1.
 - Spec compliance: Publish a pending MQTT 5 delayed Will when Clean Start discards its old session.
