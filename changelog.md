@@ -1,3 +1,4 @@
+- Spec compliance: Fix MQTT 5.0 Response Topic UTF-8 validation: reject malformed values and close the connection with DISCONNECT reason code 0x81 (Malformed Packet).
 - Security: Require `proxy_protocol_trusted_proxy` when PROXY protocol is enabled on MQTT TCP, TLS, WebSocket, or secure WebSocket listeners. Configure the direct proxy IP addresses, or use `*` to explicitly trust all directly connected peers.
 - Security: Require the PROXY protocol SSL TLV to report `verified=true` before using its client-certificate CN as the MQTT username. Set `proxy_protocol_require_verified_client_cert=off` on a listener only to explicitly retain the previous behavior.
 - New feature: Support PROXY protocol v2 TLS and client-certificate metadata on MQTT TCP and TLS listeners, and forward the decoded metadata to registration hooks when `forward_connection_opts` is enabled.
