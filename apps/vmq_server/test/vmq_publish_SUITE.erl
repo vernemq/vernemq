@@ -116,6 +116,7 @@ groups() ->
                    message_expiry_while_waiting_for_receive_maximum,
                    publish_c2b_topic_alias,
                    publish_c2b_invalid_topic_alias,
+                   publish_c2b_empty_topic_without_alias,
                    publish_b2c_topic_alias,
                    publish_b2c_topic_alias_respects_client_max,
                    forward_properties,
@@ -1305,6 +1306,49 @@ publish_c2b_topic_alias(_Config) ->
     disable_on_publish(),
     disable_on_subscribe(),
     ok.
+
+publish_c2b_empty_topic_without_alias(_Config) ->
+    %% An established alias must not make an empty topic valid unless the
+    %% PUBLISH itself includes the Topic Alias property.
+    enable_on_publish(),
+    try
+        lists:foreach(
+            fun({QoS, Max}) ->
+                {ok, _} = vmq_server_cmd:set_config(topic_alias_max_client, Max),
+                ClientId = "publish-c2b-empty-topic-" ++ integer_to_list(QoS) ++
+                    "-" ++ integer_to_list(Max),
+                Connect = packetv5:gen_connect(ClientId, [{keepalive, 60}]),
+                ConnackProps = case Max of
+                    0 -> #{};
+                    _ -> #{p_topic_alias_max => Max}
+                end,
+                Connack = packetv5:gen_connack(0, ?M5_CONNACK_ACCEPT, ConnackProps),
+                {ok, Socket} = packetv5:do_client_connect(Connect, Connack, []),
+                try
+                    case Max of
+                        0 -> ok;
+                        _ ->
+                            publish_qos1(Socket, "alias/topic", <<"setup">>, 1,
+                                #{p_topic_alias => 1})
+                    end,
+                    Publish = packetv5:gen_publish(<<>>, QoS, <<"zero-topic">>,
+                        [{mid, 7}]),
+                    %% Queue a PINGREQ on the same connection: the server must
+                    %% disconnect, rather than acknowledge and keep processing.
+                    ok = gen_tcp:send(Socket, [Publish, packetv5:gen_pingreq()]),
+                    {ok, #mqtt5_disconnect{
+                        reason_code = ?M5_PROTOCOL_ERROR, properties = #{}
+                    }, <<>>} = packetv5:receive_frame(Socket),
+                    {error, closed} = gen_tcp:recv(Socket, 0, 1000)
+                after
+                    gen_tcp:close(Socket)
+                end
+            end,
+            [{QoS, Max} || QoS <- [0, 1, 2], Max <- [0, 3]]
+        )
+    after
+        disable_on_publish()
+    end.
 
 publish_c2b_invalid_topic_alias(_Config) ->
     Cases = [
