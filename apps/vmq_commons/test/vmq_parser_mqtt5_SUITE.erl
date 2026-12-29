@@ -40,6 +40,7 @@ all() ->
      parse_unparse_disconnect_test,
      parse_unparse_auth_test,
      no_null_char_in_client,
+     response_topic_utf8,
      subscribe_invalid_wildcard_in_word,
      duplicate_subscription_id_is_rejected,
      will_qos_3_is_rejected].
@@ -267,6 +268,42 @@ parse_unparse_properties_test(_Config) ->
 no_null_char_in_client(_Config) ->
     C = vmq_parser_mqtt5:gen_connect(<<1,0>>, []),
     {{error, invalid_utf8_string}, <<>>} = vmq_parser_mqtt5:parse(C).
+
+response_topic_utf8(_Config) ->
+    %% Exact QoS 1 PUBLISH from issue #2661.
+    Bad = binary:decode_hex(<<"32130003612F6200070608000361FF62736C696365">>),
+    {{error, invalid_utf8_string}, <<>>} = vmq_parser_mqtt5:parse(Bad),
+    InvalidTopics = [<<"a", 255, "b">>, <<"a", 0, "b">>,
+                     <<16#C0, 16#AF>>, <<16#ED, 16#A0, 16#80>>,
+                     <<16#F4, 16#90, 16#80, 16#80>>, <<"a", 16#E2, 16#82>>],
+    lists:foreach(
+      fun(Topic) ->
+          lists:foreach(
+            fun(QoS) ->
+                Publish = vmq_parser_mqtt5:gen_publish(
+                            <<"a/b">>, QoS, <<"slice">>,
+                            [{mid, 7}, {properties, #{p_response_topic => Topic}}]),
+                {{error, invalid_utf8_string}, <<>>} = vmq_parser_mqtt5:parse(Publish)
+            end, [0, 1, 2]),
+          %% Will Properties share the same property parser.
+          LWT = #mqtt5_lwt{will_properties = #{p_response_topic => Topic},
+                          will_topic = [<<"will">>], will_msg = <<"message">>,
+                          will_retain = false, will_qos = 0},
+          Connect = vmq_parser_mqtt5:gen_connect("response-topic-test", [{lwt, LWT}]),
+          {{error, invalid_utf8_string}, <<>>} = vmq_parser_mqtt5:parse(Connect)
+      end, InvalidTopics),
+    %% Valid UTF-8 stays a binary; Binary Data properties need not be UTF-8.
+    Properties = #{p_response_topic => <<"réponse/主题"/utf8>>,
+                   p_correlation_data => <<0, 255, 16#E2>>},
+    Good = vmq_parser_mqtt5:gen_publish(
+             <<"a/b">>, 1, <<"slice">>, [{mid, 7}, {properties, Properties}]),
+    {#mqtt5_publish{properties = Properties}, <<>>} = vmq_parser_mqtt5:parse(Good),
+    parse_unparse("publish with UTF-8 Response Topic", Good),
+    GoodLWT = #mqtt5_lwt{will_properties = Properties, will_topic = [<<"will">>],
+                         will_msg = <<"message">>, will_retain = false, will_qos = 0},
+    GoodConnect = vmq_parser_mqtt5:gen_connect("response-topic-test", [{lwt, GoodLWT}]),
+    {#mqtt5_connect{lwt = #mqtt5_lwt{will_properties = Properties}}, <<>>} =
+        vmq_parser_mqtt5:parse(GoodConnect).
 
 will_qos_3_is_rejected(_Config) ->
     %% A Will QoS of 3 is a Malformed Packet [MQTT-3.1.2-12].
