@@ -50,7 +50,8 @@ convert_modifiers(Hook, Mods0) ->
             on_unsubscribe_m5,
             auth_on_publish_m5,
             on_deliver_m5,
-            on_auth_m5
+            on_auth_m5,
+            on_reauth_m5
         ])
     of
         true ->
@@ -79,6 +80,14 @@ convert_modifier(Hook, {subscriber_id, SID}) when
     {subscriber_id, atomize_keys(SID)};
 convert_modifier(auth_on_subscribe_m5, {topics, Topics}) ->
     {topics, normalize_subscribe_topics(convert(Topics))};
+convert_modifier(Hook, {principal, Principal}) when
+    Hook =:= on_auth_m5; Hook =:= on_reauth_m5
+->
+    {principal, maps:from_list(atomize_keys(Principal))};
+convert_modifier(Hook, {registration, Registration}) when
+    Hook =:= on_auth_m5; Hook =:= on_reauth_m5
+->
+    {registration, convert_modifiers(auth_on_register_m5, Registration)};
 convert_modifier(_, {Key, Val}) ->
     %% fall back to automatic conversion,
     {Key, convert(Val)}.

@@ -39,6 +39,7 @@
 -behaviour(auth_on_subscribe_m5_hook).
 -behaviour(on_subscribe_m5_hook).
 -behaviour(on_auth_m5_hook).
+-behaviour(on_reauth_m5_hook).
 
 -export([
     auth_on_register/5,
@@ -64,7 +65,8 @@
     auth_on_subscribe_m5/4,
     on_subscribe_m5/4,
     on_unsubscribe_m5/4,
-    on_auth_m5/3
+    on_auth_m5/1,
+    on_reauth_m5/1
 ]).
 
 %% API functions
@@ -552,14 +554,11 @@ on_unsubscribe_m5(UserName, SubscriberId, Topics, Props) ->
             ])
     end.
 
-on_auth_m5(Username, SubscriberId, Props) ->
-    {MP, ClientId} = subscriber_id(SubscriberId),
-    all_till_ok(on_auth_m5, [
-        {username, nilify(Username)},
-        {mountpoint, MP},
-        {client_id, ClientId},
-        {properties, conv_args_props(Props)}
-    ]).
+on_auth_m5(Context) ->
+    enhanced_auth_all_till_ok(on_auth_m5, Context).
+
+on_reauth_m5(Context) ->
+    enhanced_auth_all_till_ok(on_reauth_m5, Context).
 
 on_register(Peer, SubscriberId, UserName) ->
     {PPeer, Port} = peer(Peer),
@@ -747,6 +746,67 @@ all_till_ok([Pid | Rest], HookName, Args) ->
 all_till_ok([], _, _) ->
     next.
 
+enhanced_auth_all_till_ok(
+    HookName,
+    #{plugin_state := #{vmq_diversity_owner := Pid} = InternalState} = Context
+) ->
+    RemoteContext = restore_diversity_plugin_state(Context, InternalState),
+    case call_enhanced_auth_script(Pid, HookName, RemoteContext) of
+        next -> {error, pinned_diversity_script_returned_next};
+        Response -> wrap_diversity_plugin_state(Response, Pid)
+    end;
+enhanced_auth_all_till_ok(HookName, Context) ->
+    case ets:lookup(?TBL, HookName) of
+        [] ->
+            next;
+        [{_, ScriptOwners}] ->
+            select_enhanced_auth_script(lists:reverse(ScriptOwners), HookName, Context)
+    end.
+
+select_enhanced_auth_script([Pid | Rest], HookName, Context) ->
+    case call_enhanced_auth_script(Pid, HookName, Context) of
+        next -> select_enhanced_auth_script(Rest, HookName, Context);
+        Response -> wrap_diversity_plugin_state(Response, Pid)
+    end;
+select_enhanced_auth_script([], _, _) ->
+    next.
+
+call_enhanced_auth_script(Pid, HookName, Context) ->
+    case vmq_diversity_script:call_function(Pid, HookName, conv_auth_context(Context)) of
+        Mods0 when is_list(Mods0) ->
+            Mods1 = convert_modifiers(HookName, Mods0),
+            case vmq_plugin_util:check_modifiers(HookName, maps:to_list(Mods1)) of
+                error -> {error, {invalid_modifiers, Mods1}};
+                CheckedModifiers -> {ok, maps:from_list(CheckedModifiers)}
+            end;
+        false ->
+            {error, lua_script_returned_false};
+        error ->
+            {error, lua_script_error};
+        {error, Reason} ->
+            {error, Reason};
+        undefined ->
+            next;
+        Other ->
+            {error, {invalid_script_response, Other}}
+    end.
+
+wrap_diversity_plugin_state(
+    {ok, #{reason_code := ?CONTINUE_AUTHENTICATION} = Result}, Pid
+) ->
+    InternalState = #{
+        vmq_diversity_owner => Pid,
+        script_plugin_state => maps:get(plugin_state, Result, undefined)
+    },
+    {ok, Result#{plugin_state => InternalState}};
+wrap_diversity_plugin_state(Response, _Pid) ->
+    Response.
+
+restore_diversity_plugin_state(Context, #{script_plugin_state := undefined}) ->
+    maps:remove(plugin_state, Context);
+restore_diversity_plugin_state(Context, #{script_plugin_state := ScriptState}) ->
+    Context#{plugin_state => ScriptState}.
+
 maybe_continue_on_error(HookName, Rest, Args, Error) ->
     case is_auth_hook(HookName) of
         true ->
@@ -766,8 +826,6 @@ is_auth_hook(auth_on_publish_m5) ->
 is_auth_hook(auth_on_subscribe) ->
     true;
 is_auth_hook(auth_on_subscribe_m5) ->
-    true;
-is_auth_hook(on_auth_m5) ->
     true;
 is_auth_hook(_) ->
     false.
@@ -852,6 +910,35 @@ conv_args_prop({?P_RESPONSE_TOPIC, Topic}) ->
     {?P_RESPONSE_TOPIC, unword(Topic)};
 conv_args_prop(P) ->
     P.
+
+conv_auth_context(#{client := Client0, connection := Connection0, mqtt := Mqtt0} = Context) ->
+    {Mountpoint, ClientId} = subscriber_id(maps:get(subscriber_id, Client0)),
+    Client = (maps:remove(subscriber_id, Client0))#{
+        mountpoint => Mountpoint,
+        client_id => ClientId,
+        username => nilify(maps:get(username, Client0))
+    },
+    {PeerAddr, PeerPort} = peer(maps:get(peer, Connection0)),
+    Connection = (maps:remove(peer, Connection0))#{
+        peer_addr => PeerAddr,
+        peer_port => PeerPort,
+        listener_addr => listener_addr(maps:get(listener_addr, Connection0, undefined)),
+        listener_port => nilify(maps:get(listener_port, Connection0, undefined)),
+        listener_type => listener_type(maps:get(listener_type, Connection0, undefined))
+    },
+    Mqtt = Mqtt0#{properties => conv_args_props(maps:get(properties, Mqtt0))},
+    diversity_context_term(Context#{
+        client => Client,
+        connection => Connection,
+        mqtt => Mqtt
+    }).
+
+diversity_context_term(Map) when is_map(Map) ->
+    [{Key, diversity_context_term(Value)} || {Key, Value} <- maps:to_list(Map)];
+diversity_context_term(List) when is_list(List) ->
+    [diversity_context_term(Value) || Value <- List];
+diversity_context_term(Value) ->
+    Value.
 
 conv_res(auth_on_reg, {error, lua_script_returned_false}) ->
     {error, invalid_credentials};

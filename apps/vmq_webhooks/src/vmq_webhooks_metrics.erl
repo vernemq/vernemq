@@ -30,6 +30,7 @@
     | auth_on_subscribe
     | auth_on_subscribe_m5
     | on_auth_m5
+    | on_reauth_m5
     | on_deliver
     | on_deliver_m5
     | on_unsubscribe
@@ -146,6 +147,7 @@ all_hooks() ->
         auth_on_subscribe,
         auth_on_subscribe_m5,
         on_auth_m5,
+        on_reauth_m5,
         on_deliver,
         on_deliver_m5,
         on_unsubscribe,
@@ -326,7 +328,13 @@ met2idx(on_client_wakeup, bytes_sent) ->
 met2idx(on_client_offline, bytes_sent) ->
     74;
 met2idx(on_client_gone, bytes_sent) ->
-    75.
+    75;
+met2idx(on_reauth_m5, requests) ->
+    82;
+met2idx(on_reauth_m5, errors) ->
+    83;
+met2idx(on_reauth_m5, bytes_sent) ->
+    84.
 
 -spec auth_met2idx(auth_hook(), auth_counter_type()) -> non_neg_integer().
 auth_met2idx(auth_on_register, cancelled) ->

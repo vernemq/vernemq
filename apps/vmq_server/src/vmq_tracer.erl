@@ -554,7 +554,8 @@ vmq_plugin_hooks_ms() ->
         {[auth_on_register_m5, '_'], [], [{return_trace}]},
         {[auth_on_publish_m5, '_'], [], [{return_trace}]},
         {[auth_on_subscribe_m5, '_'], [], [{return_trace}]},
-        {[on_auth_m5, '_'], [], [{return_trace}]}
+        {[on_auth_m5, '_'], [], [{return_trace}]},
+        {[on_reauth_m5, '_'], [], [{return_trace}]}
         %%{[on_register,'_'],[],[{return_trace}]},
         %%{[on_publish,'_'],[],[{return_trace}]},
         %%{[on_deliver,'_'],[],[{return_trace}]},

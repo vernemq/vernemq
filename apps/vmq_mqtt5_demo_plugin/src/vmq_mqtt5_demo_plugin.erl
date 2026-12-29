@@ -11,6 +11,7 @@
 -behaviour(on_subscribe_m5_hook).
 -behaviour(on_unsubscribe_m5_hook).
 -behaviour(on_auth_m5_hook).
+-behaviour(on_reauth_m5_hook).
 -behaviour(on_deliver_m5_hook).
 
 %% API exports
@@ -22,7 +23,8 @@
     auth_on_subscribe_m5/4,
     on_subscribe_m5/4,
     on_unsubscribe_m5/4,
-    on_auth_m5/3,
+    on_auth_m5/1,
+    on_reauth_m5/1,
     on_deliver_m5/7
 ]).
 
@@ -203,56 +205,52 @@ on_unsubscribe_m5_(_Username, _SubscriberId, _Topics, _Properties) ->
 %%%%%%%%%%%%%%%%%%%%%%%%%%%
 %%%%% Enh. Auth hooks %%%%%
 %%%%%%%%%%%%%%%%%%%%%%%%%%%
-on_auth_m5(Username, SubscriberId, Properties) ->
-    ?LOG([on_auth_m5, Username, SubscriberId, Properties]),
-    on_auth_m5_(Username, SubscriberId, Properties).
+on_auth_m5(Context) ->
+    ?LOG([on_auth_m5, Context]),
+    on_auth_m5_(Context).
+
+on_reauth_m5(Context) ->
+    ?LOG([on_reauth_m5, Context]),
+    on_auth_m5_(Context).
 
 on_auth_m5_(
-    _Username,
-    _SubscriberId,
     #{
-        ?P_AUTHENTICATION_METHOD := <<"method1">>,
-        ?P_AUTHENTICATION_DATA := <<"client1">>
+        mqtt := #{
+            method := <<"method1">>,
+            properties := #{?P_AUTHENTICATION_DATA := <<"client1">>}
+        }
     }
 ) ->
-    Props = #{
-        ?P_AUTHENTICATION_METHOD => <<"method1">>,
-        ?P_AUTHENTICATION_DATA => <<"server1">>
-    },
     {ok, #{
         reason_code => ?CONTINUE_AUTHENTICATION,
-        properties => Props
+        authentication_data => <<"server1">>
     }};
 on_auth_m5_(
-    _Username,
-    _SubscriberId,
     #{
-        ?P_AUTHENTICATION_METHOD := <<"method1">>,
-        ?P_AUTHENTICATION_DATA := <<"client2">>
+        mqtt := #{
+            method := <<"method1">>,
+            properties := #{?P_AUTHENTICATION_DATA := <<"client2">>}
+        }
     }
 ) ->
-    Props = #{
-        ?P_AUTHENTICATION_METHOD => <<"method1">>,
-        ?P_AUTHENTICATION_DATA => <<"server2">>
-    },
     {ok, #{
         reason_code => ?SUCCESS,
-        properties => Props
+        authentication_data => <<"server2">>
     }};
 on_auth_m5_(
-    _Username,
-    _SubscriberId,
     #{
-        ?P_AUTHENTICATION_METHOD := <<"method1">>,
-        ?P_AUTHENTICATION_DATA := <<"baddata">>
+        mqtt := #{
+            method := <<"method1">>,
+            properties := #{?P_AUTHENTICATION_DATA := <<"baddata">>}
+        }
     }
 ) ->
     %% any other auth method we just reject.
     {error, #{
         reason_code => ?NOT_AUTHORIZED,
-        properties => #{?P_REASON_STRING => <<"Bad authentication data: baddata">>}
+        reason_string => <<"Bad authentication data: baddata">>
     }};
-on_auth_m5_(_Username, _SubscriberId, _Props) ->
+on_auth_m5_(_Context) ->
     {error, unexpected_authentication_attempt}.
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%

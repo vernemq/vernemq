@@ -1,4 +1,5 @@
 -module(vmq_diversity_plugin_SUITE).
+-include_lib("vmq_commons/include/vmq_types.hrl").
 -include_lib("vernemq_dev/include/vernemq_dev.hrl").
 -export([
          %% suite/0,
@@ -18,6 +19,7 @@
 init_per_suite(_Config) ->
     application:load(vmq_plugin),
     application:ensure_all_started(vmq_plugin),
+    application:ensure_all_started(vmq_server),
     application:ensure_all_started(credentials_obfuscation),
     credentials_obfuscation:set_secret(<<"Testing">>),
     vmq_plugin_mgr:enable_plugin(vmq_diversity),
@@ -27,6 +29,7 @@ init_per_suite(_Config) ->
 
 end_per_suite(_Config) ->
     vmq_plugin_mgr:disable_plugin(vmq_diversity),
+    application:stop(vmq_server),
     application:stop(vmq_plugin),
     _Config.
 
@@ -66,8 +69,11 @@ all() ->
      on_subscribe_m5_test,
      on_unsubscribe_m5_test,
      auth_on_publish_m5_test,
-     auth_on_publish_m5_modify_props_test,
-     on_auth_m5_test
+      auth_on_publish_m5_modify_props_test,
+       on_auth_m5_test,
+       on_auth_m5_internal_owner_pinning_test,
+       on_reauth_m5_test,
+       enhanced_auth_mqtt_flow_test
     ].
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
@@ -214,13 +220,8 @@ auth_hooks_continue_on_script_error_test(_) ->
         next = vmq_diversity_plugin:auth_on_subscribe_m5(
             username(), ignored_subscriber_id(), [{topic(), {1, subopts()}}], props()
         ),
-        next = vmq_diversity_plugin:on_auth_m5(
-            username(), ignored_subscriber_id(),
-            #{
-                ?P_AUTHENTICATION_METHOD => <<"AUTH_METHOD">>,
-                ?P_AUTHENTICATION_DATA => <<"AUTH_DATA0">>
-            }
-        )
+        {error, lua_script_error} =
+            vmq_diversity_plugin:on_auth_m5(auth_context(ignored_subscriber_id()))
     after
         ok = vmq_diversity:unload_script(Script)
     end.
@@ -381,14 +382,145 @@ on_unsubscribe_m5_test(_) ->
         = vmq_plugin:all_till_ok(on_unsubscribe_m5, Args).
 
 on_auth_m5_test(_) ->
-    {ok, #{properties := #{?P_AUTHENTICATION_METHOD := <<"AUTH_METHOD">>,
-                           ?P_AUTHENTICATION_DATA := <<"AUTH_DATA1">>}}}
-        = vmq_plugin:all_till_ok(on_auth_m5,
-                                 [username(), allowed_subscriber_id(),
-                                  #{?P_AUTHENTICATION_METHOD => <<"AUTH_METHOD">>,
-                                    ?P_AUTHENTICATION_DATA => <<"AUTH_DATA0">>}]).
+    {ok, #{reason_code := ?SUCCESS, authentication_data := <<"AUTH_DATA1">>}}
+        = vmq_plugin:all_till_ok(on_auth_m5, [auth_context(allowed_subscriber_id())]),
+    {ok, #{reason_code := ?SUCCESS,
+           authentication_data := <<"AUTH_REGISTERED">>,
+           principal := #{username := <<"authenticated-diversity-user">>},
+           registration := #{max_message_size := 2048}}} =
+        vmq_plugin:all_till_ok(on_auth_m5,
+          [auth_context(allowed_subscriber_id(), <<"AUTH_REGISTRATION">>)]),
+    {ok, #{reason_code := ?CONTINUE_AUTHENTICATION,
+           authentication_data := <<"AUTH_CHALLENGE">>,
+           plugin_state := #{vmq_diversity_owner := Owner,
+                             script_plugin_state := [{step, <<"initial">>}]}}} =
+        vmq_plugin:all_till_ok(on_auth_m5,
+          [auth_context(allowed_subscriber_id(), <<"AUTH_CONTINUE">>)]),
+    true = is_pid(Owner),
+    {ok, #{reason_code := ?SUCCESS, authentication_data := <<"AUTH_FINAL">>}} =
+        vmq_plugin:all_till_ok(on_auth_m5,
+          [continuation_context(
+             auth_context(allowed_subscriber_id(), <<"AUTH_DATA2">>),
+             #{vmq_diversity_owner => Owner,
+               script_plugin_state => [{step, <<"initial">>}]})]).
+
+on_auth_m5_internal_owner_pinning_test(_) ->
+    MainScript = code:lib_dir(vmq_diversity) ++ "/test/plugin_test.lua",
+    Script = code:lib_dir(vmq_diversity) ++ "/test/enhanced_auth_owner_test.lua",
+    ok = vmq_diversity:unload_script(MainScript),
+    {ok, SelectorPid} = vmq_diversity:load_script(Script),
+    {ok, MainPid} = vmq_diversity:load_script(MainScript),
+    try
+        {ok, #{reason_code := ?CONTINUE_AUTHENTICATION,
+               plugin_state := #{vmq_diversity_owner := Owner} = State}} =
+            vmq_plugin:all_till_ok(on_auth_m5,
+              [auth_context(allowed_subscriber_id(), <<"OWNER_START">>)]),
+        MainPid = Owner,
+        {ok, #{reason_code := ?SUCCESS,
+               authentication_data := <<"AUTH_FINAL">>}} =
+            vmq_plugin:all_till_ok(on_auth_m5,
+              [continuation_context(
+                 auth_context(allowed_subscriber_id(), <<"OWNER_FINISH">>), State)]),
+
+        {ok, #{reason_code := ?CONTINUE_AUTHENTICATION,
+               plugin_state := #{vmq_diversity_owner := SelectorPid} = NextState}} =
+            vmq_plugin:all_till_ok(on_auth_m5,
+              [auth_context(allowed_subscriber_id(), <<"PIN_NEXT_START">>)]),
+        {error, pinned_diversity_script_returned_next} =
+            vmq_plugin:all_till_ok(on_auth_m5,
+              [continuation_context(
+                 auth_context(allowed_subscriber_id(), <<"PIN_NEXT">>), NextState)]),
+
+        {ok, #{reason_code := ?CONTINUE_AUTHENTICATION,
+               plugin_state := InvalidState}} =
+            vmq_plugin:all_till_ok(on_auth_m5,
+              [auth_context(allowed_subscriber_id(), <<"PIN_INVALID_START">>)]),
+        {error, {invalid_script_response, true}} =
+            vmq_plugin:all_till_ok(on_auth_m5,
+              [continuation_context(
+                 auth_context(allowed_subscriber_id(), <<"PIN_INVALID">>), InvalidState)]),
+
+        {error, lua_script_returned_false} =
+            vmq_plugin:all_till_ok(on_auth_m5,
+              [auth_context(allowed_subscriber_id(), <<"SELECT_ERROR">>)]),
+
+        {ok, #{reason_code := ?CONTINUE_AUTHENTICATION,
+               plugin_state := DisappearedState}} =
+            vmq_plugin:all_till_ok(on_auth_m5,
+              [auth_context(allowed_subscriber_id(), <<"DISAPPEAR_START">>)]),
+        ok = vmq_diversity:unload_script(Script),
+        {error, _} = vmq_plugin:all_till_ok(on_auth_m5,
+          [continuation_context(
+             auth_context(allowed_subscriber_id(), <<"DISAPPEAR_FINISH">>),
+             DisappearedState)])
+    after
+        _ = vmq_diversity:unload_script(Script)
+    end.
+
+on_reauth_m5_test(_) ->
+    {ok, #{reason_code := ?CONTINUE_AUTHENTICATION,
+           authentication_data := <<"REAUTH_CHALLENGE">>,
+           plugin_state := #{vmq_diversity_owner := Owner,
+                             script_plugin_state := [{step, <<"reauth">>}]}}} =
+        vmq_plugin:all_till_ok(on_reauth_m5,
+          [reauth_context(<<"REAUTH_CONTINUE">>)]),
+    true = is_pid(Owner),
+    {ok, #{reason_code := ?SUCCESS,
+           authentication_data := <<"REAUTH_FINAL">>}} =
+        vmq_plugin:all_till_ok(on_reauth_m5,
+          [continuation_context(
+             reauth_context(<<"REAUTH_DATA2">>),
+              #{vmq_diversity_owner => Owner,
+                script_plugin_state => [{step, <<"reauth">>}]})]).
+
+enhanced_auth_mqtt_flow_test(_) ->
+    Port = 38890,
+    vmq_server_cmd:listener_start(Port, [{allowed_protocol_versions, "5"}]),
+    try
+        Method = <<"AUTH_METHOD">>,
+        Connect = packetv5:gen_connect(
+                    <<"allowed-subscriber-id">>,
+                    [{username, username()},
+                     {properties, auth_properties(Method, <<"AUTH_CONTINUE">>)}]),
+        InitialChallenge = packetv5:gen_auth(
+                             ?M5_CONTINUE_AUTHENTICATION,
+                             auth_properties(Method, <<"AUTH_CHALLENGE">>)),
+        {ok, Socket} = packetv5:do_client_connect(
+                         Connect, InitialChallenge, [{port, Port}]),
+        InitialResponse = packetv5:gen_auth(
+                            ?M5_CONTINUE_AUTHENTICATION,
+                            auth_properties(Method, <<"AUTH_DATA2">>)),
+        ok = gen_tcp:send(Socket, InitialResponse),
+        Connack = packetv5:gen_connack(
+                    0, ?M5_SUCCESS, auth_properties(Method, <<"AUTH_FINAL">>)),
+        ok = packetv5:expect_frame(Socket, Connack),
+
+        ReauthStart = packetv5:gen_auth(
+                        ?M5_REAUTHENTICATE,
+                        auth_properties(Method, <<"REAUTH_CONTINUE">>)),
+        ok = gen_tcp:send(Socket, ReauthStart),
+        ReauthChallenge = packetv5:gen_auth(
+                            ?M5_CONTINUE_AUTHENTICATION,
+                            auth_properties(Method, <<"REAUTH_CHALLENGE">>)),
+        ok = packetv5:expect_frame(Socket, ReauthChallenge),
+        ReauthResponse = packetv5:gen_auth(
+                           ?M5_CONTINUE_AUTHENTICATION,
+                           auth_properties(Method, <<"REAUTH_DATA2">>)),
+        ok = gen_tcp:send(Socket, ReauthResponse),
+        ReauthSuccess = packetv5:gen_auth(
+                          ?M5_SUCCESS,
+                          auth_properties(Method, <<"REAUTH_FINAL">>)),
+        ok = packetv5:expect_frame(Socket, ReauthSuccess),
+        ok = gen_tcp:close(Socket)
+    after
+        {ok, _} = vmq_server_cmd:listener_stop(Port, "127.0.0.1", false)
+    end.
 
 %%%%%%%%%%%%%%%%%%%%%%%%% helpers %%%%%%%%%%%%%%%%%%%%%%%%%
+auth_properties(Method, Data) ->
+    #{?P_AUTHENTICATION_METHOD => Method,
+      ?P_AUTHENTICATION_DATA => Data}.
+
 peer() -> {{192, 168, 123, 123}, 12345}.
 
 ignored_subscriber_id() ->
@@ -402,6 +534,51 @@ not_allowed_subscriber_id() ->
 
 changed_subscriber_id() ->
     {"", <<"changed-subscriber-id">>}.
+
+auth_context(SubscriberId) ->
+    auth_context(SubscriberId, <<"AUTH_DATA0">>).
+
+auth_context(SubscriberId, AuthenticationData) ->
+    #{
+        version => 1,
+        exchange => #{
+            id => <<"diversity-auth-exchange">>,
+            flow => initial_authentication,
+            stage => connect,
+            round => 0
+        },
+        client => #{subscriber_id => SubscriberId, username => username()},
+        connection => #{
+            peer => peer(),
+            listener_addr => {127, 0, 0, 1},
+            listener_port => 1883,
+            listener_type => mqtt,
+            conn_opts => #{}
+        },
+        mqtt => #{
+            method => <<"AUTH_METHOD">>,
+            properties => #{
+                ?P_AUTHENTICATION_METHOD => <<"AUTH_METHOD">>,
+                ?P_AUTHENTICATION_DATA => AuthenticationData
+            }
+        }
+    }.
+
+reauth_context(AuthenticationData) ->
+    Context = auth_context(allowed_subscriber_id(), AuthenticationData),
+    Context#{exchange := #{
+        id => <<"diversity-reauth-exchange">>,
+        flow => reauthentication,
+        stage => reauthenticate,
+        round => 0
+    }}.
+
+continuation_context(Context, PluginState) ->
+    Exchange = maps:get(exchange, Context),
+    Context#{
+        exchange := Exchange#{stage => continue_authentication, round => 1},
+        plugin_state => PluginState
+    }.
 
 change_modifiers_id() ->
     {"", <<"change-modifiers-id">>}.
