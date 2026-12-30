@@ -1,0 +1,2 @@
+# generated from priv/protos/vmq_grpc.proto at compile time
+/src/vmq_grpc_pb.erl

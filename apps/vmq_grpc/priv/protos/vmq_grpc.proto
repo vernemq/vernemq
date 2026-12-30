@@ -1,0 +1,331 @@
+// The protocol of the vmq_grpc plugin. VerneMQ is the client, and calls a service which you write.
+//
+// Each hook which decides something has its own call, with the arguments and modifiers of vernemq_dev. Hooks which
+// only notify share one call. Which hooks are used is configured in VerneMQ. The service can't change that.
+
+syntax = "proto3";
+
+package vernemq.hooks.v1;
+
+service HookService {
+  // The session waits for these.
+  rpc AuthOnRegister(AuthOnRegisterRequest) returns (AuthOnRegisterResponse);
+  rpc AuthOnPublish(AuthOnPublishRequest) returns (AuthOnPublishResponse);
+  rpc AuthOnSubscribe(AuthOnSubscribeRequest) returns (AuthOnSubscribeResponse);
+
+  rpc AuthOnRegisterM5(AuthOnRegisterM5Request) returns (AuthOnRegisterM5Response);
+  rpc AuthOnPublishM5(AuthOnPublishM5Request) returns (AuthOnPublishM5Response);
+  rpc AuthOnSubscribeM5(AuthOnSubscribeM5Request) returns (AuthOnSubscribeM5Response);
+
+  // Nobody waits for this one. Sent in batches.
+  rpc Notify(NotifyRequest) returns (NotifyResponse);
+}
+
+// ---- Common
+
+message Client {
+  string mountpoint = 1;
+  string client_id = 2;
+  optional string username = 3;  // not set for the hooks which don't have it
+}
+
+message Peer {
+  string address = 1;
+  uint32 port = 2;
+}
+
+// The Opts argument of auth_on_register/6 and auth_on_register_m5/7. New fields can be added when VerneMQ adds them.
+message ConnectionInfo {
+  optional string listener_address = 1;
+  optional uint32 listener_port = 2;
+  optional string listener_type = 3;
+  // With forward_connection_opts
+  optional bytes client_cert = 4;  // DER
+  optional string tls_sni = 5;
+}
+
+message UserProperty {
+  string name = 1;
+  string value = 2;
+}
+
+// Every answer has a verdict: ok, error or next. One without a verdict counts as a failed call.
+message Next {}
+message Error {}
+message ErrorM5 {
+  uint32 reason_code = 1;  // of MQTT 5. 0: not authorized (0x87)
+}
+
+// ---- auth_on_register
+
+message AuthOnRegisterRequest {
+  Peer peer = 1;
+  Client client = 2;
+  optional bytes password = 3;
+  bool clean_session = 4;
+  optional ConnectionInfo connection = 5;
+}
+
+message AuthOnRegisterResponse {
+  message Modifiers {
+    optional string mountpoint = 1;
+    optional bool clean_session = 2;
+    optional uint32 max_message_size = 3;
+    optional string shared_subscription_policy = 4;
+    optional uint32 max_online_messages = 5;
+    optional uint32 max_offline_messages = 6;
+  }
+  oneof verdict {
+    Modifiers ok = 1;  // may be empty
+    Error error = 2;
+    Next next = 3;
+  }
+}
+
+message AuthOnRegisterM5Request {
+  message Properties {
+    optional uint32 session_expiry_interval = 1;
+    optional uint32 receive_max = 2;
+    optional uint32 topic_alias_max = 3;
+    optional uint32 max_packet_size = 4;
+    optional bool request_response_info = 5;
+    optional bool request_problem_info = 6;
+    repeated UserProperty user_property = 7;
+  }
+  Peer peer = 1;
+  Client client = 2;
+  optional bytes password = 3;
+  bool clean_start = 4;
+  Properties properties = 5;
+  optional ConnectionInfo connection = 6;
+}
+
+message AuthOnRegisterM5Response {
+  message Modifiers {
+    optional string mountpoint = 1;
+    optional bool clean_start = 2;
+    optional uint32 max_message_size = 3;
+    optional string shared_subscription_policy = 4;
+    optional uint32 max_online_messages = 5;
+    optional uint32 max_offline_messages = 6;
+    optional uint32 session_expiry_interval = 7;
+  }
+  oneof verdict {
+    Modifiers ok = 1;
+    ErrorM5 error = 2;
+    Next next = 3;
+  }
+}
+
+// ---- auth_on_publish
+
+message Message {
+  uint32 qos = 1;
+  string topic = 2;
+  bytes payload = 3;
+  bool retain = 4;
+}
+
+message MessageProperties {
+  optional bool payload_is_utf8 = 1;  // payload format indicator
+  optional uint32 message_expiry_interval = 2;
+  optional string content_type = 3;
+  optional string response_topic = 4;
+  optional bytes correlation_data = 5;
+  repeated UserProperty user_property = 6;
+  optional uint32 topic_alias = 7;  // can't be changed
+}
+
+message AuthOnPublishRequest {
+  Client client = 1;
+  Message message = 2;
+}
+
+message AuthOnPublishResponse {
+  message Modifiers {
+    optional string topic = 1;
+    optional bytes payload = 2;
+    optional uint32 qos = 3;
+    optional bool retain = 4;
+    optional string mountpoint = 5;
+    optional uint32 throttle_ms = 6;
+  }
+  oneof verdict {
+    Modifiers ok = 1;
+    Error error = 2;
+    Next next = 3;
+  }
+  // Seconds for which VerneMQ may reuse this answer for the same client, topic, QoS and retain flag.
+  // 0: ask every time. Not used for answers which change the message.
+  uint32 max_age = 4;
+}
+
+message AuthOnPublishM5Request {
+  Client client = 1;
+  Message message = 2;
+  MessageProperties properties = 3;
+}
+
+message AuthOnPublishM5Response {
+  message Modifiers {
+    optional string topic = 1;
+    optional bytes payload = 2;
+    optional uint32 qos = 3;
+    optional bool retain = 4;
+    optional string mountpoint = 5;
+    optional uint32 throttle_ms = 6;
+    MessageProperties properties = 7;  // the ones which aren't set stay as they are
+  }
+  oneof verdict {
+    Modifiers ok = 1;
+    ErrorM5 error = 2;
+    Next next = 3;
+  }
+  uint32 max_age = 4;
+}
+
+// ---- auth_on_subscribe
+
+message Subscription {
+  string topic = 1;
+  uint32 qos = 2;
+}
+
+message SubscriptionM5 {
+  string topic = 1;
+  uint32 qos = 2;
+  bool no_local = 3;
+  bool retain_as_published = 4;
+  uint32 retain_handling = 5;
+}
+
+message SubscribeProperties {
+  repeated uint32 subscription_id = 1;
+  repeated UserProperty user_property = 2;
+}
+
+message AuthOnSubscribeRequest {
+  Client client = 1;
+  repeated Subscription topics = 2;
+}
+
+message AuthOnSubscribeResponse {
+  message Result {
+    oneof result {
+      Subscription granted = 1;
+      Error refused = 2;
+    }
+  }
+  message Modifiers {
+    repeated Result topics = 1;  // empty, or one for every requested topic, in the same order
+  }
+  oneof verdict {
+    Modifiers ok = 1;
+    Error error = 2;
+    Next next = 3;
+  }
+  uint32 max_age = 4;
+}
+
+message AuthOnSubscribeM5Request {
+  Client client = 1;
+  repeated SubscriptionM5 topics = 2;
+  SubscribeProperties properties = 3;
+}
+
+message AuthOnSubscribeM5Response {
+  message Result {
+    oneof result {
+      SubscriptionM5 granted = 1;
+      ErrorM5 refused = 2;
+    }
+  }
+  message Modifiers {
+    repeated Result topics = 1;
+  }
+  oneof verdict {
+    Modifiers ok = 1;
+    ErrorM5 error = 2;
+    Next next = 3;
+  }
+  uint32 max_age = 4;
+}
+
+// ---- Notifications
+
+message NotifyRequest {
+  string node = 1;
+  repeated Event events = 2;
+  // Events which this node had to drop since the last batch, because the service couldn't keep up.
+  uint64 dropped = 3;
+}
+
+// Without a response, or with an error, the batch counts as dropped. It's only sent again if it surely wasn't processed.
+message NotifyResponse {}
+
+message Event {
+  int64 time_ms = 1;  // Unix time
+  Client client = 2;
+  oneof event {
+    Registered on_register = 3;
+    RegisteredM5 on_register_m5 = 4;
+    Message on_publish = 5;
+    PublishedM5 on_publish_m5 = 6;
+    Subscribed on_subscribe = 7;
+    SubscribedM5 on_subscribe_m5 = 8;
+    TopicsUnsubscribed on_topic_unsubscribed = 9;
+    Message on_offline_message = 10;
+    MessageDropped on_message_drop = 11;
+    ClientWakeup on_client_wakeup = 12;
+    ClientOffline on_client_offline = 13;
+    ClientGone on_client_gone = 14;
+    SessionExpired on_session_expired = 15;
+  }
+}
+
+message Registered {
+  Peer peer = 1;
+}
+
+message RegisteredM5 {
+  Peer peer = 1;
+  AuthOnRegisterM5Request.Properties properties = 2;
+}
+
+message PublishedM5 {
+  Message message = 1;
+  MessageProperties properties = 2;
+}
+
+message Subscribed {
+  repeated Subscription topics = 1;
+}
+
+message SubscribedM5 {
+  repeated SubscriptionM5 topics = 1;
+  SubscribeProperties properties = 2;
+}
+
+message TopicsUnsubscribed {
+  bool all_topics = 1;
+  repeated string topics = 2;
+}
+
+message MessageDropped {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    EXPIRED = 1;
+    QUEUE_FULL = 2;
+    MAX_PACKET_SIZE_EXCEEDED = 3;
+  }
+  Reason reason = 1;
+  string topic = 2;
+  uint32 qos = 3;
+  bytes payload = 4;
+  MessageProperties properties = 5;
+}
+
+message ClientWakeup {}
+message ClientOffline {}
+message ClientGone {}
+message SessionExpired {}

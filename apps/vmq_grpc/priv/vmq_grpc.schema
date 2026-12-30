@@ -1,0 +1,203 @@
+%% -*- mode: erlang -*-
+%% ex: ft=erlang
+
+%% @doc To call a gRPC service for a hook, both the hook and the endpoint of the
+%% service are associated with a name. vmq_grpc.<name>.hook = <hook> associates
+%% the hook <hook> with the name <name>. If there are several endpoints for a
+%% hook, they are called in the order of their names, until one of them decides.
+{mapping, "vmq_grpc.$name.hook", "vmq_grpc.user_hooks",
+ [
+  {datatype, {enum,
+              [auth_on_register,
+               auth_on_publish,
+               auth_on_subscribe,
+               on_register,
+               on_publish,
+               on_subscribe,
+               auth_on_register_m5,
+               auth_on_publish_m5,
+               auth_on_subscribe_m5,
+               on_register_m5,
+               on_publish_m5,
+               on_subscribe_m5,
+               on_topic_unsubscribed,
+               on_offline_message,
+               on_message_drop,
+               on_client_wakeup,
+               on_client_offline,
+               on_client_gone,
+               on_session_expired]}},
+  {commented, "auth_on_register"},
+  {include_default, "hook1"}
+ ]}.
+
+%% @doc The URL of the gRPC service, which has to implement
+%% vernemq.hooks.v1.HookService. Use https:// for TLS.
+{mapping, "vmq_grpc.$name.endpoint", "vmq_grpc.user_hooks",
+ [
+  {datatype, string},
+  {commented, "http://127.0.0.1:9000"},
+  {include_default, "hook1"}
+ ]}.
+
+%% @doc The time in milliseconds to wait for a decision. Applies only to the
+%% auth_on_* hooks. Defaults to 5000.
+{mapping, "vmq_grpc.$name.response_timeout", "vmq_grpc.user_hooks",
+ [
+  {datatype, integer},
+  {include_default, "hook1"},
+  hidden
+ ]}.
+
+%% @doc What to do if a call fails or times out, or if the service can't be
+%% reached. With 'deny' the operation is rejected. With 'next' the decision is
+%% left to the next plugin. Applies only to the auth_on_* hooks. Defaults to deny.
+{mapping, "vmq_grpc.$name.on_error", "vmq_grpc.user_hooks",
+ [
+  {datatype, {enum, [deny, next]}},
+  {include_default, "hook1"},
+  hidden
+ ]}.
+
+%% @doc Leave out the payload of messages. Applies only to auth_on_publish,
+%% on_publish, their _m5 versions, on_offline_message and on_message_drop.
+%% Defaults to off.
+{mapping, "vmq_grpc.$name.no_payload", "vmq_grpc.user_hooks",
+ [
+  {datatype, flag},
+  {include_default, "hook1"},
+  hidden
+ ]}.
+
+%% @doc A comma-separated list of topic filters, such as sensors/#,alarms/+. The
+%% service is only called for messages which match one of them. Applies to the
+%% same hooks as no_payload. Defaults to all topics.
+{mapping, "vmq_grpc.$name.topics", "vmq_grpc.user_hooks",
+ [
+  {datatype, string},
+  {include_default, "hook1"},
+  hidden
+ ]}.
+
+{translation,
+ "vmq_grpc.user_hooks",
+ fun(Conf) ->
+         Suffixes = ["hook", "endpoint", "response_timeout", "on_error", "no_payload", "topics"],
+         Names = lists:usort(
+                   lists:append(
+                     [proplists:get_all_values(
+                        "$name",
+                        cuttlefish_variable:fuzzy_matches(["vmq_grpc", "$name", Suffix], Conf))
+                      || Suffix <- Suffixes])),
+         Get = fun(Name, Key) ->
+                       cuttlefish:conf_get(lists:flatten(["vmq_grpc.", Name, ".", Key]), Conf, undefined)
+               end,
+         Topics = fun(undefined) -> undefined;
+                     (Val) -> [string:trim(T) || T <- string:lexemes(Val, ",")]
+                  end,
+         lists:map(
+           fun(Name) ->
+                   [cuttlefish:invalid(lists:flatten(["vmq_grpc.", Name, ".", Key, " is not defined"]))
+                    || Key <- ["hook", "endpoint"], Get(Name, Key) =:= undefined],
+                   Opts = [{response_timeout, Get(Name, "response_timeout")},
+                           {on_error, Get(Name, "on_error")},
+                           {no_payload, Get(Name, "no_payload")},
+                           {topics, Topics(Get(Name, "topics"))}],
+                   {Name, #{hook => Get(Name, "hook"),
+                            endpoint => list_to_binary(Get(Name, "endpoint")),
+                            options => maps:from_list([O || {_, V} = O <- Opts, V =/= undefined])}}
+           end, Names)
+ end}.
+
+{mapping, "vmq_grpc.clique_lead_line", "vmq_grpc.clique_lead_line",
+ [{datatype, string},
+  hidden,
+  {default, "    grpc        Manage gRPC hooks\n"}]}.
+
+%% @doc The number of HTTP/2 connections to each endpoint. Each of them carries
+%% many calls at the same time.
+{mapping, "vmq_grpc.pool_size", "vmq_grpc.pool_size",
+ [{datatype, integer},
+  {default, 8},
+  hidden,
+  {validators, ["grpc-positive"]}]}.
+
+%% @doc The maximum number of calls per connection which wait for a response.
+%% Further calls fail immediately.
+{mapping, "vmq_grpc.max_pending_requests", "vmq_grpc.max_pending_requests",
+ [{datatype, integer},
+  {default, 5000},
+  hidden,
+  {validators, ["grpc-positive"]}]}.
+
+%% @doc The maximum number of events which wait to be sent, for each of the
+%% pool_size queues of an endpoint. Further events are dropped.
+{mapping, "vmq_grpc.max_queued_events", "vmq_grpc.max_queued_events",
+ [{datatype, integer},
+  {default, 10000},
+  hidden,
+  {validators, ["grpc-positive"]}]}.
+
+%% @doc The maximum size of the events in one of these queues.
+{mapping, "vmq_grpc.max_queued_bytes", "vmq_grpc.max_queued_bytes",
+ [{datatype, bytesize},
+  {default, "32MB"},
+  hidden,
+  {validators, ["grpc-positive"]}]}.
+
+%% @doc The maximum number of decisions which a session remembers, if the service
+%% allows this with max_age.
+{mapping, "vmq_grpc.cache_size", "vmq_grpc.cache_size",
+ [{datatype, integer},
+  {default, 32},
+  hidden,
+  {validators, ["grpc-positive"]}]}.
+
+%% @doc The CA certificates used to verify the certificates of https endpoints.
+%% The ones of the operating system are used by default.
+{mapping, "vmq_grpc.cafile", "vmq_grpc.cafile",
+ [{default, ""},
+  {datatype, file},
+  {validators, ["file-exists", "file-is-readable", "file-is-pem"]},
+  hidden]}.
+
+%% @doc Whether to verify the certificates of https endpoints.
+{mapping, "vmq_grpc.verify_peer", "vmq_grpc.verify_peer",
+ [{default, on},
+  {datatype, flag},
+  hidden]}.
+
+%% @doc The client certificate to present to https endpoints.
+{mapping, "vmq_grpc.certfile", "vmq_grpc.certfile",
+ [{default, ""},
+  {datatype, file},
+  {validators, ["file-exists", "file-is-readable", "file-is-pem"]},
+  hidden]}.
+
+%% @doc The PEM-encoded key of the client certificate.
+{mapping, "vmq_grpc.keyfile", "vmq_grpc.keyfile",
+ [{default, ""},
+  {datatype, file},
+  {validators, ["file-exists", "file-is-readable", "file-is-pem"]},
+  hidden]}.
+
+%% @doc The password of the key of the client certificate.
+{mapping, "vmq_grpc.keyfile_password", "vmq_grpc.keyfile_password",
+ [{default, ""},
+  {datatype, string},
+  hidden]}.
+
+{validator, "grpc-positive", "must be greater than 0", fun(N) -> N > 0 end}.
+
+{validator, "file-exists", "file does not exist",
+ fun("") -> true;
+    (Name) -> vmq_schema_util:file_exists(Name)
+ end}.
+{validator, "file-is-readable", "file is not readable, check permissions",
+ fun("") -> true;
+    (Name) -> vmq_schema_util:file_is_readable(Name)
+ end}.
+{validator, "file-is-pem", "file is not PEM-encoded with one or more entries",
+ fun("") -> true;
+    (Name) -> vmq_schema_util:file_is_pem_content(Name)
+ end}.

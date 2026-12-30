@@ -1,0 +1,50 @@
+{application, vmq_grpc, [
+    {description, "VerneMQ gRPC plugin"},
+    {vsn, git},
+    {registered, [vmq_grpc_sup, vmq_grpc_endpoints_sup, vmq_grpc_registry]},
+    {mod, {vmq_grpc_app, []}},
+    {applications, [
+        kernel,
+        stdlib,
+        crypto,
+        public_key,
+        ssl,
+        clique,
+        h2,
+        credentials_obfuscation
+    ]},
+    {env, [
+        {user_hooks, []},
+        {vmq_metrics_mfa, {vmq_grpc_metrics, metrics, []}},
+        {vmq_plugin_hooks, [
+            {vmq_grpc_plugin, auth_on_register, 5, []},
+            {vmq_grpc_plugin, auth_on_register, 6, []},
+            {vmq_grpc_plugin, auth_on_publish, 6, []},
+            {vmq_grpc_plugin, auth_on_subscribe, 3, []},
+            {vmq_grpc_plugin, on_register, 3, []},
+            {vmq_grpc_plugin, on_publish, 6, []},
+            {vmq_grpc_plugin, on_subscribe, 3, []},
+
+            {vmq_grpc_plugin, auth_on_register_m5, 6, []},
+            {vmq_grpc_plugin, auth_on_register_m5, 7, []},
+            {vmq_grpc_plugin, auth_on_publish_m5, 7, []},
+            {vmq_grpc_plugin, auth_on_subscribe_m5, 4, []},
+            {vmq_grpc_plugin, on_register_m5, 4, []},
+            {vmq_grpc_plugin, on_publish_m5, 7, []},
+            {vmq_grpc_plugin, on_subscribe_m5, 4, []},
+
+            {vmq_grpc_plugin, on_topic_unsubscribed, 2, []},
+            {vmq_grpc_plugin, on_offline_message, 5, []},
+            {vmq_grpc_plugin, on_message_drop, 3, []},
+            {vmq_grpc_plugin, on_client_wakeup, 1, []},
+            {vmq_grpc_plugin, on_client_offline, 1, []},
+            {vmq_grpc_plugin, on_client_gone, 1, []},
+            {vmq_grpc_plugin, on_session_expired, 1, []}
+        ]}
+    ]},
+    {modules, []},
+
+    {maintainers, []},
+    {licenses, ["Apache-2.0"]},
+    {links, []}
+]}.
