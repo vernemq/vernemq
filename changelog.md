@@ -1,3 +1,4 @@
+- Bugfix: Support comma-separated TLS versions consistently in listener type configs.
 - Spec compliance: Fix MQTT 5.0 Response Topic UTF-8 validation: reject malformed values and close the connection with DISCONNECT reason code 0x81 (Malformed Packet).
 - Spec compliance: Fix MQTT 5 connections remaining open after a PUBLISH with an empty Topic Name and no Topic Alias; now disconnect with Protocol Error (0x82) for all QoS levels.
 - Security: Require `proxy_protocol_trusted_proxy` when PROXY protocol is enabled on MQTT TCP, TLS, WebSocket, or secure WebSocket listeners. Configure the direct proxy IP addresses, or use `*` to explicitly trust all directly connected peers.
