@@ -77,6 +77,7 @@ openssl x509 -req -days 3650 -in client-alt.csr -CA test-alt-ca.crt -CAkey test-
 cat client.crt test-signing-ca.crt > client-chain.crt
 cat client-alt.crt test-alt-ca.crt > client-alt-chain.crt
 cat test-signing-ca.crt test-root-ca.crt > all-ca.crt
+sh gen-root-crls.sh
 mkdir certs
 #cp test-signing-ca.crt certs/test-signing-ca.pem
 #cp test-root-ca.crt certs/test-root.ca.pem

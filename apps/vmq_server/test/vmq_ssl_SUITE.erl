@@ -16,6 +16,10 @@
          connect_cert_auth_expired_test/1,
          connect_cert_auth_revoked_test/1,
          connect_cert_auth_crl_test/1,
+         connect_chain_crl_valid_test/1,
+         connect_chain_crl_intermediate_revoked_test/1,
+         connect_chain_crl_leaf_revoked_test/1,
+         connect_chain_without_crl_test/1,
          connect_identity_test/1,
          connect_no_identity_test/1,
          connect_identity_allow_anonymous_override_on_test/1,
@@ -50,6 +54,14 @@ init_per_suite(_Config) ->
 end_per_suite(_Config) ->
     _Config.
 
+init_per_testcase(Case, Config) when
+    Case == connect_chain_crl_valid_test;
+    Case == connect_chain_crl_intermediate_revoked_test;
+    Case == connect_chain_crl_leaf_revoked_test;
+    Case == connect_chain_without_crl_test ->
+    vmq_test_utils:setup(),
+    {ok, _} = vmq_server_cmd:set_config(allow_anonymous, true),
+    Config;
 init_per_testcase(Case, Config) ->
     vmq_test_utils:setup(),
     case {lists:member(Case, all_no_auth()),
@@ -247,7 +259,11 @@ all() ->
     ++ all_no_auth_encrypted_keyfile()
     ++ all_forward_conn_opts()
     ++ all_partial_chain()
-    ++ all_partial_chain_off().
+    ++ all_partial_chain_off()
+    ++ [connect_chain_crl_valid_test,
+        connect_chain_crl_intermediate_revoked_test,
+        connect_chain_crl_leaf_revoked_test,
+        connect_chain_without_crl_test].
 
 all_no_auth() ->
     [connect_no_auth_test,
@@ -464,6 +480,101 @@ connect_cert_auth_crl_test(_) ->
     ok = ssl:send(SSock, Connect),
     ok = packet:expect_packet(ssl, SSock, "connack", Connack),
     ok = ssl:close(SSock).
+
+%% Trust only the root, and send the intermediate explicitly: trusting the
+%% intermediate itself can bypass its validation as part of the path.
+%% Each case exercises both protocol versions with distinct listeners.
+connect_chain_crl_valid_test(Config) ->
+    CRLFile = chain_crl_bundle(Config, "root-clean-crl.pem"),
+    with_chain_crl_listeners([{crlfile, CRLFile}], fun(Port, Version) ->
+        chain_crl_connect_success(Port, Version, ssl_path("client-chain.crt"),
+                                  "client.key")
+    end).
+
+connect_chain_crl_intermediate_revoked_test(Config) ->
+    CRLFile = chain_crl_bundle(Config, "root-revoked-crl.pem"),
+    with_chain_crl_listeners([{crlfile, CRLFile}], fun(Port, Version) ->
+        %% The leaf is not revoked; only its issuing intermediate is.
+        chain_crl_connect_revoked(Port, Version, ssl_path("client-chain.crt"),
+                                  "client.key")
+    end).
+
+connect_chain_crl_leaf_revoked_test(Config) ->
+    CRLFile = chain_crl_bundle(Config, "root-clean-crl.pem"),
+    CertFile = revoked_client_chain(Config),
+    with_chain_crl_listeners([{crlfile, CRLFile}], fun(Port, Version) ->
+        chain_crl_connect_revoked(Port, Version, CertFile, "client-revoked.key")
+    end).
+
+connect_chain_without_crl_test(Config) ->
+    CertFile = revoked_client_chain(Config),
+    with_chain_crl_listeners([], fun(Port, Version) ->
+        chain_crl_connect_success(Port, Version, ssl_path("client-chain.crt"),
+                                  "client.key"),
+        %% A serial listed in a fixture CRL is not rejected unless the
+        %% listener has actually been configured to use that CRL.
+        chain_crl_connect_success(Port, Version, CertFile, "client-revoked.key")
+    end).
+
+chain_crl_bundle(Config, RootCRL) ->
+    File = filename:join(proplists:get_value(priv_dir, Config), "chain-crl.pem"),
+    {ok, Root} = file:read_file(ssl_path(RootCRL)),
+    {ok, Intermediate} = file:read_file(ssl_path("crl.pem")),
+    ok = file:write_file(File, [Root, "\n", Intermediate]),
+    File.
+
+revoked_client_chain(Config) ->
+    File = filename:join(proplists:get_value(priv_dir, Config), "revoked-client-chain.crt"),
+    {ok, Leaf} = file:read_file(ssl_path("client-revoked.crt")),
+    {ok, Intermediate} = file:read_file(ssl_path("test-signing-ca.crt")),
+    ok = file:write_file(File, [Leaf, "\n", Intermediate]),
+    File.
+
+with_chain_crl_listeners(CRLOpts, Test) ->
+    lists:foreach(fun({Port, Version, VersionString}) ->
+        {ok, _} = vmq_server_cmd:listener_start(Port,
+            [{ssl, true},
+             {nr_of_acceptors, 5},
+             {cafile, ssl_path("test-root-ca.crt")},
+             {certfile, ssl_path("server.crt")},
+             {keyfile, ssl_path("server.key")},
+             {tls_version, VersionString},
+             {require_certificate, true} | CRLOpts]),
+        Test(Port, Version)
+    end, [{1888, 'tlsv1.2', "tlsv1.2"}, {1889, 'tlsv1.3', "tlsv1.3"}]).
+
+chain_crl_connect(Port, Version, CertFile, KeyFile) ->
+    ssl:connect("localhost", Port,
+        [binary, {active, false}, {packet, raw},
+         {versions, [Version]},
+         {verify, verify_peer},
+         {cacerts, load_cacerts()},
+         {certfile, CertFile},
+         {keyfile, ssl_path(KeyFile)}], 5000).
+
+chain_crl_connect_success(Port, Version, CertFile, KeyFile) ->
+    {ok, Socket} = chain_crl_connect(Port, Version, CertFile, KeyFile),
+    try
+        Connect = packet:gen_connect("connect-success-test", [{keepalive, 10}]),
+        ok = ssl:send(Socket, Connect),
+        ok = packet:expect_packet(ssl, Socket, "connack", packet:gen_connack(0))
+    after
+        ssl:close(Socket)
+    end.
+
+chain_crl_connect_revoked(Port, Version, CertFile, KeyFile) ->
+    %% TLS 1.3 can finish the client handshake before the server rejects
+    %% its certificate. Read the alert in that case, rather than treating
+    %% ssl:connect/4 returning {ok, _} as successful authentication.
+    Result = case chain_crl_connect(Port, Version, CertFile, KeyFile) of
+        {ok, Socket} ->
+            try ssl:recv(Socket, 0, 5000)
+            after ssl:close(Socket)
+            end;
+        Error -> Error
+    end,
+    {error, {tls_alert, {certificate_revoked, _}}} = Result,
+    ok.
 
 connect_identity_test(_) ->
     Connect = packet:gen_connect("connect-success-test", [{keepalive, 10}]),

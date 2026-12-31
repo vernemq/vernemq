@@ -2035,10 +2035,14 @@
                                                                 hidden
                                                                ]}.
 %% @doc If you have 'listener.ssl.require_certificate' set to true,
-%% you can create a certificate revocation list file to revoke access
-%% to particular client certificates. If you have done this, use crlfile
-%% to point to the PEM encoded revocation file. This can be done on the
-%% protocol level or on the listener level.
+%% use crlfile to point to a file containing one or more PEM-encoded
+%% certificate revocation lists (CRLs), not certificates. The file can
+%% contain CRLs revoking client certificates, intermediate CA certificates,
+%% or both. Each CRL must be signed by the CA that issued the certificates
+%% it revokes: for example, an intermediate CA's CRL can revoke its client
+%% certificates, and the root CA's CRL can revoke that intermediate CA.
+%% Multiple CRLs can be concatenated into the same file.
+%% This can be configured on the protocol level or on the listener level.
 %%
 %%     - listener.ssl.crlfile
 %%     - listener.wss.crlfile

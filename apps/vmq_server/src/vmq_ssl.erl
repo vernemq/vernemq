@@ -208,8 +208,8 @@ verify_ssl_peer(_, {bad_cert, _} = Reason, _) ->
     {fail, Reason};
 verify_ssl_peer(_, {extension, _}, UserState) ->
     {unknown, UserState};
-verify_ssl_peer(_, valid, UserState) ->
-    {valid, UserState};
+verify_ssl_peer(Cert, valid, UserState) ->
+    check_user_state(UserState, Cert);
 verify_ssl_peer(Cert, valid_peer, UserState) ->
     case public_key:pkix_is_self_signed(Cert) of
         true ->
