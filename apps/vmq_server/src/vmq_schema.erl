@@ -461,7 +461,7 @@ translate_listeners(Conf) ->
         extract("listener.vmqs", "require_certificate", BoolVal, Conf)
     ),
     {VMQ_SSLIPs, VMQ_SSLVersions} = lists:unzip(
-        extract("listener.vmqs", "tls_version", AtomVal, Conf)
+        extract("listener.vmqs", "tls_version", SSLVersionsListVal, Conf)
     ),
     {VMQ_SSLIPs, VMQ_SSLPartialChain} = lists:unzip(
         extract("listener.vmqs", "partial_chain", BoolVal, Conf)

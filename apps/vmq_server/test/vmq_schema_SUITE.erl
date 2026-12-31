@@ -42,6 +42,7 @@ groups() ->
          partial_chain_requires_cafile_test,
          ssl_certs_opts_inheritance_test,
          ssl_certs_opts_override_test,
+         tls_versions_test,
           allow_anonymous_override_test,
           allowed_protocol_versions_inheritance_test,
           allowed_protocol_versions_override_test,
@@ -86,6 +87,36 @@ listener_shutdown_timeout_test(_Config) ->
 dummy_file(Config, Name) ->
     DataFolder = ?config(data_dir, Config),
     filename:join([DataFolder, Name]).
+
+tls_listener_types() ->
+    [{"ssl", mqtts}, {"wss", mqttwss}, {"vmqs", vmqs}, {"https", https}].
+
+tls_versions_test(_Config) ->
+    lists:foreach(
+      fun({LType, IntName}) ->
+              Cases = [
+                       {[], ['tlsv1.2']},
+                       {[{["listener", LType, "tls_version"], "tlsv1.3"}],
+                        ['tlsv1.3']},
+                       {[{["listener", LType, "tls_version"], "tlsv1.2,tlsv1.3"}],
+                        ['tlsv1.2', 'tlsv1.3']},
+                       {[{["listener", LType, "tls_version"], "tlsv1.2,tlsv1.3"},
+                         {["listener", LType, "mylistener", "tls_version"], "tlsv1.3"}],
+                        ['tlsv1.3']},
+                       {[{["listener", LType, "tls_version"], "tlsv1.2"},
+                         {["listener", LType, "mylistener", "tls_version"], "tlsv1.2,tlsv1.3"}],
+                        ['tlsv1.2', 'tlsv1.3']}
+                      ],
+              lists:foreach(
+                fun({Settings, Expected}) ->
+                        Conf = Settings ++
+                            [{["listener", LType, "mylistener"], "127.0.0.1:1234"}
+                             | global_substitutions()],
+                        ct:pal("TLS versions for ~p with settings ~p", [LType, Settings]),
+                        Expected = expect(Conf, [vmq_server, listeners, IntName,
+                                                 {{127,0,0,1}, 1234}, tls_version])
+                end, Cases)
+      end, tls_listener_types()).
 
 ssl_certs_opts_inheritance_test(Config) ->
     DummyCert = dummy_file(Config, "dummy.crt"),
@@ -138,12 +169,7 @@ ssl_certs_opts_inheritance_test(Config) ->
                       throw(E)
               end
       end,
-      [
-     %  {"vmqs", vmqs},
-       {"ssl", mqtts},
-       {"wss", mqttwss}
-      % {"https", https}
-      ]).
+      tls_listener_types()).
 
 ssl_certs_opts_override_test(Config) ->
     DummyCert = dummy_file(Config, "dummy.crt"),
@@ -210,12 +236,7 @@ ssl_certs_opts_override_test(Config) ->
                       throw(E)
               end
       end,
-      [
-    %   {"vmqs", vmqs},
-       {"ssl", mqtts},
-       {"wss", mqttwss}
-     %  {"https", https}
-      ]).
+      tls_listener_types()).
 
 
 proxy_protocol_inheritance_test(_Config) ->
