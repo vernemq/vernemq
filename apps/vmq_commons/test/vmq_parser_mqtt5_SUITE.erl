@@ -24,7 +24,10 @@ groups() ->
     [].
 
 all() -> 
-    [parse_unparse_tests,
+    [coalesced_packets_with_max_size,
+     partial_trailing_packet_with_max_size,
+     remaining_length_size_limit,
+     parse_unparse_tests,
      parse_unparse_properties_test,
      parse_unparse_publish_test,
      parse_unparse_puback_test,
@@ -44,6 +47,40 @@ all() ->
      subscribe_invalid_wildcard_in_word,
      duplicate_subscription_id_is_rejected,
      will_qos_3_is_rejected].
+
+coalesced_packets_with_max_size(_Config) ->
+    %% Exercise one- and two-byte Remaining Length encodings. The limit
+    %% applies to each packet's Remaining Length, not the receive buffer.
+    lists:foreach(
+      fun(PayloadSize) ->
+          Payload = binary:copy(<<"x">>, PayloadSize),
+          Packet = vmq_parser_mqtt5:gen_publish(<<"a">>, 0, Payload, []),
+          MaxSize = PayloadSize + 4, % topic length, topic and properties length
+          {Frame, <<>>} = vmq_parser_mqtt5:parse(Packet, MaxSize),
+          Tail = <<Packet/binary, Packet/binary>>,
+          {Frame, Tail} = vmq_parser_mqtt5:parse(<<Packet/binary, Tail/binary>>, MaxSize),
+          {Frame, Packet} = vmq_parser_mqtt5:parse(Tail, MaxSize),
+          {Frame, <<>>} = vmq_parser_mqtt5:parse(Packet, MaxSize)
+      end, [16, 4096]).
+
+partial_trailing_packet_with_max_size(_Config) ->
+    Packet = vmq_parser_mqtt5:gen_publish(<<"a">>, 0, <<"payload">>, []),
+    <<_:8, MaxSize:8, _/binary>> = Packet,
+    PartialSize = byte_size(Packet) - 1,
+    <<Partial:PartialSize/binary, LastByte/binary>> = Packet,
+    {Frame, <<>>} = vmq_parser_mqtt5:parse(Packet, MaxSize),
+    {Frame, Partial} = vmq_parser_mqtt5:parse(<<Packet/binary, Partial/binary>>, MaxSize),
+    more = vmq_parser_mqtt5:parse(Partial, MaxSize),
+    {Frame, <<>>} = vmq_parser_mqtt5:parse(<<Partial/binary, LastByte/binary>>, MaxSize).
+
+remaining_length_size_limit(_Config) ->
+    Packet = vmq_parser_mqtt5:gen_publish(<<"a">>, 0, <<"payload">>, []),
+    <<Header:2/binary, _/binary>> = Packet,
+    <<_:8, MaxSize:8, _/binary>> = Packet,
+    {Frame, <<>>} = vmq_parser_mqtt5:parse(Packet, MaxSize),
+    {error, packet_exceeds_max_size} = vmq_parser_mqtt5:parse(Packet, MaxSize - 1),
+    {error, packet_exceeds_max_size} = vmq_parser_mqtt5:parse(Header, MaxSize - 1),
+    {Frame, Packet} = vmq_parser_mqtt5:parse(<<Packet/binary, Packet/binary>>, 0).
 
 parse_unparse_tests(_Config) ->
     Properties = #{p_session_expiry_interval => 12341234},
