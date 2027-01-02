@@ -69,7 +69,13 @@ register_config_() ->
             "subscriber_migration_timeout",
             "disconnect_on_unauthorized_publish_v3",
             "reauthorize_persistent_subscriptions_on_reconnect",
-            "subscriber_retain_mode"
+            "subscriber_retain_mode",
+            "balance_enabled",
+            "balance_threshold",
+            "balance_hysteresis",
+            "balance_min_connections",
+            "balance_check_interval",
+            "balance_min_visible_nodes"
         ],
     _ = [
         clique:register_config([Key], fun register_config_callback/2)

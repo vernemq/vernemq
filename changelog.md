@@ -1,3 +1,4 @@
+- New feature: Enable `balance_enabled` to have `/api/balance-health` return 503 on overloaded cluster nodes so load balancers can steer new connections elsewhere. Disabled by default.
 - Bugfix: Fix MQTT 3.x and MQTT 5 connections stalling when multiple packets arrive in one read and their combined size exceeds `max_message_size`.
 - Bugfix: Support comma-separated TLS versions consistently in listener type configs.
 - Spec compliance: Fix MQTT 5.0 Response Topic UTF-8 validation: reject malformed values and close the connection with DISCONNECT reason code 0x81 (Malformed Packet).
