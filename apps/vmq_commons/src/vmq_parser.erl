@@ -89,7 +89,7 @@ parse(DataSize, 0, Fixed, Data) ->
     parse(DataSize, ?MAX_PACKET_SIZE, Fixed, Data);
 parse(DataSize, MaxSize, Fixed, Data) when
     byte_size(Data) >= DataSize,
-    byte_size(Data) =< MaxSize,
+    DataSize =< MaxSize,
     MaxSize =< ?MAX_PACKET_SIZE
 ->
     <<Var:DataSize/binary, Rest/binary>> = Data,

@@ -497,6 +497,14 @@ pre_connect_auth(_, State) ->
     | {state(), {throttle, duration_ms(), [binary()]}}
     | {stop, any(), [binary()]}.
 connected(
+    #mqtt5_publish{topic = [], properties = Properties},
+    State
+) when not is_map_key(p_topic_alias, Properties) ->
+    %% MQTT 5.0 section 3.3.2.1: an empty Topic Name without a Topic Alias
+    %% is a Protocol Error, not a recoverable publish failure.
+    _ = vmq_metrics:incr(?MQTT5_PUBLISH_RECEIVED),
+    terminate(?PROTOCOL_ERROR, State);
+connected(
     #mqtt5_publish{
         message_id = MessageId,
         topic = Topic,

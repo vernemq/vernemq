@@ -30,6 +30,9 @@ all() ->
      enough_data_max_not_exceeded,
      not_enough_data_max_exceeded,
       not_enough_data_max_not_exceeded,
+      coalesced_packets_with_max_size,
+      partial_trailing_packet_with_max_size,
+      remaining_length_size_limit,
       parse_unparse_tests,
       suback_rejects_invalid_return_codes,
       no_null_char_in_client,
@@ -70,6 +73,40 @@ not_enough_data_max_not_exceeded(_Config) ->
     PartialSize = byte_size(CompletePacket) - 1,
     <<IncompletePacket:PartialSize/binary, _LastByte/binary>> = CompletePacket,
     more  = vmq_parser:parse(IncompletePacket, byte_size(CompletePacket)).
+
+coalesced_packets_with_max_size(_Config) ->
+    %% Exercise one- and two-byte Remaining Length encodings. The limit
+    %% applies to each packet's Remaining Length, not the receive buffer.
+    lists:foreach(
+      fun(PayloadSize) ->
+          Payload = binary:copy(<<"x">>, PayloadSize),
+          Packet = vmq_parser:gen_publish(<<"a">>, 0, Payload, []),
+          MaxSize = PayloadSize + 3, % topic length field and one-byte topic
+          {Frame, <<>>} = vmq_parser:parse(Packet, MaxSize),
+          Tail = <<Packet/binary, Packet/binary>>,
+          {Frame, Tail} = vmq_parser:parse(<<Packet/binary, Tail/binary>>, MaxSize),
+          {Frame, Packet} = vmq_parser:parse(Tail, MaxSize),
+          {Frame, <<>>} = vmq_parser:parse(Packet, MaxSize)
+      end, [16, 4096]).
+
+partial_trailing_packet_with_max_size(_Config) ->
+    Packet = vmq_parser:gen_publish(<<"a">>, 0, <<"payload">>, []),
+    <<_:8, MaxSize:8, _/binary>> = Packet,
+    PartialSize = byte_size(Packet) - 1,
+    <<Partial:PartialSize/binary, LastByte/binary>> = Packet,
+    {Frame, <<>>} = vmq_parser:parse(Packet, MaxSize),
+    {Frame, Partial} = vmq_parser:parse(<<Packet/binary, Partial/binary>>, MaxSize),
+    more = vmq_parser:parse(Partial, MaxSize),
+    {Frame, <<>>} = vmq_parser:parse(<<Partial/binary, LastByte/binary>>, MaxSize).
+
+remaining_length_size_limit(_Config) ->
+    Packet = vmq_parser:gen_publish(<<"a">>, 0, <<"payload">>, []),
+    <<Header:2/binary, _/binary>> = Packet,
+    <<_:8, MaxSize:8, _/binary>> = Packet,
+    {Frame, <<>>} = vmq_parser:parse(Packet, MaxSize),
+    {error, packet_exceeds_max_size} = vmq_parser:parse(Packet, MaxSize - 1),
+    {error, packet_exceeds_max_size} = vmq_parser:parse(Header, MaxSize - 1),
+    {Frame, Packet} = vmq_parser:parse(<<Packet/binary, Packet/binary>>, 0).
 
 no_null_char_in_client(_Config) ->
     C = vmq_parser:gen_connect(<<1,0>>, []),
