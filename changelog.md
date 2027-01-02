@@ -1,4 +1,13 @@
 - Enhancement: Add exponential backoff with jitter to cluster node reconnect timer. Configurable via `outgoing_clustering_reconnect_base_delay` (default: 1000ms) and `outgoing_clustering_reconnect_max_delay` (default: 10000ms).
+- Bugfix: Fix MQTT 3.x and MQTT 5 connections stalling when multiple packets arrive in one read and their combined size exceeds `max_message_size`.
+- Bugfix: Support comma-separated TLS versions consistently in listener type configs.
+- Spec compliance: Fix MQTT 5.0 Response Topic UTF-8 validation: reject malformed values and close the connection with DISCONNECT reason code 0x81 (Malformed Packet).
+- Spec compliance: Fix MQTT 5 connections remaining open after a PUBLISH with an empty Topic Name and no Topic Alias; now disconnect with Protocol Error (0x82) for all QoS levels.
+- Security: Require `proxy_protocol_trusted_proxy` when PROXY protocol is enabled on MQTT TCP, TLS, WebSocket, or secure WebSocket listeners. Configure the direct proxy IP addresses, or use `*` to explicitly trust all directly connected peers.
+- Security: Require the PROXY protocol SSL TLV to report `verified=true` before using its client-certificate CN as the MQTT username. Set `proxy_protocol_require_verified_client_cert=off` on a listener only to explicitly retain the previous behavior.
+- New feature: Support PROXY protocol v2 TLS and client-certificate metadata on MQTT TCP and TLS listeners, and forward the decoded metadata to registration hooks when `forward_connection_opts` is enabled.
+- Dependency: Update to Cowboy 2.23.0, Cowlib 2.24.0, Ranch 2.5.0
+- Enhancement: SWC gossip no longer rewrites the cluster state or notifies membership handlers when a peer sends an older view.
 - Bugfix: Fix persistent sessions losing unacknowledged QoS 1/2 messages when socket writes fail, socket errors occur, or malformed packets are received.
 - Enhancement: Add modern Prometheus alert rules and Grafana overview and cluster dashboards for monitoring VerneMQ health, traffic, node balance, message loss, and cluster reliability.
 - Spec compliance: Do not send MQTT 5 Topic Aliases to clients that omit Topic Alias Maximum or advertise a maximum of zero.

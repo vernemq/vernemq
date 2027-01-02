@@ -52,7 +52,8 @@ groups() ->
      reauthenticate,
      reauthenticate_server_rejects,
      unsubscribe_hook,
-     subscribe_invalid_wildcard
+     subscribe_invalid_wildcard,
+     publish_invalid_response_topic
     ],
     [
      {mqtt, [shuffle], ConnectTests}
@@ -417,6 +418,20 @@ subscribe_invalid_wildcard(_Config) ->
     Sub = packetv5:gen_subscribe(7, [Topic], #{}),
     ok = gen_tcp:send(Socket, Sub),
     Disconnect = packetv5:gen_disconnect(?M5_TOPIC_FILTER_INVALID, #{}),
+    ok = packetv5:expect_frame(Socket, Disconnect),
+    {error, closed} = gen_tcp:recv(Socket, 0, 1000).
+
+publish_invalid_response_topic(_Config) ->
+    vmq_server_cmd:set_config(allow_anonymous, true),
+    vmq_config:configure_node(),
+    Connect = packetv5:gen_connect("invalid-response-topic-test", [{keepalive, 10}]),
+    Connack = packetv5:gen_connack(),
+    {ok, Socket} = packetv5:do_client_connect(Connect, Connack, []),
+    %% Issue #2661: malformed UTF-8 in a QoS 1 PUBLISH Response Topic.
+    Publish = binary:decode_hex(<<"32130003612F6200070608000361FF62736C696365">>),
+    %% A following PINGREQ must not be processed after the malformed packet.
+    ok = gen_tcp:send(Socket, [Publish, <<16#C0, 0>>]),
+    Disconnect = packetv5:gen_disconnect(?M5_MALFORMED_PACKET, #{}),
     ok = packetv5:expect_frame(Socket, Disconnect),
     {error, closed} = gen_tcp:recv(Socket, 0, 1000).
 

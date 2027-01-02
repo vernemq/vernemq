@@ -115,9 +115,12 @@ groups() ->
      {mqttwss_allow_anonymous_override, [], [anon_success_test]},
      {mqttwsp, [], [ws_proxy_protocol_v1_test, ws_proxy_protocol_v2_test,
                     ws_proxy_protocol_localcommand_v1_test, ws_proxy_protocol_localcommand_v2_test]},
-     {mqttwsx, [], [ws_xff_peer_test, ws_xff_peer_reject_no_user_test]},
-                    %ws_xff_trusted_intermediate_ok_test, ws_xff_trusted_intermediate_fail_test,
-                    %ws_xff_cn_as_username_test]},
+     {mqttwsx, [], [
+          ws_xff_peer_test,
+          ws_xff_peer_reject_no_user_test,
+          ws_xff_cn_as_username_test,
+          ws_xff_cn_missing_rejected_test
+      ]},
      {mqttv5, [
       auth_on_register_change_username_test,
       uname_anon_username_test_m5
@@ -529,10 +532,42 @@ ws_xff_peer_reject_no_user_test(Config) ->
         ConnOpts = [WSOpt | conn_opts(Config)],
         {error, closed} = packet:do_client_connect(Connect, Connack, ConnOpts).
 
+ws_xff_cn_as_username_test(Config) ->
+    Connect = packet:gen_connect("ws_xff_cn", [
+        {keepalive, 10},
+        {username, <<"mqtt_user">>},
+        {password, <<"password">>}
+    ]),
+    Connack = packet:gen_connack(0),
+    ok = vmq_plugin_mgr:enable_module_plugin(
+        auth_on_register, ?MODULE, hook_xff_cn_as_username, 5
+    ),
+    WSOpt = {conn_opts, [{ws_protocols, ["mqtt"]}, {xff_username, "xff_user"}]},
+    ConnOpts = [WSOpt | conn_opts(Config)],
+    {ok, Socket} = packet:do_client_connect(Connect, Connack, ConnOpts),
+    ok = vmq_plugin_mgr:disable_module_plugin(
+        auth_on_register, ?MODULE, hook_xff_cn_as_username, 5
+    ),
+    ok = close(Socket, Config).
+
+ws_xff_cn_missing_rejected_test(Config) ->
+    Connect = packet:gen_connect("ws_xff_missing", [{keepalive, 10}]),
+    Connack = packet:gen_connack(0),
+    ok = vmq_plugin_mgr:enable_module_plugin(
+        auth_on_register, ?MODULE, hook_empty_client_id_proto_4, 5
+    ),
+    WSOpt = {conn_opts, [{ws_protocols, ["mqtt"]}]},
+    ConnOpts = [WSOpt | conn_opts(Config)],
+    {error, closed} = packet:do_client_connect(Connect, Connack, ConnOpts),
+    ok = vmq_plugin_mgr:disable_module_plugin(
+        auth_on_register, ?MODULE, hook_empty_client_id_proto_4, 5
+    ).
+
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %%% Hooks
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 hook_empty_client_id_proto_4(_, _RandomId, _, _, _) -> ok.
+hook_xff_cn_as_username(_, {_, <<"ws_xff_cn">>}, <<"xff_user">>, _, _) -> ok.
 hook_uname_no_password_denied(_, {"", <<"connect-uname-test-">>}, <<"user">>, undefined, _) -> {error, invalid_credentials}.
 hook_uname_password_denied(_, {"", <<"connect-uname-pwd-test">>}, <<"user">>, Password, _) -> 
     case credentials_obfuscation:decrypt(Password) of
@@ -743,7 +778,8 @@ start_listener(Config) ->
                 [];
             ws ->
                 [{websocket,true}];
-            wsx -> [{websocket, true}, 
+            wsx -> [{websocket, true},
+                    {proxy_protocol_use_cn_as_username, true},
                     {proxy_xff_support, "true"},
                     {proxy_xff_trusted_intermediate, "127.0.0.1"},
                     {proxy_xff_use_cn_as_username, "true"},
