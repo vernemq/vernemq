@@ -41,9 +41,7 @@ publish(Msg, Policy, [{Group, []} | Rest], Acc) ->
     publish(Msg, Policy, Rest, Acc);
 publish(Msg, Policy, [{Group, SubscriberGroup} | Rest], Acc0) ->
     Subscribers = filter_subscribers(SubscriberGroup, Policy),
-    %% Randomize subscribers once.
-    RandSubscribers = [S || {_, S} <- lists:sort([{rand:uniform(), N} || N <- Subscribers])],
-    case publish_to_group(Msg, RandSubscribers, Acc0) of
+    case publish_to_group(Msg, Subscribers, Acc0) of
         {ok, Acc1} ->
             publish(Msg, Policy, Rest, Acc1);
         {error, Reason} ->
@@ -54,42 +52,50 @@ publish(Msg, Policy, [{Group, SubscriberGroup} | Rest], Acc0) ->
             publish(Msg, Policy, Rest, Acc0)
     end.
 
-publish_to_group(Msg, Subscribers, Acc0) ->
-    case publish_online(Msg, Subscribers, Acc0) of
-        {ok, Acc1} ->
-            {ok, Acc1};
-        NotOnlineSubscribers ->
-            publish_any(Msg, NotOnlineSubscribers, Acc0)
+publish_to_group(_Msg, [], _Acc) ->
+    {error, no_subscribers};
+publish_to_group(Msg, Subscribers, Acc) ->
+    First = lists:nth(rand:uniform(length(Subscribers)), Subscribers),
+    publish_online(Msg, First, {unshuffled, Subscribers}, [], Acc).
+
+publish_online(Msg, Subscriber, Remaining, Offline, Acc) ->
+    case publish_(Msg, Subscriber, online, Acc) of
+        {ok, _} = Delivered ->
+            Delivered;
+        {error, timeout} = Timeout ->
+            %% The remote queue can still deliver after its reply times out.
+            Timeout;
+        {error, Reason} ->
+            Retry =
+                case Reason of
+                    offline -> [Subscriber | Offline];
+                    drain -> [Subscriber | Offline];
+                    draining -> [Subscriber | Offline];
+                    not_reachable -> [Subscriber | Offline];
+                    _ -> Offline
+                end,
+            case remaining(Subscriber, Remaining) of
+                [] -> publish_any(Msg, Retry, Acc);
+                [Next | Rest] -> publish_online(Msg, Next, Rest, Retry, Acc)
+            end
     end.
 
-publish_online(Msg, Subscribers, Acc0) ->
-    try
-        lists:foldl(
-            fun(Subscriber, SubAcc) ->
-                case publish_(Msg, Subscriber, online, Acc0) of
-                    {ok, Acc1} ->
-                        throw({done, Acc1});
-                    {error, offline} ->
-                        [Subscriber | SubAcc];
-                    {error, draining} ->
-                        [Subscriber | SubAcc];
-                    _ ->
-                        SubAcc
-                end
-            end,
-            [],
-            Subscribers
-        )
-    catch
-        {done, Acc2} -> {ok, Acc2}
-    end.
+%% Shuffle only on fallback. Walking in list order would favor subscribers
+%% immediately following an offline queue.
+remaining(First, {unshuffled, Subscribers}) ->
+    Rest = lists:delete(First, Subscribers),
+    [S || {_, S} <- lists:sort([{rand:uniform(), S} || S <- Rest])];
+remaining(_, Shuffled) ->
+    Shuffled.
 
 publish_any(_Msg, [], _Acc) ->
     {error, no_subscribers};
 publish_any(Msg, [Subscriber | Subscribers], Acc0) ->
     case publish_(Msg, Subscriber, any, Acc0) of
-        {ok, Acc1} ->
-            {ok, Acc1};
+        {ok, _} = Delivered ->
+            Delivered;
+        {error, timeout} = Timeout ->
+            Timeout;
         {error, _} ->
             publish_any(Msg, Subscribers, Acc0)
     end.
@@ -118,7 +124,9 @@ publish_(Msg0, {Node, SubscriberId, SubInfo}, QState, {Local, Remote, Delivered0
 publish_(Msg0, {Node, SubscriberId, SubInfo}, QState, {Local, Remote, Delivered}) ->
     {QoS, Msg1} = maybe_add_sub_id(SubInfo, Msg0),
     Term = {enqueue_many, SubscriberId, [{deliver, QoS, Msg1}], #{states => [QState]}},
-    case vmq_cluster:remote_enqueue(Node, Term, true) of
+    %% Do not leave a buffered copy behind while trying other online queues.
+    BufferIfUnreachable = QState =:= any,
+    case vmq_cluster:remote_enqueue(Node, Term, BufferIfUnreachable) of
         ok ->
             {ok, {Local, Remote + 1, Delivered}};
         E ->
