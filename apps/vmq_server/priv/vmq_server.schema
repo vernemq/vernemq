@@ -396,6 +396,35 @@
                                                                                                           hidden
                                                                                                          ]}.
 
+%% @doc Initial cluster reconnect delay in milliseconds.
+{mapping, "outgoing_clustering_reconnect_base_delay", "vmq_server.outgoing_clustering_reconnect_base_delay", [
+    {default, 1000},
+    {datatype, integer},
+    {validators, ["reconnect-delay"]},
+    hidden
+]}.
+
+%% @doc Maximum cluster reconnect delay in milliseconds, including jitter.
+{mapping, "outgoing_clustering_reconnect_max_delay", "vmq_server.outgoing_clustering_reconnect_max_delay", [
+    {default, 10000},
+    {datatype, integer},
+    {validators, ["reconnect-delay"]},
+    hidden
+]}.
+
+{validator, "reconnect-delay", "must be between 1 and 4294967295 milliseconds",
+ fun(Delay) -> Delay > 0 andalso Delay =< 4294967295 end}.
+
+{translation, "vmq_server.outgoing_clustering_reconnect_max_delay",
+ fun(Conf) ->
+     Base = cuttlefish:conf_get("outgoing_clustering_reconnect_base_delay", Conf),
+     Max = cuttlefish:conf_get("outgoing_clustering_reconnect_max_delay", Conf),
+     case Max >= Base of
+         true -> Max;
+         false -> cuttlefish:invalid("outgoing_clustering_reconnect_max_delay must be at least outgoing_clustering_reconnect_base_delay")
+     end
+ end}.
+
 %% @doc specifies the timeout for enqueuing something in a queue on a remote node.
 {mapping, "remote_enqueue_timeout", "vmq_server.remote_enqueue_timeout", [
                                                                           {default, 5000},

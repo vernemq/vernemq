@@ -1,3 +1,4 @@
+- Enhancement: Add exponential backoff with jitter to cluster node reconnect timer. Configurable via `outgoing_clustering_reconnect_base_delay` (default: 1000ms) and `outgoing_clustering_reconnect_max_delay` (default: 10000ms).
 - Bugfix: Fix MQTT 3.x and MQTT 5 connections stalling when multiple packets arrive in one read and their combined size exceeds `max_message_size`.
 - Bugfix: Support comma-separated TLS versions consistently in listener type configs.
 - Spec compliance: Fix MQTT 5.0 Response Topic UTF-8 validation: reject malformed values and close the connection with DISCONNECT reason code 0x81 (Malformed Packet).
