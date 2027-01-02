@@ -96,7 +96,11 @@ all() ->
      shared_subs_prefer_local_policy_test,
      shared_subs_prefer_local_ignores_stale_local_subscribers,
      shared_subs_local_only_policy_test,
-     cross_node_publish_subscribe,
+      cross_node_publish_subscribe,
+      vmqs_cross_node_publish_subscribe_tlsv12,
+      vmqs_cross_node_publish_subscribe_tlsv13,
+      vmqs_cross_node_publish_subscribe_verify_peer,
+      vmqs_cross_node_publish_subscribe_mutual_tls,
      qos2_resume_after_cross_node_queue_migration,
      late_join_node_syncs_subscriptions,
      late_join_node_syncs_retained_messages,
@@ -1106,6 +1110,120 @@ routing_table_survives_node_restart(Config) ->
     spawn_receivers([SubSocket]),
     receive_msgs(Payloads ++ PayloadsShared),
     receive_nothing(200).
+
+vmqs_cross_node_publish_subscribe_tlsv12(Config) ->
+    vmqs_cross_node_publish_subscribe(Config, 'tlsv1.2').
+
+vmqs_cross_node_publish_subscribe_tlsv13(Config) ->
+    vmqs_cross_node_publish_subscribe(Config, 'tlsv1.3').
+
+vmqs_cross_node_publish_subscribe_verify_peer(Config) ->
+    vmqs_cross_node_publish_subscribe(Config, 'tlsv1.2', verify_peer).
+
+vmqs_cross_node_publish_subscribe_mutual_tls(Config) ->
+    vmqs_cross_node_publish_subscribe(Config, 'tlsv1.2', mutual_tls).
+
+vmqs_cross_node_publish_subscribe(Config, Version) ->
+    vmqs_cross_node_publish_subscribe(Config, Version, verify_none).
+
+vmqs_cross_node_publish_subscribe(Config, Version, Verify) ->
+    {ok, _} = application:ensure_all_started(ssl),
+    Schema = cuttlefish_schema:files([code:priv_dir(vmq_server) ++ "/vmq_server.schema"]),
+    SSLDir = filename:join(filename:dirname(proplists:get_value(source,
+                          ?MODULE:module_info(compile))), "ssl"),
+    VerifyOpts = case Verify of
+        verify_none -> [{verify, verify_none}];
+        _ when Verify == verify_peer; Verify == mutual_tls ->
+            [{verify, verify_peer},
+             {cacertfile, filename:join(SSLDir, "all-ca.crt")},
+             {server_name_indication, "localhost"}]
+    end,
+    ClientCertOpts = case Verify of
+        mutual_tls ->
+            [{certfile, filename:join(SSLDir, "client.crt")},
+             {keyfile, filename:join(SSLDir, "client.key")}];
+        _ -> []
+    end,
+    Nodes = nodes_(Config),
+    lists:foreach(
+      fun({_, Node, _}) ->
+              %% Let Ranch allocate a port; discovery below uses the actual port.
+              Settings = [
+                  {["metadata_plugin"], "vmq_swc"},
+                  {["listener", "max_connections"], "10000"},
+                  {["listener", "nr_of_acceptors"], "5"},
+                  {["listener", "vmqs", "cafile"], filename:join(SSLDir, "all-ca.crt")},
+                  {["listener", "vmqs", "certfile"], filename:join(SSLDir, "server.crt")},
+                  {["listener", "vmqs", "keyfile"], filename:join(SSLDir, "server.key")},
+                  {["listener", "vmqs", "require_certificate"],
+                   case Verify of mutual_tls -> "on"; _ -> "off" end},
+                  {["listener", "vmqs", "tls_version"], "tlsv1.2,tlsv1.3"},
+                  {["listener", "vmqs", "internal"], "127.0.0.1:0"}
+              ],
+              %% Exercise protocol inheritance with TLS 1.2 and a named-listener
+              %% override with TLS 1.3 (which the global setting then excludes).
+              TLSSettings = case Version of
+                  'tlsv1.2' -> Settings;
+                  'tlsv1.3' ->
+                      [{["listener", "vmqs", "internal", "tls_version"], "tlsv1.2,tlsv1.3"}
+                       | lists:keyreplace(["listener", "vmqs", "tls_version"], 1,
+                             Settings, {["listener", "vmqs", "tls_version"], "tlsv1.2"})]
+              end,
+              Generated = cuttlefish_generator:map(Schema, TLSSettings),
+              ServerConfig = proplists:get_value(vmq_server, Generated),
+              [{Address, Opts}] = proplists:get_value(vmqs,
+                  proplists:get_value(listeners, ServerConfig)),
+              ok = rpc:call(Node, vmq_ranch_config, start_listener,
+                            [vmqs, element(1, Address), 0, Opts]),
+              Port = rpc:call(Node, ranch, get_port, [Address]),
+              true = is_integer(Port) andalso Port > 0,
+              case Verify of
+                  verify_none -> ok;
+                  verify_peer ->
+                      %% The real VMQS listener must not be trusted with an unrelated CA.
+                      {error, {tls_alert, {unknown_ca, _}}} = ssl:connect(
+                          {127,0,0,1}, Port,
+                          [{verify, verify_peer}, {versions, [Version]},
+                           {server_name_indication, "localhost"},
+                           {cacertfile, filename:join(SSLDir, "test-bad-root-ca.crt")}],
+                           5000);
+                  mutual_tls ->
+                      %% A trusted server is insufficient: the client must also
+                      %% present a certificate signed by the listener's CA.
+                      {error, {tls_alert, {handshake_failure, _}}} = ssl:connect(
+                          {127,0,0,1}, Port,
+                          [{versions, [Version]} | VerifyOpts], 5000),
+                      %% The unrelated self-signed CA fixture is not a valid
+                      %% client credential for this listener.
+                      {error, {tls_alert, {bad_certificate, _}}} = ssl:connect(
+                          {127,0,0,1}, Port,
+                          [{versions, [Version]},
+                           {certfile, filename:join(SSLDir, "test-bad-root-ca.crt")},
+                           {keyfile, filename:join(SSLDir, "test-bad-root-ca.key")}
+                           | VerifyOpts], 5000)
+              end,
+              OldListeners = rpc:call(Node, vmq_config, get_env, [listeners]),
+              %% Remove plaintext cluster transport, retaining MQTT client listeners.
+              Listeners = [{vmqs, [{{{127,0,0,1}, Port}, Opts}]} |
+                           proplists:delete(vmq, OldListeners)],
+              lists:foreach(fun({{Addr, OldPort}, _}) ->
+                  ok = rpc:call(Node, vmq_ranch_config, stop_listener, [Addr, OldPort, true])
+              end, proplists:get_value(vmq, OldListeners, [])),
+              ok = rpc:call(Node, vmq_config, set_env, [listeners, Listeners, false]),
+              ok = rpc:call(Node, vmq_config, set_env,
+                            [outgoing_connect_options,
+                              [{versions, [Version]} | VerifyOpts ++ ClientCertOpts], false]),
+              {ssl, {127,0,0,1}, Port} = rpc:call(Node, vmq_cluster_node,
+                                                connect_params, [node()])
+      end, Nodes),
+    %% Uses real cluster discovery, handshake, routing and MQTT delivery.
+    cross_node_publish_subscribe(Config),
+    lists:foreach(fun({_, Node, _}) ->
+        lists:foreach(fun({_, OtherNode, _}) when OtherNode =/= Node ->
+            up = rpc:call(Node, vmq_cluster_node_sup, node_status, [OtherNode]);
+                        (_) -> ok
+        end, Nodes)
+    end, Nodes).
 
 cross_node_publish_subscribe() ->
     [{doc, "Make sure all subscribers on a cross-node publish receive the published messages."}].
