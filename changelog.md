@@ -1,3 +1,4 @@
+- New feature: Add the plugin `vmq_grpc`, which lets a gRPC service authenticate and authorize clients, and notifies it about events in batches. It's configured like `vmq_webhooks`, and disabled by default.
 - Bugfix: Fix MQTT 3.x and MQTT 5 connections stalling when multiple packets arrive in one read and their combined size exceeds `max_message_size`.
 - Bugfix: Support comma-separated TLS versions consistently in listener type configs.
 - Spec compliance: Fix MQTT 5.0 Response Topic UTF-8 validation: reject malformed values and close the connection with DISCONNECT reason code 0x81 (Malformed Packet).
